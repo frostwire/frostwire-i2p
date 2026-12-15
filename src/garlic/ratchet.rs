@@ -1,0 +1,728 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! Sessions between destinations: ECIES-X25519-AEAD-Ratchet.
+//!
+//! See <https://i2p.net/en/docs/specs/ecies/>. The first side sends *New Session* messages until
+//! the other answers with a *New Session Reply*; from then on every message costs one symmetric
+//! key, found by an eight-byte tag. [`Sessions`] holds all sessions of one local destination.
+
+use std::collections::{HashMap, VecDeque};
+
+use zeroize::Zeroize as _;
+
+use super::{Clove, NextKey, Payload};
+use crate::crypto::{HiddenKeyPair, Key, KeyPair, Noise, hkdf1, hkdf2, open, seal};
+use crate::error::{Error, Result};
+use crate::wire::{Put, Reader};
+
+/// The Noise protocol name.
+const NOISE_IK: &str = "Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256";
+/// How many tags ahead a session listens for.
+const LOOKAHEAD: usize = 256;
+/// How many replies to one New Session message we listen for.
+const REPLY_LOOKAHEAD: usize = 12;
+/// Messages in one direction after which the sender proposes new Diffie-Hellman keys.
+const RATCHET_AFTER: u32 = 16_384;
+/// The most messages one tag set can number.
+const MAX_MESSAGES: u32 = 65_535;
+/// The most peers with sessions.
+const MAX_PEERS: usize = 2048;
+/// The most unanswered handshakes kept per peer, in each role.
+const MAX_PENDING: usize = 8;
+/// The most acknowledgements waiting for a message to ride on.
+const MAX_ACKS: usize = 16;
+/// How old, and how far in the future, a New Session message may be, in seconds.
+const NEW_SESSION_AGE: (u32, u32) = (300, 120);
+/// How long an unanswered handshake stays usable, in milliseconds.
+const PENDING_LIFETIME: u64 = 180_000;
+/// How long a replaced tag set still receives, in milliseconds.
+const OLD_SET_LIFETIME: u64 = 180_000;
+/// How long a silent session is kept, in milliseconds.
+const IDLE_LIFETIME: u64 = 600_000;
+/// After this long without hearing back, and this many messages, the peer has probably lost the
+/// session, and we start over.
+const LOST_AFTER: (u64, u32) = (60_000, 8);
+/// How long an acknowledgement or a key waits for a message to ride on, in milliseconds.
+const RESPONSE_DELAY: u64 = 1_000;
+
+/// A peer's X25519 public key, which names the session.
+pub type PeerKey = [u8; 32];
+
+/// The tag and key ratchets of one direction.
+pub struct TagSet {
+    /// Its number: 0 after the handshake, then one more per Diffie-Hellman ratchet.
+    id: u16,
+    /// Feeds the next Diffie-Hellman ratchet.
+    next_root: Key,
+    /// Chains the tags.
+    tag_chain: Key,
+    /// Mixed into every tag.
+    tag_constant: Key,
+    /// Chains the keys.
+    key_chain: Key,
+    /// The number of the next message.
+    next: u32,
+}
+
+impl TagSet {
+    /// Derives the ratchets from a root key and fresh key material.
+    pub fn new(root: &[u8; 32], material: &[u8; 32], id: u16) -> Self {
+        let (next_root, chain) = hkdf2(root, material, "KDFDHRatchetStep");
+        let (tags, key_chain) = hkdf2(&chain, &[], "TagAndKeyGenKeys");
+        let (tag_chain, tag_constant) = hkdf2(&tags, &[], "STInitialization");
+        Self { id, next_root, tag_chain, tag_constant, key_chain, next: 0 }
+    }
+
+    /// The next message's number, tag and key.
+    pub fn advance(&mut self) -> Option<(u16, [u8; 8], Key)> {
+        let number = u16::try_from(self.next).ok().filter(|_| self.next < MAX_MESSAGES)?;
+        self.next += 1;
+        let (tag_chain, tag) = hkdf2(&self.tag_chain, &*self.tag_constant, "SessionTagKeyGen");
+        let (key_chain, key) = hkdf2(&self.key_chain, &[], "SymmetricRatchet");
+        self.tag_chain = tag_chain;
+        self.key_chain = key_chain;
+        Some((number, std::array::from_fn(|at| tag[at]), key))
+    }
+
+    /// The tag set that follows this one after a Diffie-Hellman exchange.
+    fn ratchet(&self, shared: &[u8; 32], id: u16) -> Self {
+        Self::new(&self.next_root, &hkdf1(shared, &[], "XDHRatchetTagSet"), id)
+    }
+}
+
+/// What a received tag opens.
+struct TagEntry {
+    /// Who sends under it.
+    peer: PeerKey,
+    /// Which of our listening sets it belongs to.
+    set: u64,
+    /// The message's number in the set.
+    number: u16,
+    /// The message's key.
+    key: Key,
+}
+
+/// What the messages under a listening set are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetKind {
+    /// Replies to the New Session message with this serial number.
+    Reply(u64),
+    /// Session messages; the peer may not have used the session yet.
+    Session,
+}
+
+/// A tag set we receive under.
+struct Listening {
+    /// The ratchets.
+    tags: TagSet,
+    /// What arrives under it.
+    kind: SetKind,
+    /// Tags registered and not yet used, oldest first.
+    waiting: VecDeque<(u16, [u8; 8])>,
+    /// When to stop listening, if the set was replaced, in milliseconds.
+    until: Option<u64>,
+}
+
+/// A New Session message of ours that awaits its reply.
+struct Asked {
+    /// Its serial number.
+    serial: u64,
+    /// Handshake state after it.
+    noise: Noise,
+    /// Its ephemeral key.
+    ephemeral: KeyPair,
+    /// When it was sent, in milliseconds.
+    since: u64,
+}
+
+/// A New Session message of the peer's that we may reply to.
+struct Invited {
+    /// Handshake state after it.
+    noise: Noise,
+    /// Its ephemeral key.
+    ephemeral: [u8; 32],
+    /// The tags for our replies.
+    replies: TagSet,
+    /// One possible session per reply: the set we listen under, and the one we would send under.
+    offered: Vec<(u64, TagSet)>,
+    /// When it came, in milliseconds.
+    since: u64,
+}
+
+/// Our half of the Diffie-Hellman ratchet in one direction.
+#[derive(Default)]
+struct Ratchet {
+    /// Our newest key and its number.
+    ours: Option<(u16, KeyPair)>,
+    /// The peer's newest key and its number.
+    theirs: Option<(u16, [u8; 32])>,
+}
+
+impl Ratchet {
+    /// Both keys' shared secret and the number of the tag set it makes.
+    fn agree(&self) -> Option<(Key, u16)> {
+        let (our_id, ours) = self.ours.as_ref()?;
+        let (their_id, theirs) = self.theirs.as_ref()?;
+        let id = our_id.checked_add(*their_id)?.checked_add(1)?;
+        Some((ours.dh(theirs).ok()?, id))
+    }
+}
+
+/// The direction in which we send.
+struct Sending {
+    /// The ratchets.
+    tags: TagSet,
+    /// Diffie-Hellman keys of this direction.
+    ratchet: Ratchet,
+    /// The key we announced and that the peer has not answered yet.
+    announced: Option<NextKey>,
+}
+
+impl Sending {
+    /// Starts with the tag set of a handshake.
+    fn new(tags: TagSet) -> Self {
+        Self { tags, ratchet: Ratchet::default(), announced: None }
+    }
+
+    /// Proposes new keys when the tag set is well used.
+    fn announce(&mut self) {
+        if self.announced.is_some() || self.tags.next < RATCHET_AFTER {
+            return;
+        }
+        // Tag set 1 needs a key from each side; then the sides take turns, the sender first.
+        let fresh = self.tags.id % 2 == 1 || self.tags.id == 0;
+        if fresh {
+            let id = self.ratchet.ours.as_ref().map_or(0, |(id, _)| id + 1);
+            self.ratchet.ours = Some((id, KeyPair::generate()));
+        }
+        self.announced = self.ratchet.ours.as_ref().map(|(id, pair)| NextKey {
+            id: *id,
+            key: fresh.then(|| *pair.public()),
+            reverse: false,
+            wants_reverse: self.tags.id.is_multiple_of(2),
+        });
+    }
+
+    /// Handles the peer's answer to our announcement.
+    fn answered(&mut self, next: &NextKey) {
+        if self.announced.is_none() {
+            return;
+        }
+        match next.key {
+            Some(key) => self.ratchet.theirs = Some((next.id, key)),
+            None if self.ratchet.theirs.as_ref().is_some_and(|(id, _)| *id == next.id) => {}
+            None => return,
+        }
+        if let Some((shared, id)) = self.ratchet.agree()
+            && Some(id) == self.tags.id.checked_add(1)
+        {
+            self.tags = self.tags.ratchet(&shared, id);
+            self.announced = None;
+        }
+    }
+}
+
+/// The direction in which we receive, beyond its tag sets.
+#[derive(Default)]
+struct Receiving {
+    /// The newest set we listen under.
+    set: Option<u64>,
+    /// Diffie-Hellman keys of this direction.
+    ratchet: Ratchet,
+    /// The last announcement we acted on, to recognise repetitions.
+    handled: Option<NextKey>,
+    /// Our answer to it.
+    answer: Option<NextKey>,
+}
+
+/// Everything about one peer.
+#[derive(Default)]
+struct Peer {
+    /// The session we send in.
+    sending: Option<Sending>,
+    /// The session we receive in.
+    receiving: Receiving,
+    /// Our New Session messages without a reply.
+    asked: Vec<Asked>,
+    /// The peer's New Session messages since the session we have.
+    invited: Vec<Invited>,
+    /// Acknowledgements to send.
+    acks: Vec<(u16, u16)>,
+    /// Since when something waits to be sent without cloves, in milliseconds.
+    owes_since: Option<u64>,
+    /// Whether the announcement's answer has to go out again.
+    owes_answer: bool,
+    /// When we last heard from the peer, in milliseconds.
+    heard: u64,
+    /// When we last used the session, in milliseconds.
+    used: u64,
+    /// Messages sent since we last heard from the peer.
+    unheard: u32,
+    /// Whether the next message asks for an acknowledgement.
+    wants_ack: bool,
+}
+
+/// A decrypted message and who sent it.
+#[derive(Debug)]
+pub struct Received {
+    /// The sender's static key; none for anonymous senders.
+    pub peer: Option<PeerKey>,
+    /// What it says.
+    pub payload: Payload,
+}
+
+/// All sessions of one local destination.
+pub struct Sessions {
+    /// Our static key pair, published in the lease set.
+    keys: KeyPair,
+    /// The peers by static key.
+    peers: HashMap<PeerKey, Peer>,
+    /// Every tag we listen for.
+    tags: HashMap<[u8; 8], TagEntry>,
+    /// The sets those tags come from.
+    sets: HashMap<u64, Listening>,
+    /// Ephemeral keys of recent New Session messages, against replays, with when they came.
+    seen: HashMap<[u8; 32], u64>,
+    /// Numbers sets and handshakes.
+    serial: u64,
+}
+
+impl Sessions {
+    /// No sessions yet.
+    pub fn new(keys: KeyPair) -> Self {
+        let (peers, tags, sets, seen) = Default::default();
+        Self { keys, peers, tags, sets, seen, serial: 0 }
+    }
+
+    /// Our static public key.
+    pub const fn public(&self) -> &[u8; 32] {
+        self.keys.public()
+    }
+
+    /// Whether messages to this peer already go in a session that it has answered.
+    pub fn established(&self, peer: &PeerKey) -> bool {
+        self.peers.get(peer).is_some_and(|peer| peer.sending.is_some())
+    }
+
+    /// Makes the next session message to this peer ask for an acknowledgement.
+    pub fn request_ack(&mut self, peer: &PeerKey) {
+        if let Some(peer) = self.peers.get_mut(peer) {
+            peer.wants_ack = true;
+        }
+    }
+
+    /// How many peers have state here.
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Whether there are no peers.
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
+    /// Encrypts cloves to a peer with whatever the session's state calls for. `now` is in
+    /// milliseconds since the epoch.
+    pub fn encrypt(&mut self, to: &PeerKey, cloves: &[Clove], now: u64) -> Result<Vec<u8>> {
+        if !self.peers.contains_key(to) && self.peers.len() >= MAX_PEERS {
+            let idle = self.peers.iter().min_by_key(|(_, peer)| peer.used).map(|(key, _)| *key);
+            if let Some(idle) = idle {
+                self.forget(&idle);
+            }
+        }
+        let peer = self.peers.entry(*to).or_default();
+        peer.used = now;
+        peer.owes_since = None;
+        let lost = peer.unheard >= LOST_AFTER.1 && now.saturating_sub(peer.heard) > LOST_AFTER.0;
+        let spent = peer.sending.as_ref().is_some_and(|sending| sending.tags.next >= MAX_MESSAGES);
+        if peer.sending.is_some() && (lost || spent) {
+            peer.sending = None;
+            peer.unheard = 0;
+        }
+        peer.unheard = peer.unheard.saturating_add(1);
+        if !peer.invited.is_empty() {
+            return self.reply(to, cloves);
+        }
+        let Some(sending) = &mut peer.sending else {
+            return self.ask(to, cloves, now);
+        };
+        sending.announce();
+        let mut payload = Payload::of(cloves);
+        payload.acks = std::mem::take(&mut peer.acks);
+        payload.ack_requested = std::mem::take(&mut peer.wants_ack);
+        payload.next_keys.extend(sending.announced.clone());
+        if std::mem::take(&mut peer.owes_answer) {
+            payload.next_keys.extend(peer.receiving.answer.clone());
+        }
+        let (number, tag, key) = sending.tags.advance().ok_or(Error::Crypto("session is used up"))?;
+        let mut out = tag.to_vec();
+        out.put(&seal(&key, u64::from(number), &tag, &payload.encode()));
+        Ok(out)
+    }
+
+    /// Makes a New Session message.
+    fn ask(&mut self, to: &PeerKey, cloves: &[Clove], now: u64) -> Result<Vec<u8>> {
+        let mut noise = Noise::new(NOISE_IK, to);
+        let ephemeral = HiddenKeyPair::generate();
+        noise.mix_hash(ephemeral.pair.public());
+        let key = noise.mix_key(&*ephemeral.pair.dh(to)?);
+        let mut out = ephemeral.wire.to_vec();
+        out.put(&noise.seal(&key, 0, self.keys.public()));
+        let key = noise.mix_key(&*self.keys.dh(to)?);
+        let payload = Payload { time: Some(crate::i2np::seconds(now)), ..Payload::of(cloves) };
+        out.put(&noise.seal(&key, 0, &payload.encode()));
+        self.serial += 1;
+        let serial = self.serial;
+        self.listen(to, reply_tags(&noise), SetKind::Reply(serial));
+        let peer = self.peers.entry(*to).or_default();
+        peer.asked.push(Asked { serial, noise, ephemeral: ephemeral.pair, since: now });
+        if peer.asked.len() > MAX_PENDING {
+            let oldest = peer.asked.remove(0).serial;
+            self.drop_sets(|set| set.kind == SetKind::Reply(oldest));
+        }
+        Ok(out)
+    }
+
+    /// Makes a New Session Reply to the newest New Session message.
+    fn reply(&mut self, to: &PeerKey, cloves: &[Clove]) -> Result<Vec<u8>> {
+        let peer = self.peers.get_mut(to).ok_or(Error::Invalid("no such peer"))?;
+        let invited = peer.invited.last_mut().ok_or(Error::Invalid("nothing to reply to"))?;
+        let (_, tag, _) = invited.replies.advance().ok_or(Error::Crypto("session is used up"))?;
+        let mut noise = invited.noise.clone();
+        noise.mix_hash(&tag);
+        let ephemeral = HiddenKeyPair::generate();
+        noise.mix_hash(ephemeral.pair.public());
+        noise.mix_key(&*ephemeral.pair.dh(&invited.ephemeral)?);
+        let key = noise.mix_key(&*ephemeral.pair.dh(to)?);
+        let mut out = tag.to_vec();
+        out.put(&ephemeral.wire);
+        out.put(&noise.seal(&key, 0, &[]));
+        let (alice, bob) = hkdf2(noise.chaining_key(), &[], "");
+        let key = hkdf1(&bob, &[], "AttachPayloadKDF");
+        out.put(&seal(&key, 0, noise.hash(), &Payload::of(cloves).encode()));
+        let receive = TagSet::new(noise.chaining_key(), &alice, 0);
+        let send = TagSet::new(noise.chaining_key(), &bob, 0);
+        self.serial += 1;
+        invited.offered.push((self.serial, send));
+        let dropped = (invited.offered.len() > MAX_PENDING).then(|| invited.offered.remove(0).0);
+        self.listen_as(self.serial, to, receive, SetKind::Session);
+        self.drop_set(dropped);
+        Ok(out)
+    }
+
+    /// Decrypts a message to us. `now` is in milliseconds since the epoch.
+    pub fn decrypt(&mut self, data: &[u8], now: u64) -> Result<Received> {
+        let mut reader = Reader::new(data);
+        let tag = reader.array()?;
+        let Some(entry) = self.tags.remove(&tag) else {
+            return self.invitation(data, now);
+        };
+        let kind = self.sets.get(&entry.set).map(|set| set.kind).ok_or(Error::Crypto("stale session tag"))?;
+        let received = match kind {
+            SetKind::Reply(serial) => self.answer(&entry, serial, tag, &mut reader),
+            SetKind::Session => self.session(&entry, tag, reader.take_rest(), now),
+        };
+        self.extend(entry.set, &entry.peer);
+        received
+    }
+
+    /// Reads a New Session Reply to message `serial` of ours.
+    fn answer(
+        &mut self,
+        entry: &TagEntry,
+        serial: u64,
+        tag: [u8; 8],
+        reader: &mut Reader<'_>,
+    ) -> Result<Received> {
+        let peer = self.peers.get_mut(&entry.peer).ok_or(Error::Crypto("stale session tag"))?;
+        let asked = peer
+            .asked
+            .iter()
+            .find(|asked| asked.serial == serial)
+            .ok_or(Error::Crypto("stale session tag"))?;
+        let theirs = HiddenKeyPair::decode(&reader.array()?);
+        let mut noise = asked.noise.clone();
+        noise.mix_hash(&tag);
+        noise.mix_hash(&theirs);
+        noise.mix_key(&*asked.ephemeral.dh(&theirs)?);
+        let key = noise.mix_key(&*self.keys.dh(&theirs)?);
+        noise.open(&key, 0, reader.bytes(16)?)?;
+        let (alice, bob) = hkdf2(noise.chaining_key(), &[], "");
+        let key = hkdf1(&bob, &[], "AttachPayloadKDF");
+        let payload = Payload::decode(&open(&key, 0, noise.hash(), reader.take_rest())?)?;
+        peer.unheard = 0;
+        // Every reply offers a session of its own. We take the first and only read the others.
+        if peer.sending.is_none() {
+            peer.sending = Some(Sending::new(TagSet::new(noise.chaining_key(), &alice, 0)));
+            let receive = TagSet::new(noise.chaining_key(), &bob, 0);
+            let set = self.listen(&entry.peer, receive, SetKind::Session);
+            self.start_receiving(&entry.peer, set);
+        }
+        Ok(Received { peer: Some(entry.peer), payload })
+    }
+
+    /// Reads a message inside a session.
+    fn session(&mut self, entry: &TagEntry, tag: [u8; 8], sealed: &[u8], now: u64) -> Result<Received> {
+        let payload = Payload::decode(&open(&entry.key, u64::from(entry.number), &tag, sealed)?)?;
+        let peer = self.peers.get_mut(&entry.peer).ok_or(Error::Crypto("stale session tag"))?;
+        peer.heard = now;
+        peer.used = now;
+        peer.unheard = 0;
+        // The peer picked one of the sessions we offered: that one counts, the others are dropped.
+        let offer = peer.invited.iter_mut().find_map(|invited| {
+            let at = invited.offered.iter().position(|(set, _)| *set == entry.set)?;
+            Some(invited.offered.swap_remove(at).1)
+        });
+        if let Some(send) = offer {
+            peer.sending = Some(Sending::new(send));
+            let others: Vec<u64> = std::mem::take(&mut peer.invited)
+                .into_iter()
+                .flat_map(|invited| invited.offered.into_iter().map(|(set, _)| set))
+                .collect();
+            for set in others {
+                self.drop_set(Some(set));
+            }
+            self.start_receiving(&entry.peer, entry.set);
+        }
+        let set_id = self.sets.get(&entry.set).map_or(0, |set| set.tags.id);
+        let peer = self.peers.get_mut(&entry.peer).ok_or(Error::Crypto("stale session tag"))?;
+        if payload.ack_requested && peer.acks.len() < MAX_ACKS {
+            peer.acks.push((set_id, entry.number));
+            peer.owes_since.get_or_insert(now);
+        }
+        for next in &payload.next_keys {
+            if next.reverse {
+                if let Some(sending) = &mut self.peers.entry(entry.peer).or_default().sending {
+                    sending.answered(next);
+                }
+            } else {
+                self.announced(&entry.peer, next, now);
+            }
+        }
+        if payload.terminated {
+            self.forget(&entry.peer);
+        }
+        Ok(Received { peer: Some(entry.peer), payload })
+    }
+
+    /// Handles the peer's announcement of new keys for the direction in which it sends.
+    fn announced(&mut self, from: &PeerKey, next: &NextKey, now: u64) {
+        let Some(peer) = self.peers.get_mut(from) else { return };
+        peer.owes_answer = true;
+        peer.owes_since.get_or_insert(now);
+        if peer.receiving.handled.as_ref() == Some(next) {
+            return; // The peer repeats itself until it sees our answer.
+        }
+        let Some(old) = peer.receiving.set.and_then(|set| self.sets.get_mut(&set)) else { return };
+        let ratchet = &mut peer.receiving.ratchet;
+        match next.key {
+            Some(key) => ratchet.theirs = Some((next.id, key)),
+            None if ratchet.theirs.as_ref().is_some_and(|(id, _)| *id == next.id) => {}
+            None => return,
+        }
+        if next.wants_reverse {
+            let id = ratchet.ours.as_ref().map_or(0, |(id, _)| id + 1);
+            ratchet.ours = Some((id, KeyPair::generate()));
+        }
+        let Some((shared, id)) = ratchet.agree() else { return };
+        if Some(id) != old.tags.id.checked_add(1) {
+            return;
+        }
+        peer.receiving.answer = ratchet.ours.as_ref().map(|(id, pair)| NextKey {
+            id: *id,
+            key: next.wants_reverse.then(|| *pair.public()),
+            reverse: true,
+            wants_reverse: false,
+        });
+        peer.receiving.handled = Some(next.clone());
+        let tags = old.tags.ratchet(&shared, id);
+        old.until = Some(now + OLD_SET_LIFETIME);
+        let set = self.listen(from, tags, SetKind::Session);
+        if let Some(peer) = self.peers.get_mut(from) {
+            peer.receiving.set = Some(set);
+        }
+    }
+
+    /// Reads a New Session message.
+    fn invitation(&mut self, data: &[u8], now: u64) -> Result<Received> {
+        let mut reader = Reader::new(data);
+        let wire: [u8; 32] = reader.array()?;
+        let sealed_key = reader.bytes(48)?;
+        if self.seen.contains_key(&wire) {
+            return Err(Error::Crypto("replayed session"));
+        }
+        let ephemeral = HiddenKeyPair::decode(&wire);
+        let mut noise = Noise::new(NOISE_IK, self.keys.public());
+        noise.mix_hash(&ephemeral);
+        let key = noise.mix_key(&*self.keys.dh(&ephemeral)?);
+        let theirs = noise.open(&key, 0, sealed_key)?;
+        let theirs: PeerKey = theirs.try_into().map_err(|_| Error::Truncated)?;
+        let anonymous = theirs == [0; 32];
+        let payload = if anonymous {
+            noise.open(&key, 1, reader.take_rest())?
+        } else {
+            let key = noise.mix_key(&*self.keys.dh(&theirs)?);
+            noise.open(&key, 0, reader.take_rest())?
+        };
+        let payload = Payload::decode(&payload)?;
+        let time = payload.time.ok_or(Error::Invalid("session without a time"))?;
+        let seconds = crate::i2np::seconds(now);
+        if time.saturating_add(NEW_SESSION_AGE.0) < seconds
+            || time > seconds.saturating_add(NEW_SESSION_AGE.1)
+        {
+            return Err(Error::Crypto("session is too old"));
+        }
+        self.seen.insert(wire, now);
+        if anonymous {
+            return Ok(Received { peer: None, payload });
+        }
+        if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&theirs) {
+            return Err(Error::Invalid("too many sessions"));
+        }
+        let replies = reply_tags(&noise);
+        let peer = self.peers.entry(theirs).or_default();
+        peer.heard = now;
+        peer.used = now;
+        peer.invited.push(Invited { noise, ephemeral, replies, offered: Vec::new(), since: now });
+        if peer.invited.len() > MAX_PENDING {
+            for (set, _) in peer.invited.remove(0).offered {
+                self.drop_set(Some(set));
+            }
+        }
+        Ok(Received { peer: Some(theirs), payload })
+    }
+
+    /// The peers that wait for an acknowledgement or a key, when nothing else was sent to them.
+    /// Encrypting an empty list of cloves to them settles it.
+    pub fn owed(&self, now: u64) -> Vec<PeerKey> {
+        let due = |peer: &Peer| {
+            peer.sending.is_some()
+                && peer.owes_since.is_some_and(|at| now.saturating_sub(at) >= RESPONSE_DELAY)
+        };
+        self.peers.iter().filter(|(_, peer)| due(peer)).map(|(key, _)| *key).collect()
+    }
+
+    /// Forgets what is over: call it every few seconds.
+    pub fn expire(&mut self, now: u64) {
+        let old = |since: u64, limit: u64| now.saturating_sub(since) > limit;
+        let replay_window = u64::from(NEW_SESSION_AGE.0 + NEW_SESSION_AGE.1) * 1000;
+        self.seen.retain(|_, since| !old(*since, replay_window));
+        let idle: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| old(peer.used.max(peer.heard), IDLE_LIFETIME))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in idle {
+            self.forget(&key);
+        }
+        let mut dropped = Vec::new();
+        let mut unanswered = Vec::new();
+        for peer in self.peers.values_mut() {
+            peer.asked.retain(|asked| {
+                let keep = !old(asked.since, PENDING_LIFETIME);
+                if !keep {
+                    unanswered.push(asked.serial);
+                }
+                keep
+            });
+            peer.invited.retain(|invited| {
+                let keep = !old(invited.since, PENDING_LIFETIME);
+                if !keep {
+                    dropped.extend(invited.offered.iter().map(|(set, _)| *set));
+                }
+                keep
+            });
+        }
+        dropped.extend(
+            self.sets.iter().filter(|(_, set)| set.until.is_some_and(|at| at < now)).map(|(id, _)| *id),
+        );
+        for set in dropped {
+            self.drop_set(Some(set));
+        }
+        self.drop_sets(|set| matches!(set.kind, SetKind::Reply(serial) if unanswered.contains(&serial)));
+    }
+
+    /// Drops all state about a peer.
+    pub fn forget(&mut self, key: &PeerKey) {
+        self.peers.remove(key);
+        let sets: Vec<u64> =
+            self.tags.values().filter(|entry| entry.peer == *key).map(|entry| entry.set).collect();
+        for set in sets {
+            self.drop_set(Some(set));
+        }
+    }
+
+    /// Makes `set` the one we receive in, with a fresh Diffie-Hellman ratchet.
+    fn start_receiving(&mut self, key: &PeerKey, set: u64) {
+        let peer = self.peers.entry(*key).or_default();
+        let old =
+            std::mem::replace(&mut peer.receiving, Receiving { set: Some(set), ..Receiving::default() });
+        peer.owes_answer = false;
+        peer.acks.clear();
+        // The old set goes with the old session, except that stragglers are welcome for a while.
+        if let Some(old) = old.set.filter(|old| *old != set).and_then(|old| self.sets.get_mut(&old)) {
+            old.until = Some(peer.used + OLD_SET_LIFETIME);
+        }
+    }
+
+    /// Starts listening under a new set.
+    fn listen(&mut self, peer: &PeerKey, tags: TagSet, kind: SetKind) -> u64 {
+        self.serial += 1;
+        self.listen_as(self.serial, peer, tags, kind);
+        self.serial
+    }
+
+    /// Starts listening under a new set that already has its serial number.
+    fn listen_as(&mut self, serial: u64, peer: &PeerKey, tags: TagSet, kind: SetKind) {
+        self.sets.insert(serial, Listening { tags, kind, waiting: VecDeque::new(), until: None });
+        self.extend(serial, peer);
+    }
+
+    /// Registers tags until the set listens far enough ahead of the last one used, and forgets the
+    /// oldest ones that never came.
+    fn extend(&mut self, serial: u64, peer: &PeerKey) {
+        let Some(set) = self.sets.get_mut(&serial) else { return };
+        let ahead = if set.kind == SetKind::Session { LOOKAHEAD } else { REPLY_LOOKAHEAD };
+        set.waiting.retain(|(_, tag)| self.tags.contains_key(tag));
+        while set.waiting.len() < ahead {
+            let Some((number, tag, key)) = set.tags.advance() else { break };
+            set.waiting.push_back((number, tag));
+            self.tags.insert(tag, TagEntry { peer: *peer, set: serial, number, key });
+        }
+        // Messages that got lost leave their tags behind; give them up once half the window is
+        // made of them, so that the window keeps moving.
+        if let (Some((oldest, _)), Some((newest, _))) = (set.waiting.front(), set.waiting.back())
+            && usize::from(newest - oldest) > ahead * 2
+            && let Some((_, tag)) = set.waiting.pop_front()
+        {
+            self.tags.remove(&tag);
+        }
+    }
+
+    /// Stops listening under the sets that match.
+    fn drop_sets(&mut self, matches: impl Fn(&Listening) -> bool) {
+        let sets: Vec<_> = self.sets.iter().filter(|(_, set)| matches(set)).map(|(id, _)| *id).collect();
+        for set in sets {
+            self.drop_set(Some(set));
+        }
+    }
+
+    /// Stops listening under one set.
+    fn drop_set(&mut self, serial: Option<u64>) {
+        if let Some(set) = serial.and_then(|serial| self.sets.remove(&serial)) {
+            for (_, tag) in set.waiting {
+                if let Some(mut entry) = self.tags.remove(&tag) {
+                    entry.key.zeroize();
+                }
+            }
+        }
+    }
+}
+
+/// The tags of replies to a New Session message.
+fn reply_tags(noise: &Noise) -> TagSet {
+    let ck = noise.chaining_key();
+    TagSet::new(ck, &hkdf1(ck, &[], "SessionReplyTags"), 0)
+}

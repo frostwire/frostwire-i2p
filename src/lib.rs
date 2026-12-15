@@ -10,6 +10,8 @@ pub mod data;
 pub mod encoding;
 mod error;
 #[doc(hidden)]
+pub mod garlic;
+#[doc(hidden)]
 pub mod i2np;
 #[doc(hidden)]
 pub mod reseed;

@@ -1,0 +1,256 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! Garlic payloads, one-way messages to routers, tagged answers, and sessions between destinations.
+#![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+
+use i2p::crypto::{KeyPair, random};
+use i2p::data::Hash;
+use i2p::garlic::ratchet::{PeerKey, Received, Sessions};
+use i2p::garlic::{
+    Clove, NextKey, Payload, Target, open_as_router, open_tagged, seal_tagged, seal_to_router,
+};
+use i2p::i2np::{Body, Message};
+
+const NOW: u64 = 1_797_336_000_000;
+
+fn says(text: &str) -> Vec<Clove> {
+    vec![Clove::local(Message::new(NOW + 60_000, Body::Data(text.as_bytes().to_vec())))]
+}
+
+fn heard(received: &Received) -> String {
+    let Some(Clove { message: Message { body: Body::Data(data), .. }, .. }) = received.payload.cloves.first()
+    else {
+        return String::new();
+    };
+    String::from_utf8(data.clone()).unwrap()
+}
+
+/// Two destinations that talk to each other.
+struct Pair {
+    alice: Sessions,
+    bob: Sessions,
+    now: u64,
+}
+
+impl Pair {
+    fn new() -> Self {
+        Self { alice: Sessions::new(KeyPair::generate()), bob: Sessions::new(KeyPair::generate()), now: NOW }
+    }
+
+    fn keys(&self) -> (PeerKey, PeerKey) {
+        (*self.alice.public(), *self.bob.public())
+    }
+
+    /// Alice says something and Bob hears it.
+    fn ask(&mut self, text: &str) -> usize {
+        let (alice, bob) = self.keys();
+        let sealed = self.alice.encrypt(&bob, &says(text), self.now).unwrap();
+        let received = self.bob.decrypt(&sealed, self.now).unwrap();
+        assert_eq!((received.peer, heard(&received).as_str()), (Some(alice), text));
+        sealed.len()
+    }
+
+    /// Bob says something and Alice hears it.
+    fn answer(&mut self, text: &str) -> usize {
+        let (alice, bob) = self.keys();
+        let sealed = self.bob.encrypt(&alice, &says(text), self.now).unwrap();
+        let received = self.alice.decrypt(&sealed, self.now).unwrap();
+        assert_eq!((received.peer, heard(&received).as_str()), (Some(bob), text));
+        sealed.len()
+    }
+}
+
+#[test]
+fn test_payload_blocks_survive_a_round_trip() {
+    let targets = [
+        Target::Local,
+        Target::Destination(Hash([1; 32])),
+        Target::Router(Hash([2; 32])),
+        Target::Tunnel(Hash([3; 32]), 99),
+    ];
+    let message = Message::new(NOW, Body::Data(b"hi".to_vec()));
+    let payload = Payload {
+        time: Some(77),
+        cloves: targets.map(|target| Clove { target, message: message.clone() }).to_vec(),
+        next_keys: vec![
+            NextKey { id: 3, key: Some([9; 32]), reverse: false, wants_reverse: true },
+            NextKey { id: 4, key: None, reverse: true, wants_reverse: false },
+        ],
+        acks: vec![(0, 1), (2, 3)],
+        ack_requested: true,
+        terminated: false,
+    };
+    let read = Payload::decode(&payload.encode()).unwrap();
+    assert_eq!(read.time, payload.time);
+    assert_eq!(read.next_keys, payload.next_keys);
+    assert_eq!(read.acks, payload.acks);
+    assert!(read.ack_requested && !read.terminated);
+    let got: Vec<_> = read.cloves.iter().map(|clove| clove.target).collect();
+    assert_eq!(got, targets);
+}
+
+#[test]
+fn test_payload_skips_unknown_blocks_and_broken_cloves() {
+    let mut data = vec![99, 0, 2, 1, 2, 11, 0, 1, 0x80, 4, 0, 1, 0];
+    data.extend(Payload::of(&says("kept")).encode());
+    let read = Payload::decode(&data).unwrap();
+    assert_eq!(read.cloves.len(), 1);
+    assert!(read.terminated);
+    assert!(Payload::decode(&[11, 0, 9, 1]).is_err());
+}
+
+#[test]
+fn test_messages_to_routers_open_only_with_the_routers_key() {
+    let router = KeyPair::generate();
+    let sealed = seal_to_router(router.public(), &says("build"), 5).unwrap();
+    let payload = open_as_router(&router, &sealed).unwrap();
+    assert_eq!((payload.time, payload.cloves.len()), (Some(5), 1));
+    assert!(open_as_router(&KeyPair::generate(), &sealed).is_err());
+    assert!(open_as_router(&router, &sealed[..40]).is_err());
+}
+
+#[test]
+fn test_tagged_answers_need_the_right_key() {
+    let (key, tag) = (random(), random());
+    let sealed = seal_tagged(&key, &tag, &says("found"));
+    assert_eq!(sealed[..8], tag);
+    assert_eq!(open_tagged(&key, &sealed).unwrap().cloves.len(), 1);
+    assert!(open_tagged(&random(), &sealed).is_err());
+}
+
+#[test]
+fn test_session_goes_from_handshake_to_cheap_messages() {
+    let mut pair = Pair::new();
+    let (alice, bob) = pair.keys();
+    let first = pair.ask("one");
+    pair.ask("two, before any reply");
+    assert!(!pair.alice.established(&bob));
+    pair.answer("reply");
+    assert!(pair.alice.established(&bob));
+    assert!(!pair.bob.established(&alice), "Bob waits until Alice uses the session");
+    let later = pair.ask("three");
+    assert!(pair.bob.established(&alice));
+    assert!(later + 60 < first, "{later} against {first}");
+    for round in 0..600 {
+        pair.ask(&format!("ping {round}"));
+        pair.answer(&format!("pong {round}"));
+    }
+    assert_eq!((pair.alice.len(), pair.bob.len()), (1, 1));
+}
+
+#[test]
+fn test_several_replies_before_the_first_answer_all_arrive() {
+    let mut pair = Pair::new();
+    pair.ask("hello");
+    for at in 0..5 {
+        pair.answer(&format!("part {at}"));
+    }
+    pair.ask("thanks");
+    pair.answer("welcome");
+}
+
+#[test]
+fn test_lost_and_reordered_messages_do_not_break_a_session() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    pair.ask("hello");
+    pair.answer("hi");
+    pair.ask("go");
+    let mut sealed: Vec<_> =
+        (0..100).map(|at| pair.alice.encrypt(&bob, &says(&at.to_string()), NOW).unwrap()).collect();
+    sealed.reverse();
+    for (at, message) in sealed.iter().enumerate().filter(|(at, _)| at % 3 != 0) {
+        let received = pair.bob.decrypt(message, NOW).unwrap();
+        assert_eq!(heard(&received), (99 - at).to_string());
+    }
+    assert!(pair.bob.decrypt(&sealed[1], NOW).is_err(), "a tag works once");
+    // Losing one message in three forever must not stall the window.
+    for at in 0..3000 {
+        let message = pair.alice.encrypt(&bob, &says("x"), NOW).unwrap();
+        if at % 3 != 0 {
+            pair.bob.decrypt(&message, NOW).unwrap();
+        }
+    }
+}
+
+#[test]
+fn test_new_diffie_hellman_keys_are_agreed_while_messages_flow() {
+    let mut pair = Pair::new();
+    pair.ask("hello");
+    pair.answer("hi");
+    // Enough for several ratchets: more messages than one tag set can number.
+    for round in 0..90_000_u32 {
+        pair.ask("m");
+        if round % 50 == 0 {
+            pair.answer("ok");
+        }
+    }
+    assert!(pair.alice.established(pair.bob.public()));
+}
+
+#[test]
+fn test_replays_and_stale_handshakes_are_refused() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    let sealed = pair.alice.encrypt(&bob, &says("once"), NOW).unwrap();
+    pair.bob.decrypt(&sealed, NOW).unwrap();
+    assert!(pair.bob.decrypt(&sealed, NOW).is_err());
+    let late = pair.alice.encrypt(&bob, &says("late"), NOW).unwrap();
+    assert!(pair.bob.decrypt(&late, NOW + 400_000).is_err());
+    let early = pair.alice.encrypt(&bob, &says("early"), NOW + 400_000).unwrap();
+    assert!(pair.bob.decrypt(&early, NOW).is_err());
+    assert!(pair.bob.decrypt(&[0; 200], NOW).is_err());
+    assert!(pair.bob.decrypt(&[0; 7], NOW).is_err());
+}
+
+#[test]
+fn test_a_peer_that_lost_the_session_gets_a_new_one() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    pair.ask("hello");
+    pair.answer("hi");
+    pair.ask("go");
+    pair.bob.forget(pair.alice.public());
+    assert!(pair.bob.is_empty());
+    pair.now += 61_000;
+    for _ in 0..10 {
+        let sealed = pair.alice.encrypt(&bob, &says("anyone?"), pair.now).unwrap();
+        if pair.bob.decrypt(&sealed, pair.now).is_ok() {
+            pair.answer("back again");
+            pair.ask("good");
+            return;
+        }
+    }
+    panic!("the session was never replaced");
+}
+
+#[test]
+fn test_idle_sessions_and_old_handshakes_expire() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    for _ in 0..20 {
+        pair.alice.encrypt(&bob, &says("unanswered"), NOW).unwrap();
+    }
+    pair.alice.expire(NOW + 200_000);
+    assert_eq!(pair.alice.len(), 1);
+    pair.alice.expire(NOW + 700_000);
+    assert!(pair.alice.is_empty());
+}
+
+#[test]
+fn test_an_acknowledgement_is_owed_until_something_is_sent() {
+    let mut pair = Pair::new();
+    let (alice, _) = pair.keys();
+    pair.ask("hello");
+    pair.answer("hi");
+    pair.ask("go");
+    assert!(pair.bob.owed(NOW + 5_000).is_empty());
+    pair.alice.request_ack(pair.bob.public());
+    pair.ask("did you get this?");
+    assert!(pair.bob.owed(NOW).is_empty());
+    assert_eq!(pair.bob.owed(NOW + 1_000), [alice]);
+    let sealed = pair.bob.encrypt(&alice, &[], NOW + 1_000).unwrap();
+    assert_eq!(pair.alice.decrypt(&sealed, NOW).unwrap().payload.acks.len(), 1);
+    assert!(pair.bob.owed(NOW + 9_000).is_empty());
+}
