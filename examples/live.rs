@@ -6,7 +6,7 @@
 //!
 //! `cargo run --release --example live -- DATA_DIR [HOST ...]`; a host is a `.b32.i2p` name or one
 //! that `DATA_DIR/hosts.txt` lists. Without hosts it only watches the tunnels for five minutes.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::cast_precision_loss)]
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -61,6 +61,60 @@ fn show(router: &Router, started: Instant) {
     );
 }
 
+/// Opens a session and keeps its connection, which keeps it open.
+fn session(at: SocketAddr, id: &str) -> Option<BufReader<TcpStream>> {
+    let asked = Instant::now();
+    let mut session = sam(at);
+    // What libtorrent sends with its default settings.
+    let command = format!(
+        "SESSION CREATE STYLE=STREAM ID={id} DESTINATION=TRANSIENT SIGNATURE_TYPE=7 \
+         i2cp.leaseSetEncType=4,0 inbound.quantity=3 outbound.quantity=3 inbound.length=3 outbound.length=3"
+    );
+    let reply = ask(&mut session, &command);
+    println!("session {id}: {} after {:?}", reply.get(..24).unwrap_or(&reply), asked.elapsed());
+    reply.contains("RESULT=OK").then_some(session)
+}
+
+/// Sends data from one of our destinations to another, through twelve strangers' routers.
+fn transfer(at: SocketAddr, live: &mut BufReader<TcpStream>) -> Option<()> {
+    const SIZE: usize = 1024 * 1024;
+    let _other = session(at, "other")?;
+    let me = ask(live, "NAMING LOOKUP NAME=ME");
+    let destination = me.split_once("VALUE=")?.1.to_owned();
+    let receiver = std::thread::spawn(move || {
+        let mut stream = sam(at);
+        assert!(ask(&mut stream, "STREAM ACCEPT ID=live SILENT=false").contains("RESULT=OK"));
+        let mut peer = String::new();
+        stream.read_line(&mut peer).unwrap();
+        let mut data = Vec::new();
+        stream.get_mut().set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        let ended = stream.read_to_end(&mut data);
+        (peer.len(), data, ended)
+    });
+    let asked = Instant::now();
+    let mut stream = sam(at);
+    let reply = ask(&mut stream, &format!("STREAM CONNECT ID=other DESTINATION={destination} SILENT=false"));
+    println!("connect to ourselves: {} after {:?}", short(&reply), asked.elapsed());
+    if !reply.contains("RESULT=OK") {
+        return None;
+    }
+    // Random, because the protocol compresses: a pattern would flatter the rate.
+    let mut sent = vec![0; SIZE];
+    i2p::crypto::random_fill(&mut sent);
+    let started = Instant::now();
+    stream.get_mut().write_all(&sent).unwrap();
+    stream.get_mut().shutdown(std::net::Shutdown::Write).unwrap();
+    let (peer, got, ended) = receiver.join().unwrap();
+    let took = started.elapsed();
+    let rate = got.len() as f64 / 1024.0 / took.as_secs_f64();
+    println!(
+        "received {} of {SIZE} bytes, intact: {}, from a peer named in {peer} letters, in {took:?} ({rate:.0} KiB/s), {ended:?}",
+        got.len(),
+        got == sent
+    );
+    Some(())
+}
+
 /// Fetches the front page of a host through a session.
 fn fetch(at: SocketAddr, host: &str) -> bool {
     let started = Instant::now();
@@ -108,14 +162,12 @@ fn main() {
         ready |= status.tunnels_ready;
     }
     if ready && !hosts.is_empty() {
-        let asked = Instant::now();
-        let mut session = sam(at);
-        let command = "SESSION CREATE STYLE=STREAM ID=live DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.leaseSetEncType=4,0 inbound.quantity=3 outbound.quantity=3 inbound.length=3 outbound.length=3";
-        let reply = ask(&mut session, command);
-        println!("session: {} after {:?}", reply.get(..24).unwrap_or(&reply), asked.elapsed());
+        let Some(mut live) = session(at, "live") else { return };
         show(&router, started);
         let fetched = hosts.iter().filter(|host| fetch(at, host)).count();
         println!("{fetched} of {} hosts answered", hosts.len());
+        show(&router, started);
+        transfer(at, &mut live);
     }
     show(&router, started);
     let stopping = Instant::now();

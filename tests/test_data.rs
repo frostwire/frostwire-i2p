@@ -1,0 +1,260 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! Encodings, identities, router infos, lease sets, I2NP messages, the NetDB and reseed files.
+#![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+
+mod common;
+
+use std::collections::HashSet;
+
+use common::net::describe;
+use i2p::crypto::{KeyPair, random};
+use i2p::data::{Address, Destination, Hash, Keys, Lease, LeaseSet, Mapping, RouterInfo};
+use i2p::encoding::{base32_decode, base32_encode, base64_decode, base64_encode};
+use i2p::i2np::{Body, Entry, Lookup, LookupKind, Message, Store, gunzip, gzip, unpack_router};
+use i2p::netdb::{NetDb, routing_key, utc_date};
+use i2p::reseed::{unzip, verify_su3, verify_su3_with};
+
+const NOW: u32 = common::NOW;
+const NOW_MS: u64 = NOW as u64 * 1000;
+
+/// Every cut of a structure must be an error, never a panic.
+fn cuts_fail<T>(raw: &[u8], parse: impl Fn(&[u8]) -> i2p::Result<T>) {
+    for len in 0..raw.len() {
+        assert!(parse(&raw[..len]).is_err(), "{len} of {} bytes", raw.len());
+    }
+}
+
+#[test]
+fn test_base64_and_base32_round_trip_and_reject_garbage() {
+    for len in 0..70 {
+        let data = &random::<70>()[..len];
+        assert_eq!(base64_decode(&base64_encode(data)).unwrap(), data);
+        assert_eq!(base32_decode(&base32_encode(data)).unwrap(), data);
+    }
+    assert_eq!(base64_encode(&[0xff, 0xff, 0xfe]), "~~~-");
+    for bad in ["a", "ab=c", "+/==", "é"] {
+        assert!(base64_decode(bad).is_err(), "{bad}");
+    }
+    assert!(base32_decode("a1").is_err());
+    assert!(Hash::from_b32("short.b32.i2p").is_err());
+    assert!(Hash::from_b32(&format!("{}.b32.i2p", "a".repeat(56))).is_err());
+    assert!(Hash::from_b32("example.i2p").is_err());
+}
+
+#[test]
+fn test_private_keys_survive_saving_and_damage_is_noticed() {
+    for keys in [Keys::destination(), Keys::router()] {
+        let saved = keys.to_bytes();
+        let same = Keys::from_bytes(&saved).unwrap();
+        assert_eq!(same.public(), keys.public());
+        keys.public().verify(b"x", &same.sign(b"x")).unwrap();
+        cuts_fail(&saved, Keys::from_bytes);
+        let mut other = saved.to_vec();
+        *other.last_mut().unwrap() ^= 1;
+        assert!(Keys::from_bytes(&other).is_err(), "a key that does not fit its public half");
+    }
+    let destination = Keys::destination();
+    cuts_fail(destination.public().as_bytes(), Destination::from_bytes);
+}
+
+#[test]
+fn test_router_infos_parse_only_whole_and_signed() {
+    let keys = Keys::router();
+    let info = describe(&keys, 3, "XfR");
+    assert!(info.is_floodfill() && info.has_cap('X') && !info.has_cap('U'));
+    assert_eq!((info.version(), info.network()), ((0, 9, 71), Some([11, 3])));
+    cuts_fail(info.as_bytes(), RouterInfo::parse);
+    for at in (0..info.as_bytes().len()).step_by(7) {
+        let mut broken = info.as_bytes().to_vec();
+        broken[at] ^= 0x10;
+        assert!(RouterInfo::parse(&broken).is_err(), "byte {at}");
+    }
+    assert!(RouterInfo::parse(&[info.as_bytes(), &[0]].concat()).is_err());
+}
+
+#[test]
+fn test_router_infos_cannot_point_us_at_private_networks() {
+    let key = base64_encode(&[9; 32]);
+    let iv = base64_encode(&[9; 16]);
+    let address = |host: &str, port: &str| Address {
+        cost: 1,
+        style: "NTCP2".into(),
+        options: Mapping::of(&[("host", host), ("port", port), ("s", &key), ("i", &iv), ("v", "2")]),
+    };
+    assert!(address("9.8.7.6", "80").dialable_ntcp2());
+    for host in [
+        "127.0.0.1",
+        "10.1.1.1",
+        "192.168.1.1",
+        "172.16.0.1",
+        "169.254.1.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "100.64.0.1",
+        "198.18.0.1",
+        "::1",
+        "2001:db8::1",
+        "example.com",
+    ] {
+        assert!(!address(host, "80").dialable_ntcp2(), "{host}");
+    }
+    assert!(!address("9.8.7.6", "0").dialable_ntcp2());
+    assert!(!address("9.8.7.6", "70000").dialable_ntcp2());
+}
+
+#[test]
+fn test_lease_sets_parse_only_whole_and_signed() {
+    let (keys, encryption) = (Keys::destination(), KeyPair::generate());
+    let leases: Vec<Lease> =
+        (0..3).map(|at| Lease { gateway: Hash(random()), tunnel: at + 1, expires: NOW + 500 + at }).collect();
+    let set = LeaseSet::create(&keys, encryption.public(), &leases, NOW).unwrap();
+    let read = LeaseSet::parse(set.as_bytes(), NOW).unwrap();
+    assert_eq!((read.leases, read.x25519), (leases, Some(*encryption.public())));
+    assert_eq!((read.published, read.expires, read.destination.hash()), (NOW, NOW + 502, set.hash()));
+    cuts_fail(set.as_bytes(), |raw| LeaseSet::parse(raw, NOW));
+    for at in 0..set.as_bytes().len() {
+        let mut broken = set.as_bytes().to_vec();
+        broken[at] ^= 1;
+        assert!(LeaseSet::parse(&broken, NOW).is_err(), "byte {at}");
+    }
+}
+
+#[test]
+fn test_every_message_survives_both_headers() {
+    let info = describe(&Keys::router(), 1, "R");
+    let hash = || Hash(random());
+    let lookup = |kind, encrypt, tunnel| {
+        Body::Lookup(Lookup {
+            key: hash(),
+            reply_to: (hash(), tunnel),
+            kind,
+            excluded: vec![hash(); 3],
+            encrypt,
+        })
+    };
+    let bodies = vec![
+        Body::Store(Store::router(&info, Some((7, 8, hash()))).unwrap()),
+        Body::Store(Store { key: hash(), reply: None, entry: Entry::LeaseSet(vec![1, 2, 3]) }),
+        lookup(LookupKind::LeaseSet, Some((random(), random())), Some(5)),
+        lookup(LookupKind::Router, None, None),
+        lookup(LookupKind::Explore, None, Some(1)),
+        lookup(LookupKind::Any, None, None),
+        Body::SearchReply { key: hash(), peers: vec![hash(), hash()], from: hash() },
+        Body::DeliveryStatus { id: 9, time: NOW_MS },
+        Body::Garlic(vec![1; 100]),
+        Body::TunnelData { tunnel: 4, data: Box::new(random()) },
+        Body::TunnelGateway { tunnel: 4, inner: vec![9; 50] },
+        Body::Data(vec![3; 10]),
+        Body::ShortBuild(vec![random(); 4]),
+        Body::BuildReply(vec![random(); 5]),
+    ];
+    for body in bodies {
+        let message = Message::new(NOW_MS, body);
+        let standard = message.to_standard();
+        let short = message.to_short();
+        let read = Message::from_standard(&standard).unwrap();
+        assert_eq!((read.id, read.expires), (message.id, NOW_MS));
+        assert_eq!(read.to_standard(), standard);
+        assert_eq!(Message::from_short(&short).unwrap().to_short(), short);
+        cuts_fail(&standard, Message::from_standard);
+        let mut broken = standard.clone();
+        *broken.last_mut().unwrap() ^= 1;
+        assert!(Message::from_standard(&broken).is_err(), "the checksum");
+    }
+    assert!(matches!(Message::from_short(&[99, 0, 0, 0, 1, 0, 0, 0, 1]).unwrap().body, Body::Other(99)));
+}
+
+#[test]
+fn test_compressed_router_infos_have_a_size_limit() {
+    let info = describe(&Keys::router(), 1, "R");
+    assert_eq!(unpack_router(&gzip(info.as_bytes()).unwrap()).unwrap().hash(), info.hash());
+    let bomb = gzip(&vec![0; 1_000_000]).unwrap();
+    assert!(unpack_router(&bomb).is_err());
+    assert!(gunzip(&bomb, 1_000_000).is_ok() && gunzip(&bomb, 999_999).is_err());
+    assert!(gunzip(b"not gzip", 10).is_err());
+}
+
+#[test]
+fn test_routing_keys_change_at_midnight_utc() {
+    assert_eq!(utc_date(0), "19700101");
+    assert_eq!(utc_date(NOW_MS), "20261215");
+    assert_eq!(utc_date(951_782_400_000), "20000229");
+    assert_eq!(utc_date(1_709_251_199_999), "20240229");
+    assert_eq!(utc_date(1_709_251_200_000), "20240301");
+    let key = Hash([1; 32]);
+    assert_eq!(routing_key(&key, NOW_MS), routing_key(&key, NOW_MS + 1));
+    assert_ne!(routing_key(&key, NOW_MS), routing_key(&key, NOW_MS + 86_400_000));
+}
+
+#[test]
+fn test_netdb_keeps_only_current_routers_of_this_network() {
+    let us = Hash([0; 32]);
+    let mut netdb = NetDb::new(us);
+    let keys = Keys::router();
+    let make = |published: u64, network: &str| {
+        let options = Mapping::of(&[("netId", network), ("caps", "R"), ("router.version", "0.9.71")]);
+        RouterInfo::create(&keys, published, &[], &options).unwrap()
+    };
+    assert!(!netdb.add(make(NOW_MS, "3"), NOW_MS), "another network");
+    assert!(!netdb.add(make(NOW_MS + 600_000, "2"), NOW_MS), "from the future");
+    assert!(!netdb.add(make(NOW_MS - 20 * 86_400_000, "2"), NOW_MS), "from the past");
+    assert!(netdb.is_empty());
+    assert!(netdb.add(make(NOW_MS - 1000, "2"), NOW_MS));
+    assert!(!netdb.add(make(NOW_MS - 2000, "2"), NOW_MS), "older than what we have");
+    assert!(netdb.add(make(NOW_MS, "2"), NOW_MS));
+    assert_eq!((netdb.len(), netdb.floodfills()), (1, 0));
+    let mut own = NetDb::new(keys.public().hash());
+    assert!(!own.add(make(NOW_MS, "2"), NOW_MS), "ourselves");
+}
+
+#[test]
+fn test_netdb_survives_saving_and_a_damaged_file_costs_only_routers() {
+    let mut netdb = NetDb::default();
+    for number in 0..20 {
+        netdb.add(describe(&Keys::router(), number, "XfR"), NOW_MS);
+    }
+    let path = std::env::temp_dir().join(format!("i2p-netdb-{}", std::process::id()));
+    netdb.save(&path).unwrap();
+    assert_eq!(NetDb::default().load(&path, NOW_MS), 20);
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[500] ^= 1;
+    raw.truncate(raw.len() - 10);
+    std::fs::write(&path, raw).unwrap();
+    assert_eq!(NetDb::default().load(&path, NOW_MS), 18);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(NetDb::default().load(&path, NOW_MS), 0);
+    let target = Hash([5; 32]);
+    let near = netdb.closest_floodfills(&target, 5, &HashSet::new(), NOW_MS);
+    let key = routing_key(&target, NOW_MS);
+    assert!(near.is_sorted_by_key(|hash| key.distance(hash)) && near.len() == 5);
+    let skip = HashSet::from([near[0]]);
+    assert_eq!(netdb.closest_floodfills(&target, 4, &skip, NOW_MS), near[1..]);
+    netdb.failed(&near[0], NOW_MS);
+    assert_eq!(netdb.closest_floodfills(&target, 4, &HashSet::new(), NOW_MS), near[1..], "it rests");
+    assert_eq!(netdb.closest_floodfills(&target, 5, &HashSet::new(), NOW_MS + 3_600_000), near);
+}
+
+/// Made by tests/data/README.md's recipe: Python wrote it and OpenSSL signed it.
+const SU3: &[u8] = include_bytes!("data/reseed.su3");
+static MODULUS: &[u8] = include_bytes!("data/reseed.n");
+
+#[test]
+fn test_reseed_files_are_used_only_if_a_known_signer_vouches_for_them() {
+    let now = u64::from(NOW);
+    let known = |until| move |id: &str| (id == "test@example.i2p").then_some((MODULUS, until));
+    let files = unzip(verify_su3_with(SU3, now, known(now)).unwrap()).unwrap();
+    // The bomb and the bzip2 entry are left out.
+    assert_eq!(files, [b"first ".repeat(100), b"second".to_vec()]);
+    assert!(verify_su3_with(SU3, now, known(now - 1)).is_err(), "expired certificate");
+    assert!(verify_su3(SU3, now).is_err(), "unknown signer");
+    cuts_fail(SU3, |raw| verify_su3_with(raw, now, known(now)).map(<[u8]>::len));
+    for at in [7, 9, 26, 27, 45, 70, 200, SU3.len() - 1] {
+        let mut broken = SU3.to_vec();
+        broken[at] ^= 1;
+        assert!(verify_su3_with(&broken, now, known(now)).is_err(), "byte {at}");
+    }
+    assert!(unzip(b"no archive").is_err());
+}
