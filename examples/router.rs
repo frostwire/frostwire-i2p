@@ -1,0 +1,60 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! Runs a router with a SAM bridge for other programs, such as BitTorrent clients, until standard
+//! input ends (Ctrl-D). Prints a line about it now and then.
+//!
+//! `cargo run --release --example router -- DATA_DIR [SAM_ADDRESS]`; the address is 127.0.0.1:7656
+//! unless given.
+
+use std::io::Read as _;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
+
+use i2p::{Config, Router, Status};
+
+/// How often to print.
+const PACE: Duration = Duration::from_secs(10);
+
+/// One line for people.
+fn describe(s: &Status) -> String {
+    format!(
+        "{:>6} s {:?} ready={} links={} routers={} tunnels={}/{} built={}/{} tests={}/{} destinations={} streams={} received={} sent={} {}",
+        s.uptime.as_secs(),
+        s.state,
+        s.tunnels_ready,
+        s.peers,
+        s.known_routers,
+        s.inbound_tunnels,
+        s.outbound_tunnels,
+        s.builds_succeeded,
+        s.builds_sent,
+        s.tests_passed,
+        s.tests_passed + s.tests_failed,
+        s.destinations,
+        s.streams,
+        s.bytes_received,
+        s.bytes_sent,
+        s.last_error.as_deref().unwrap_or_default()
+    )
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let data_dir = args.next().ok_or("usage: router DATA_DIR [SAM_ADDRESS]")?;
+    let at = args.next().unwrap_or_else(|| "127.0.0.1:7656".to_owned()).parse()?;
+    let router = Router::start(Config::new(data_dir).sam(at))?;
+    println!("SAM bridge at {at}; close standard input to stop");
+
+    let (closed, input_closed) = channel();
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        let _ = closed.send(());
+    });
+    while let Err(RecvTimeoutError::Timeout) = input_closed.recv_timeout(PACE) {
+        println!("{}", describe(&router.status()));
+    }
+    router.stop();
+    println!("stopped");
+    Ok(())
+}

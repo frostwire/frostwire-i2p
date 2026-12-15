@@ -208,6 +208,20 @@
 //! unless given) and `inbound.length` and `outbound.length` (hops, 1 to 4, 3 unless given). The larger
 //! of the two counts for both directions. Other options are ignored.
 //!
+//! ## BitTorrent
+//!
+//! libtorrent brings its own SAM client: set `i2p_hostname` and `i2p_port` to
+//! [`Router::sam_address`]. It finds peers through trackers that are I2P destinations themselves. A
+//! download between two libtorrent sessions on two routers has been seen to work. Expect tens of
+//! KiB/s for each peer.
+//!
+//! To try it without writing a program, run the router from the repository and point the client at
+//! port 7656:
+//!
+//! ```sh
+//! cargo run --release --example router -- i2p-data 127.0.0.1:7656
+//! ```
+//!
 //! # Settings
 //!
 //! [`Config`] has three:
