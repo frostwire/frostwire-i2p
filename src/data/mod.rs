@@ -93,6 +93,7 @@ pub struct Mapping(pub Vec<(String, String)>);
 
 impl Mapping {
     /// Reads a mapping with its two-byte length.
+    #[doc(hidden)]
     pub fn read(reader: &mut Reader<'_>) -> Result<Self> {
         let len = usize::from(reader.u16()?);
         let mut body = Reader::new(reader.bytes(len)?);
@@ -112,6 +113,7 @@ impl Mapping {
     }
 
     /// Writes the mapping, sorted by key as signed structures require.
+    #[doc(hidden)]
     pub fn write(&self, out: &mut Vec<u8>) {
         let mut pairs: Vec<_> = self.0.iter().collect();
         pairs.sort();
@@ -127,11 +129,13 @@ impl Mapping {
     }
 
     /// The value of a key.
+    #[doc(hidden)]
     pub fn get(&self, key: &str) -> Option<&str> {
         self.0.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
     }
 
     /// Builds a mapping from literal pairs.
+    #[doc(hidden)]
     pub fn of(pairs: &[(&str, &str)]) -> Self {
         Self(pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect())
     }

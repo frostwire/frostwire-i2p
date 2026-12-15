@@ -1,0 +1,84 @@
+name: ci
+
+# Every step is a Makefile target, so `make <target>` reproduces it (docs/ENGINEERING.md).
+# The repository is private and pays for its minutes: pushes run on Linux only; start the workflow
+# by hand for macOS and Windows.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: make fmt-check
+      - run: make clippy
+      - run: make test
+      - run: make doc
+      - run: make doc-examples
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: make deny
+      # Guards the rust-version claim in Cargo.toml.
+      - run: rustup toolchain install 1.100 --profile minimal
+      - run: make msrv
+
+  other-systems:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - run: make coverage
+      - if: always()
+        run: cat target/coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+  fuzz:
+    # Builds every target and replays the corpora. Fuzzing itself is done by hand: `make fuzz`.
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - run: make fuzz-build
+      - run: make fuzz-replay

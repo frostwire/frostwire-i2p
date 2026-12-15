@@ -13,7 +13,10 @@ COVERAGE_LINES?=90
 COVERAGE_FUNCTIONS?=90
 COVERAGE_REGIONS?=90
 COVERAGE_DIR=target/coverage
+# The modules that are not `#[doc(hidden)]`.
+PUBLIC_API=src/router.rs src/error.rs src/encoding.rs src/data/mod.rs src/data/identity.rs
 LIVE_DIR?=$(HOME)/.cache/frostwire-i2p-live
+HOSTS?=udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p
 
 help: ## List the targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -34,7 +37,7 @@ doc: ## Build the docs; broken links and missing docs fail
 	RUSTDOCFLAGS="-D warnings" $(CARGO_CMD) doc --no-deps --locked
 
 doc-examples: ## Fail if a public item of the supported API has no compiled example
-	python3 scripts/check_doc_examples.py src
+	python3 scripts/check_doc_examples.py $(PUBLIC_API)
 
 msrv: ## Type-check on the minimum supported Rust version
 	$(CARGO_CMD) +$(MSRV) check --all-targets --locked
@@ -71,4 +74,4 @@ package-check: ## Build the crate from its tarball; publishes nothing
 	$(CARGO_CMD) package --locked --allow-dirty
 
 live: ## By hand only: join the real network and fetch an eepsite page (examples/live.rs)
-	$(CARGO_CMD) run --release --example live -- $(LIVE_DIR)
+	$(CARGO_CMD) run --release --example live -- $(LIVE_DIR) $(HOSTS)

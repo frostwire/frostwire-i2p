@@ -1,0 +1,48 @@
+# cargo-deny policy of frostwire-i2p: `make deny`, also in CI. A new licence is a decision for a person.
+
+[graph]
+# Check every platform: a dependency that only builds on macOS still ships.
+all-features = true
+
+[advisories]
+# RustSec database, fetched at run time. A new advisory against a locked
+# dependency fails the job, which is the point of the daily schedule.
+version = 2
+yanked = "deny"
+# Unmaintained crates are reported for every dependency, direct or transitive.
+unmaintained = "all"
+# Each ignore carries the advisory ID and the reason it cannot hurt us. Remove
+# an entry the day the dependency is upgraded past the advisory.
+ignore = [
+]
+
+[licenses]
+version = 2
+# Everything the dependency tree uses today, nothing more. Adding a license is
+# a decision for a human: copyleft needs a look at what linking it implies.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "ISC", # ring, untrusted, rustls-webpki: TLS for reseeding.
+    "CDLA-Permissive-2.0", # webpki-roots: Mozilla's list of root certificates, which is data.
+]
+confidence-threshold = 0.9
+
+[bans]
+# Two versions of one crate bloat the binary and double the audit surface, but
+# most are forced by upstream pins. Warn, so a new duplicate is visible in the
+# job log without blocking; `multiple-versions = "deny"` once the list is short.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+# Crates come from crates.io only. A git or alternate-registry dependency has
+# to be added here on purpose.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
