@@ -9,5 +9,10 @@ you touch the real network.
 4. Everything from the network is hostile: bound it, and never panic on it.
 5. A new dependency needs a line in `DEPENDENCIES.md`; code taken from elsewhere one in `NOTICE`.
    Do not copy from other Rust I2P routers.
+   The crate stays MIT: never port from a GPL file of Java I2P, not even one inside a public domain
+   package. Check the header of each file before you read it; write such a part from the
+   specifications, and if they are not enough, stop and ask.
 6. Publish only capabilities we have. Keep the README's status table honest.
-7. Never tag, publish or change the repository's visibility unasked.
+7. The docs are the manual: the crate page in `src/lib.rs` describes what works today. Change it with
+   the behaviour. Examples run unless they need the network; only those are `no_run`.
+8. Never tag, publish or change the repository's visibility unasked.

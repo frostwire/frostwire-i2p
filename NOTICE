@@ -1,24 +1,39 @@
 frostwire-i2p
 Copyright (c) 2026 FrostWire LLC, MIT License (see LICENSE).
 
-This crate implements the I2P protocols from the public specifications at
-https://i2p.net/en/docs/ and follows the behaviour of the Java I2P router
-(https://github.com/i2p/i2p.i2p, version 2.14.1), whose core, router and streaming
-code is in the public domain except where its LICENSE.txt says otherwise.
+This crate stays under the MIT License. Only sources whose licence allows that may be ported: public
+domain, MIT, BSD, and Apache-2.0 with its notices. What exists only under the GPL or another copyleft
+licence is written from the public I2P specifications at https://i2p.net/en/docs/ or left out.
 
-Read for behaviour and constants, then written anew in Rust. No code was copied:
-  router/java/src/net/i2p/router/transport/ntcp       NTCP2 handshake and frames
-  router/java/src/net/i2p/router/tunnel               build requests, peer selection
-  router/java/src/net/i2p/router/crypto/ratchet       ECIES-X25519-AEAD-Ratchet sessions
-  router/java/src/net/i2p/router/networkdb            reseeding, lookups, stores
-  apps/streaming/java/src                             streaming protocol behaviour
+Sources of the protocols: those specifications, and the behaviour of the Java I2P router
+(https://github.com/i2p/i2p.i2p, version 2.14.1). Its LICENSE.txt puts the router and the streaming
+library in the public domain, except for files that say otherwise. No code was copied. These were read
+for behaviour and constants, then written anew in Rust:
 
-The numbers of I2P's DSA group (src/crypto/sign.rs) are the published ones that
-core/java/src/net/i2p/crypto/CryptoConstants.java also lists. That file is
-Copyright (c) 2003, TheCrypto, under a BSD licence; only the numbers were used.
+  Public domain
+    router/java/src/net/i2p/router/transport/ntcp       NTCP2 handshake and frames
+    router/java/src/net/i2p/router/tunnel               build requests, peer selection
+    router/java/src/net/i2p/router/crypto/ratchet       ECIES-X25519-AEAD-Ratchet sessions
+    router/java/src/net/i2p/router/networkdb            reseeding, lookups, stores
+    router/java/src/net/i2p/data/router                 routing keys
+    apps/streaming/java/src                             streaming protocol behaviour
+  MIT, Copyright (c) 2016 Southern Storm Software, Pty Ltd.
+    core/java/src/net/i2p/crypto/ChaCha20.java and
+    core/java/src/com/southernstorm/noise/.../ChaChaCore.java
+                                                        read for one fact: where the block counter
+                                                        starts. The cipher is the chacha20 crate.
+  BSD, Copyright (c) 2003, TheCrypto
+    core/java/src/net/i2p/crypto/CryptoConstants.java   the published numbers of I2P's DSA group, in
+                                                        src/crypto/sign.rs
 
-Copied as data: installer/resources/certificates/reseed (the public certificates of the
-reseed operators), in src/certs. The .n files are their RSA moduli.
+Not read and not used, because of GPL code in them:
+  SimpleBandwidthEstimator.java (in apps/streaming and in router/transport/udp), adapted from Linux'
+  tcp_westwood.c under the GPLv2. Our congestion control has no bandwidth estimator; it follows the
+  streaming specification.
+  The applications and libraries of Java I2P under the GPL or LGPL, such as i2psnark, i2ptunnel and
+  UPnP.
 
-Nothing was taken from the parts of Java I2P under the GPL, LGPL or other licences
-(i2psnark, i2ptunnel, UPnP, the Noise and SipHash libraries, and so on).
+Copied as data: installer/resources/certificates/reseed, the public certificates of the reseed
+operators, in src/certs. The .n files are their RSA moduli.
+
+Dependencies keep their own licences. deny.toml lists the permitted ones; none is copyleft.

@@ -18,8 +18,9 @@ ignore = [
 
 [licenses]
 version = 2
-# Everything the dependency tree uses today, nothing more. Adding a license is
-# a decision for a human: copyleft needs a look at what linking it implies.
+# This crate stays MIT. Only what is listed here passes, so GPL, LGPL, AGPL, MPL and every other
+# copyleft licence fails `make deny`. Never add one. The list is what the tree uses today; adding a
+# permissive licence is a decision for a human.
 allow = [
     "MIT",
     "Apache-2.0",
