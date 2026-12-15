@@ -165,7 +165,8 @@ fn test_every_message_survives_both_headers() {
             cuts_fail(&short, Message::from_short);
         }
         let mut broken = standard.clone();
-        *broken.last_mut().unwrap() ^= 1;
+        // The checksum itself: it is one byte, so damage elsewhere passes once in 256 times.
+        broken[15] ^= 1;
         assert!(Message::from_standard(&broken).is_err(), "the checksum");
     }
     assert!(matches!(Message::from_short(&[99, 0, 0, 0, 1, 0, 0, 0, 1]).unwrap().body, Body::Other(99)));
