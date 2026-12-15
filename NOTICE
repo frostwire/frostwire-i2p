@@ -37,3 +37,5 @@ Copied as data: installer/resources/certificates/reseed, the public certificates
 operators, in src/certs. The .n files are their RSA moduli.
 
 Dependencies keep their own licences. deny.toml lists the permitted ones; none is copyleft.
+
+Test data: tests/data/elligator2_direct.vec is from https://elligator.org/vectors, under CC0-1.0.

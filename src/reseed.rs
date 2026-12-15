@@ -217,7 +217,13 @@ pub fn read_su3(file: &[u8], now: u64) -> Result<Vec<RouterInfo>> {
 
 /// Downloads one host's reseed file. Blocks.
 pub fn fetch(host: &str) -> Result<Vec<u8>> {
+    // Deprecated for its lack of post-quantum key exchange. A reseed file is public and signed, so
+    // reading the connection years later tells nobody anything; ring spares us aws-lc.
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls = ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(provider).build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
         .https_only(true)
         .timeout_global(Some(TIMEOUT))
         .max_redirects(2)

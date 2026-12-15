@@ -288,6 +288,16 @@ fn test_reseeding_asks_host_after_host_until_it_has_enough() {
 fn test_reseed_files_come_over_https_only() {
     assert!(fetch("http://127.0.0.1:1/").is_err());
     assert!(fetch("https://127.0.0.1:1/").is_err(), "nobody listens");
+    // Somebody who hangs up, but hears the start of a TLS handshake first.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut start = [0; 3];
+        std::io::Read::read_exact(&mut listener.accept().unwrap().0, &mut start).unwrap();
+        start
+    });
+    assert!(fetch(&format!("https://{at}/")).is_err());
+    assert_eq!(server.join().unwrap(), [0x16, 3, 1]);
     assert!(i2p::reseed::read_su3(SU3, u64::from(NOW)).is_err(), "the test signer is not a real one");
 }
 

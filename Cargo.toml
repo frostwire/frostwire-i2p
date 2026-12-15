@@ -48,7 +48,8 @@ chacha20 = "0.10"
 chacha20poly1305 = "0.11"
 dsa = { version = "0.7", default-features = false }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
-elligator2 = "0.1"
+# Pinned: one release and one author so far. See DEPENDENCIES.md before moving it.
+elligator2 = "=0.1.0"
 flate2 = "1"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 hkdf = "0.13"
@@ -59,16 +60,19 @@ sha2 = "0.11"
 siphasher = { version = "1", default-features = false }
 subtle = "2.6"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "fs", "macros"] }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# `ureq/rustls` would bring aws-lc, a second and much larger crypto library in C, next to ring.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = "1"
 
-# Small debug info: full DWARF makes target/ several times larger for no gain here.
+# No debug info: it makes target/ several times larger. For a backtrace with lines, set
+# CARGO_PROFILE_TEST_DEBUG=line-tables-only.
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
 
 [profile.test]
-debug = "line-tables-only"
+debug = 0
 opt-level = 1
 
 [profile.release]

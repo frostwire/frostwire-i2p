@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
 use i2p::crypto::sign::{SigType, Signer};
-use i2p::crypto::{chacha20_xor, random, random_below};
+use i2p::crypto::{HiddenKeyPair, chacha20_xor, random, random_below};
 
 /// Made with OpenSSL over I2P's DSA group.
 const DSA_PUBLIC: &str = "5543abc47e23bba392cb9b7a6b5e335d7673b63a9f0793108e8a24fdd0e31075534adaff9c50b6d6d1740f7d01ee55ae\
@@ -71,5 +71,35 @@ fn test_signature_types_keep_their_numbers() {
             Ok(kind) => assert_eq!(kind.code(), code),
             Err(_) => assert!(matches!(code, 8..=10 | 12..), "{code}"),
         }
+    }
+}
+
+/// The published vectors of elligator.org; see tests/data/README.md.
+#[test]
+fn test_hidden_keys_decode_as_the_published_vectors_say() {
+    let number = |line: &str| -> [u8; 32] {
+        let digits: Vec<u8> = line.chars().map(|digit| digit.to_digit(16).unwrap() as u8).collect();
+        digits.as_chunks().0.iter().map(|[high, low]| high << 4 | low).collect::<Vec<_>>().try_into().unwrap()
+    };
+    let mut cases = 0;
+    for case in include_str!("data/elligator2_direct.vec").trim().split("\n\n") {
+        let [representative, u, _v] = case.lines().collect::<Vec<_>>()[..] else { panic!("{case}") };
+        let mut wire = number(representative.trim_end_matches(':'));
+        let u = number(u.trim_end_matches(':'));
+        // Senders fill the two high bits with noise; they must not matter.
+        for noise in [0, 0x40, 0x80, 0xc0] {
+            wire[31] = wire[31] & 0x3f | noise;
+            assert_eq!(HiddenKeyPair::decode(&wire), u, "{representative}");
+        }
+        cases += 1;
+    }
+    assert_eq!(cases, 257);
+}
+
+#[test]
+fn test_hidden_keys_decode_to_the_key_they_hide() {
+    for _ in 0..50 {
+        let hidden = HiddenKeyPair::generate();
+        assert_eq!(HiddenKeyPair::decode(&hidden.wire), *hidden.pair.public());
     }
 }

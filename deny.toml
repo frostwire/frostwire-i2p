@@ -27,8 +27,14 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
     "Unicode-3.0",
-    "ISC", # ring, untrusted, rustls-webpki: TLS for reseeding.
-    "CDLA-Permissive-2.0", # webpki-roots: Mozilla's list of root certificates, which is data.
+]
+# Accepted for TLS only, so each crate is named.
+exceptions = [
+    { crate = "ring", allow = ["ISC"] },
+    { crate = "rustls-webpki", allow = ["ISC"] },
+    { crate = "untrusted", allow = ["ISC"] },
+    # Mozilla's list of root certificates, which is data.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]
 confidence-threshold = 0.9
 
