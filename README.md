@@ -46,14 +46,15 @@ One machine, one evening, few runs; expect others to differ.
 
 | | |
 |---|---|
+| First start with an empty data directory: reseeded, tunnels both ways | within 5 s (one run) |
 | First tunnels both ways, with a saved NetDB | 1 to 2 s |
-| SAM session ready (3 tunnels each way, 3 hops) | 3 to 5 s; 21 s once |
-| `.b32.i2p` lookup | 0.4 to 9 s |
-| Stream opened | 1.2 to 3.6 s; 9.8 s when the first packet was lost |
+| SAM session ready (3 tunnels each way, 3 hops) | 3 to 8 s; 15 s and 21 s once each |
+| `.b32.i2p` lookup | 0.4 to 13 s |
+| Stream opened | 0.9 to 4.1 s; 9.8 s and 22 s when packets were lost |
 | An 82,593-byte page | 4.4 to 5.4 s |
-| 1 MiB of random data between two of our own destinations | 7.5 s, 137 KiB/s |
-| Tunnel tests that came back | 35 of 37 in a run of 210 s, 24 of 24 in one of 74 s |
-| Tunnel builds that succeeded | 14 of 23 and 20 of 26 in the same runs |
+| 1 MiB of random data between two of our own destinations | 7.5 to 45 s, 23 to 137 KiB/s in five runs |
+| Tunnel tests that came back | 35 of 37 in a run of 210 s, 23 of 23 in one of 114 s |
+| Tunnel builds that succeeded | 14 of 23 and 17 of 31 in the same runs |
 
 `make live` repeats this by hand. It is never part of CI.
 
