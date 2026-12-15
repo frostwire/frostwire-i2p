@@ -168,6 +168,14 @@ impl Core {
         self.info = info;
     }
 
+    /// All streams and tunnels, one line each, for measurements.
+    pub fn trace(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.clients.values().for_each(|client| client.trace(&mut out));
+        self.tunnels.trace(self.now, &mut out);
+        out
+    }
+
     /// The numbers for the status.
     pub fn counters(&self) -> Counters {
         Counters {

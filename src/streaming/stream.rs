@@ -19,6 +19,12 @@ const INITIAL_RTO: u64 = 7_000;
 const RTO_RANGE: (u64, u64) = (1_000, 45_000);
 /// Transmissions of one packet after which the stream is dead.
 const MAX_TRIES: u32 = 9;
+/// How long to stay on a path although packets come twice, in milliseconds.
+const REROUTE_PAUSE: u64 = 5_000;
+/// Packets sent again when nothing is acknowledged any more.
+const PROBES: usize = 3;
+/// Packets sent again at one time.
+const MAX_AGAIN: usize = 8;
 /// Packets in flight at the start, and at most.
 const WINDOW: (f64, f64) = (6.0, 128.0);
 /// How long an acknowledgement may wait for company, in milliseconds.
@@ -50,6 +56,20 @@ struct Sent {
     tries: u32,
     /// Acknowledgements that said it is missing.
     nacked: u32,
+}
+
+/// How a stream deals with a silence that was longer than its timeout.
+///
+/// Tunnels are chains of TCP links: when one of those stalls, nothing arrives for seconds and then
+/// everything does. So a timeout sends a few packets again and waits for what the answer says.
+#[derive(Clone, Copy)]
+enum Recovery {
+    /// All is well.
+    None,
+    /// The oldest packets went out again, for the first time at this time.
+    Probing(u64),
+    /// The packets sent before this time are lost, and go out again as the window allows.
+    Refilling(u64),
 }
 
 /// What came of a received packet.
@@ -93,7 +113,15 @@ pub struct Stream {
     /// Where slow start ends.
     threshold: f64,
     /// Packets sent before this number do not shrink the window again.
-    recovery: u32,
+    shrunk: u32,
+    /// Window and threshold before they last shrank, in case that was a mistake.
+    before: (f64, f64),
+    /// The shortest round trip, in milliseconds.
+    shortest: u64,
+    /// What became of the last timeout.
+    recovery: Recovery,
+    /// When an acknowledgement last got us further, in milliseconds.
+    progress: u64,
     /// Smoothed round trip and its deviation, in milliseconds.
     rtt: Option<(f64, f64)>,
     /// Retransmission timeout, in milliseconds.
@@ -122,10 +150,28 @@ pub struct Stream {
     dead: bool,
     /// When we last sent and last heard something, in milliseconds.
     last: (u64, u64),
-    /// Set when retransmissions suggest another path.
+    /// Set when the path to the peer seems broken: nothing is acknowledged, or the peer repeats
+    /// itself because our acknowledgements do not arrive.
     pub stuck: bool,
+    /// When repeated packets last made us choose another path, in milliseconds.
+    rerouted: u64,
     /// Packets sent again.
     pub retransmitted: u64,
+    /// What happened so far, for measurements.
+    tally: Tally,
+}
+
+/// Totals of a stream, for measurements.
+#[derive(Default)]
+struct Tally {
+    /// Packets sent for the first time.
+    sent: u64,
+    /// Packets sent again because no acknowledgement came in time.
+    late: u64,
+    /// Packets that came although we had them.
+    repeated: u64,
+    /// Bytes the peer has.
+    acknowledged: u64,
 }
 
 impl Stream {
@@ -145,7 +191,11 @@ impl Stream {
             payload_size: usize::from(MAX_PAYLOAD),
             window: WINDOW.0,
             threshold: WINDOW.1,
-            recovery: 0,
+            shrunk: 0,
+            before: WINDOW,
+            shortest: u64::MAX,
+            recovery: Recovery::None,
+            progress: now,
             rtt: None,
             rto: INITIAL_RTO,
             choked: None,
@@ -161,7 +211,9 @@ impl Stream {
             dead: false,
             last: (now, now),
             stuck: false,
+            rerouted: 0,
             retransmitted: 0,
+            tally: Tally::default(),
         }
     }
 
@@ -250,6 +302,13 @@ impl Stream {
             return heard; // Only an acknowledgement.
         }
         self.unacked += 1;
+        if packet.seq < self.expected || self.early.contains_key(&packet.seq) {
+            self.tally.repeated += 1;
+            if now.saturating_sub(self.rerouted) >= REROUTE_PAUSE {
+                self.rerouted = now;
+                self.stuck = true;
+            }
+        }
         let hurry = packet.seq != self.expected || self.unacked >= ACK_EVERY || packet.has(CLOSE);
         let due = if hurry { now } else { now + ACK_DELAY };
         self.ack_at = Some(self.ack_at.map_or(due, |at| at.min(due)));
@@ -283,11 +342,19 @@ impl Stream {
             .map(|(seq, _)| *seq)
             .collect();
         let mut bytes = 0;
+        let probing = if let Recovery::Probing(since) = self.recovery { Some(since) } else { None };
+        // Packets of which the original arrived, although we gave them up.
+        let mut mistaken = false;
         for seq in &acked {
             let Some(sent) = self.in_flight.remove(seq) else { continue };
             bytes += sent.payload.len();
-            if sent.tries == 1 {
-                self.measure(now.saturating_sub(sent.at));
+            self.tally.acknowledged += sent.payload.len() as u64;
+            let took = now.saturating_sub(sent.at);
+            match probing {
+                Some(since) if sent.at < since => mistaken = true,
+                _ if sent.tries == 1 => self.measure(took),
+                // Nothing is answered that fast: this is about the original.
+                _ => mistaken |= took < self.shortest,
             }
             if self.window < self.threshold {
                 self.window += 1.0;
@@ -297,7 +364,8 @@ impl Stream {
             self.window = self.window.min(WINDOW.1);
         }
         if !acked.is_empty() {
-            self.stuck = false;
+            self.progress = now;
+            self.judge(mistaken);
             // A backed-off timeout returns to what was measured once packets get through.
             self.update_rto();
         }
@@ -309,9 +377,24 @@ impl Stream {
         bytes
     }
 
+    /// Decides what a timeout or a gap was, now that something is acknowledged again.
+    fn judge(&mut self, mistaken: bool) {
+        if mistaken {
+            // Late, not lost. Be more patient for a while.
+            self.recovery = Recovery::None;
+            self.window = self.window.max(self.before.0);
+            self.threshold = self.threshold.max(self.before.1);
+            self.rtt = self.rtt.map(|(mean, deviation)| (mean, deviation.max(mean / 4.0)));
+        } else if let Recovery::Probing(since) = self.recovery {
+            // Only what we sent again arrived.
+            self.recovery = Recovery::Refilling(since);
+        }
+    }
+
     /// Learns from a round trip, in milliseconds.
     #[expect(clippy::cast_precision_loss, reason = "round trips are far below 2^52 ms")]
     fn measure(&mut self, took: u64) {
+        self.shortest = self.shortest.min(took);
         let took = took.min(60_000) as f64;
         self.rtt = Some(match self.rtt {
             None => (took, took / 2.0),
@@ -332,8 +415,9 @@ impl Stream {
 
     /// Reduces the window once per round trip.
     fn shrink(&mut self, seq: u32, factor: f64) {
-        if seq >= self.recovery {
-            self.recovery = self.next_seq;
+        if seq >= self.shrunk {
+            self.shrunk = self.next_seq;
+            self.before = (self.window, self.threshold);
             self.threshold = (self.window * factor).max(2.0);
             self.window = self.threshold;
         }
@@ -342,6 +426,24 @@ impl Stream {
     /// The smoothed round trip in milliseconds, once measured.
     pub fn round_trip(&self) -> Option<f64> {
         self.rtt.map(|(mean, _)| mean)
+    }
+
+    /// One line of numbers for measurements: window, threshold, packets in flight, bytes unsent,
+    /// round trip, its deviation, timeout, then totals: packets sent, sent again, of these late,
+    /// received twice, waiting for an earlier one, and bytes acknowledged.
+    pub fn trace(&self) -> String {
+        let (mean, deviation) = self.rtt.unwrap_or_default();
+        let Tally { sent, late, repeated, acknowledged } = self.tally;
+        format!(
+            "{:.1},{:.1},{},{},{mean:.0},{deviation:.0},{},{sent},{},{late},{repeated},{},{acknowledged}",
+            self.window,
+            self.threshold,
+            self.in_flight.len(),
+            self.unsent.len(),
+            self.rto,
+            self.retransmitted,
+            self.early.len(),
+        )
     }
 
     /// Everything that has to go out now, encoded.
@@ -377,44 +479,75 @@ impl Stream {
 
     /// Sends lost packets again.
     fn resend(&mut self, now: u64, out: &mut Vec<Vec<u8>>) {
-        let rto = self.rto;
+        let oldest = self.in_flight.first_key_value().map(|(seq, sent)| (*seq, sent.at, sent.tries));
+        let Some((oldest, at, tries)) = oldest else { return };
+        let quiet = now.saturating_sub(at.max(self.progress));
+        if tries > 0 && quiet >= self.rto {
+            if !matches!(self.recovery, Recovery::Probing(_)) {
+                self.recovery = Recovery::Probing(now);
+                self.shrunk = 0;
+                self.shrink(oldest, 0.5);
+            }
+            self.stuck = true;
+            let probes: Vec<u32> = self.in_flight.keys().copied().take(PROBES).collect();
+            for seq in probes {
+                self.tally.late += 1;
+                self.send_again(seq, now, out);
+            }
+            self.rto = (self.rto * 2).min(RTO_RANGE.1);
+            return;
+        }
         // Tunnels reorder packets: one that others overtook is lost only if it had the time to
         // arrive and be acknowledged.
-        let patience = self.rtt.map_or(rto, |(mean, deviation)| whole(2.0_f64.mul_add(deviation, mean)));
-        let due: Vec<(u32, bool)> = self
+        let patience = self.rtt.map_or(self.rto, |(mean, deviation)| whole(3.0_f64.mul_add(deviation, mean)));
+        let missing: Vec<u32> = self
             .in_flight
             .iter()
-            .filter_map(|(seq, sent)| {
-                let late = sent.tries > 0 && now.saturating_sub(sent.at) >= rto;
-                let missing = sent.nacked >= 3 && now.saturating_sub(sent.at) >= patience;
-                (sent.tries == 0 || late || missing).then_some((*seq, late))
-            })
-            .take(8)
+            .filter(|(_, sent)| sent.nacked >= 3 && now.saturating_sub(sent.at) >= patience)
+            .map(|(seq, _)| *seq)
+            .take(MAX_AGAIN)
             .collect();
-        let late = due.iter().find(|(_, late)| *late).map(|(seq, _)| *seq);
-        let mut lost = None;
-        for (seq, _) in due {
-            let Some(sent) = self.in_flight.get_mut(&seq) else { continue };
-            if sent.tries >= MAX_TRIES {
-                self.dead = true;
-                return;
-            }
-            self.retransmitted += u64::from(sent.tries > 0);
-            lost = lost.max((sent.tries > 0).then_some(seq));
-            self.stuck |= sent.tries > 0;
-            sent.tries += 1;
-            sent.at = now;
-            sent.nacked = 0;
-            let (flags, payload) = (sent.flags, sent.payload.clone());
-            let packet = self.packet(seq, flags, payload);
-            out.push(self.encode(&packet));
+        for seq in &missing {
+            self.send_again(*seq, now, out);
         }
-        if let Some(seq) = late {
-            self.shrink(seq, 0.5);
-            self.rto = (self.rto * 2).min(RTO_RANGE.1);
-        } else if let Some(seq) = lost {
-            self.shrink(seq, 0.6);
+        if let Some(seq) = missing.last() {
+            self.shrink(*seq, 0.6);
         }
+        self.refill(now, out);
+        if tries == 0 {
+            self.send_again(0, now, out); // The opening packet, for the first time.
+        }
+    }
+
+    /// Sends again what a broken path swallowed, as far as the window allows.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "between 1 and 128")]
+    fn refill(&mut self, now: u64, out: &mut Vec<Vec<u8>>) {
+        let Recovery::Refilling(since) = self.recovery else { return };
+        let lost: Vec<u32> =
+            self.in_flight.iter().filter(|(_, sent)| sent.at < since).map(|(seq, _)| *seq).collect();
+        if lost.is_empty() {
+            self.recovery = Recovery::None;
+        }
+        let room = (self.window as usize).saturating_sub(self.in_flight.len() - lost.len());
+        for seq in lost.into_iter().take(room.min(MAX_AGAIN)) {
+            self.send_again(seq, now, out);
+        }
+    }
+
+    /// Sends one packet in flight, or ends the stream if that was tried too often.
+    fn send_again(&mut self, seq: u32, now: u64, out: &mut Vec<Vec<u8>>) {
+        let Some(sent) = self.in_flight.get_mut(&seq) else { return };
+        if sent.tries >= MAX_TRIES {
+            self.dead = true;
+            return;
+        }
+        self.retransmitted += u64::from(sent.tries > 0);
+        sent.tries += 1;
+        sent.at = now;
+        sent.nacked = 0;
+        let (flags, payload) = (sent.flags, sent.payload.clone());
+        let packet = self.packet(seq, flags, payload);
+        out.push(self.encode(&packet));
     }
 
     /// Packs and sends new data as far as the window allows.
@@ -423,6 +556,9 @@ impl Stream {
         let choked = self.choked.is_some_and(|since| now.saturating_sub(since) < CHOKE_LIMIT);
         if !self.open || choked {
             return;
+        }
+        if self.in_flight.is_empty() {
+            self.progress = now; // The timeout counts from here.
         }
         while self.in_flight.len() < self.window as usize {
             let size = self.unsent.len().min(self.payload_size);
@@ -433,6 +569,7 @@ impl Stream {
             let payload: Vec<u8> = self.unsent.drain(..size).collect();
             let flags = if last { CLOSE } else { 0 };
             self.close_sent |= last;
+            self.tally.sent += 1;
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
             let packet = self.packet(seq, flags, payload.clone());

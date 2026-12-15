@@ -105,6 +105,12 @@ struct Wire {
     finished: [bool; 2],
     /// Out of 100 packets, how many get lost.
     loss: u64,
+    /// The shortest way from end to end, in milliseconds.
+    delay: u64,
+    /// How often the link holds everything back, and for how long, in milliseconds.
+    stalls: Option<(u64, u64)>,
+    /// Whether the path from each end swallows everything, until that end asks for another.
+    dead: [bool; 2],
     now: u64,
     /// State of the link's own random numbers, so that every run is the same.
     seed: u64,
@@ -124,6 +130,9 @@ impl Wire {
             heard: [vec![], vec![]],
             finished: [false; 2],
             loss,
+            delay: 300,
+            stalls: None,
+            dead: [false; 2],
             now,
             seed: 88_172_645_463_325_252,
         }
@@ -158,9 +167,18 @@ impl Wire {
             if from == 1 && self.ends[1].peer_id() == 0 {
                 continue;
             }
-            for raw in self.ends[from].poll(self.now) {
-                if self.below(100) >= self.loss {
-                    let at = self.now + 300 + self.below(200);
+            let packets = self.ends[from].poll(self.now);
+            if std::mem::take(&mut self.ends[from].stuck) {
+                self.dead[from] = false;
+            }
+            for raw in packets {
+                if self.below(100) >= self.loss && !self.dead[from] {
+                    let mut at = self.now + self.delay + self.below(200);
+                    if let Some((every, len)) = self.stalls
+                        && at % every < len
+                    {
+                        at = at - at % every + len;
+                    }
                     self.flying.push((at, 1 - from, raw));
                 }
             }
@@ -255,4 +273,46 @@ fn test_silence_kills_a_stream_and_a_reset_ends_it_at_once() {
 fn test_opening_packets_name_their_receiver() {
     let nacks = Packet::receiver_nacks(&Hash([1; 32]));
     assert_eq!(nacks, [0x0101_0101; 8]);
+}
+
+/// Sends 4 MB over a link with a round trip of 1.1 s, as measured on the live network; returns
+/// KiB/s and how many packets went out again.
+fn rate(change: impl FnOnce(&mut Wire)) -> (u64, u64) {
+    let mut wire = Wire::new(0);
+    wire.delay = 450;
+    change(&mut wire);
+    let down = data(4_000_000);
+    wire.ends[1].write(&down);
+    wire.ends[1].close(wire.now);
+    wire.ends[0].close(wire.now);
+    let took = wire.finish();
+    assert!(wire.heard[0] == down);
+    (4_000_000 / 1024 / took, wire.ends[1].retransmitted)
+}
+
+#[test]
+fn test_speed_survives_what_tunnels_do() {
+    let calm = rate(|_| {});
+    // Every 20 s nothing arrives for 2.5 s, and then everything does. Nothing is lost.
+    let stalls = rate(|wire| wire.stalls = Some((20_000, 2_500)));
+    let lossy = rate(|wire| wire.loss = 1);
+    // The window allows 170. Taking delays for losses once left 32, 16 and 17.
+    assert!(calm.0 > 120 && stalls.0 > 100 && lossy.0 > 60, "{calm:?} {stalls:?} {lossy:?}");
+    assert!(calm.1 < 100 && stalls.1 < 120, "{calm:?} {stalls:?}");
+}
+
+#[test]
+fn test_a_dead_way_back_is_left_by_whoever_uses_it() {
+    let mut wire = Wire::new(0);
+    wire.ends[1].write(&data(400_000));
+    while wire.heard[0].len() < 100_000 {
+        wire.step();
+    }
+    // The acknowledgements vanish from now on. Only their sender can choose another way.
+    wire.dead[0] = true;
+    let start = wire.now;
+    while wire.heard[0].len() < 400_000 {
+        wire.step();
+        assert!(wire.now - start < 30_000, "{} bytes", wire.heard[0].len());
+    }
 }

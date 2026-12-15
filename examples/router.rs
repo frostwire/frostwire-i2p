@@ -5,11 +5,12 @@
 //! input ends (Ctrl-D). Prints a line about it now and then.
 //!
 //! `cargo run --release --example router -- DATA_DIR [SAM_ADDRESS]`; the address is 127.0.0.1:7656
-//! unless given.
+//! unless given. With `I2P_TRACE=FILE` it also writes a line about each stream and tunnel every
+//! second, each with the time in milliseconds in front: see `Stream::trace` and `Tunnels::trace`.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use i2p::{Config, Router, Status};
 
@@ -51,8 +52,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = std::io::stdin().read_to_end(&mut Vec::new());
         let _ = closed.send(());
     });
-    while let Err(RecvTimeoutError::Timeout) = input_closed.recv_timeout(PACE) {
-        println!("{}", describe(&router.status()));
+    let mut trace = std::env::var_os("I2P_TRACE").map(std::fs::File::create).transpose()?;
+    let pace = if trace.is_some() { Duration::from_secs(1) } else { PACE };
+    let mut printed = Instant::now();
+    while let Err(RecvTimeoutError::Timeout) = input_closed.recv_timeout(pace) {
+        if let Some(file) = &mut trace {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+            for line in router.trace() {
+                writeln!(file, "{now},{line}")?;
+            }
+        }
+        if printed.elapsed() >= PACE {
+            printed = Instant::now();
+            println!("{}", describe(&router.status()));
+        }
     }
     router.stop();
     println!("stopped");

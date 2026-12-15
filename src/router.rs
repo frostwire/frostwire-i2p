@@ -292,6 +292,12 @@ impl Router {
         status
     }
 
+    /// All streams and tunnels, one line each (`Core::trace`), for `examples/router.rs --trace`.
+    #[doc(hidden)]
+    pub fn trace(&self) -> Vec<String> {
+        self.handle.trace()
+    }
+
     /// Where the SAM bridge listens, with the real port; `None` if [`Config::sam`] is off.
     ///
     /// ```

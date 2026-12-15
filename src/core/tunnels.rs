@@ -66,6 +66,8 @@ struct Tunnel {
     tested: u64,
     /// Failed tests since the last good one.
     failures: u32,
+    /// How long its last good test took, through it and a partner, in milliseconds.
+    delay: Option<u64>,
     /// Puts inbound messages together.
     assembler: Assembler,
 }
@@ -132,6 +134,19 @@ impl Tunnels {
     /// Totals for the status.
     pub fn stats(&self) -> TunnelStats {
         TunnelStats { inbound: self.inbound.len(), outbound: self.outbound.len(), ..self.stats }
+    }
+
+    /// A line for each tunnel: `T`, its owner (`-` is the router), direction, number, the delay of
+    /// its last good test, failed tests, and milliseconds left.
+    pub fn trace(&self, now: u64, out: &mut Vec<String>) {
+        let line = |way: &str, id: u32, tunnel: &Tunnel| {
+            let owner = tunnel.owner.map_or("-".to_owned(), |owner| owner.to_string());
+            let delay = tunnel.delay.map_or(String::new(), |delay| delay.to_string());
+            let left = tunnel.expires.saturating_sub(now);
+            format!("T,{owner},{way},{id},{delay},{},{left}", tunnel.failures)
+        };
+        out.extend(self.inbound.values().map(|tunnel| line("in", tunnel.entry_id, tunnel)));
+        out.extend(self.outbound.iter().map(|(id, tunnel)| line("out", *id, tunnel)));
     }
 
     /// The routers our tunnels need a link to.
@@ -299,6 +314,7 @@ impl Core {
             expires: pending.since + u64::from(LIFETIME) * 1000,
             tested: self.now.saturating_sub(TEST_EVERY - 2000),
             failures: 0,
+            delay: None,
             assembler: Assembler::default(),
         };
         if let Some(our_end) = pending.inbound {
@@ -408,10 +424,12 @@ impl Core {
     pub(super) fn test_passed(&mut self, id: u32) -> bool {
         let Some(test) = self.tunnels.tests.remove(&id) else { return false };
         self.tunnels.stats.tests_passed += 1;
+        let delay = self.now.saturating_sub(test.since);
         let (out, back) = test.tunnels;
         let pair = [self.tunnels.outbound.get_mut(&out), self.tunnels.inbound.get_mut(&back)];
         for tunnel in pair.into_iter().flatten() {
             tunnel.failures = 0;
+            tunnel.delay = Some(delay);
         }
         true
     }

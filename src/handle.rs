@@ -36,6 +36,8 @@ pub enum Command {
     CloseStream(ClientId, u32),
     /// Find the destination behind a hash.
     Resolve(Hash, oneshot::Sender<Result<Destination>>),
+    /// Describe all streams and tunnels, for measurements.
+    Trace(oneshot::Sender<Vec<String>>),
     /// Stop the router.
     Stop,
 }
@@ -55,6 +57,7 @@ impl Command {
             Self::Write(client, stream, data) => core.write(client, stream, &data, now),
             Self::CloseStream(client, stream) => core.close_stream(client, stream, now),
             Self::Resolve(key, reply) => core.resolve(key, reply, now),
+            Self::Trace(reply) => drop(reply.send(core.trace())),
             Self::Stop => {}
         }
     }
@@ -94,6 +97,14 @@ impl Handle {
     pub async fn resolve(&self, key: Hash) -> Result<Destination> {
         let (reply, answer) = oneshot::channel();
         self.call(Command::Resolve(key, reply), answer).await?
+    }
+
+    /// Describes all streams and tunnels. Blocks; for use outside of the runtime.
+    pub fn trace(&self) -> Vec<String> {
+        let (reply, answer) = oneshot::channel();
+        // A stopped router has none.
+        let sent = self.0.blocking_send(Command::Trace(reply));
+        sent.ok().and_then(|()| answer.blocking_recv().ok()).unwrap_or_default()
     }
 
     /// Asks the driver to stop.

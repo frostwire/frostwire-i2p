@@ -152,6 +152,8 @@ struct Peer {
     lease: Option<Lease>,
     /// The outbound tunnel in use.
     tunnel: Option<u32>,
+    /// How often the path to it changed.
+    switches: u64,
     /// The version of our lease set it got last, how often, and when.
     given: (u32, u32, u64),
     /// When it was last used, in milliseconds.
@@ -198,6 +200,20 @@ impl Client {
     /// The tunnels it wants.
     pub(super) const fn pool(&self) -> PoolSettings {
         PoolSettings { quantity: self.settings.quantity, length: self.settings.length }
+    }
+
+    /// A line for each stream: `S`, our client, stream, peer, its numbers ([`Stream::trace`]), the
+    /// outbound tunnel and the lease in use, and how often the lease changed.
+    pub(super) fn trace(&self, out: &mut Vec<String>) {
+        for (number, connection) in &self.streams {
+            let peer = self.peers.get(&connection.peer);
+            let tunnel = peer.and_then(|peer| peer.tunnel).unwrap_or(0);
+            let lease = peer.and_then(|peer| peer.lease).map_or(0, |lease| lease.tunnel);
+            let switches = peer.map_or(0, |peer| peer.switches);
+            let (name, numbers) = (connection.peer.b32(), connection.stream.trace());
+            let name = name.get(..6).unwrap_or_default();
+            out.push(format!("S,{},{number},{name},{numbers},{tunnel},{lease},{switches}", self.id));
+        }
     }
 
     /// How many streams are open.
@@ -546,6 +562,7 @@ impl Core {
         let Some(lease) = lease else {
             return self.forget_lease_set(&to); // The next packet looks for a newer one.
         };
+        peer.switches += u64::from(peer.lease != Some(lease));
         peer.lease = Some(lease);
         let favorite = peer.tunnel;
         let delivery = Delivery::Tunnel(lease.gateway, lease.tunnel);

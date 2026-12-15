@@ -20,3 +20,6 @@ start it by hand for macOS and Windows.
   committing the corpus, then `make fuzz-clean`. `examples/fuzz_seeds.rs` writes valid inputs.
 - Live checks: `make live`. It asks reseed hosts only when fewer than 40 routers are known; keep its
   data directory between runs.
+- Speed: `I2P_TRACE=FILE` makes `examples/router.rs` write a line about each stream and tunnel every
+  second. Single transfers differ by a factor of three, so compare several runs of both builds, made
+  at the same time.

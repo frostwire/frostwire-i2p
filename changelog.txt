@@ -6,3 +6,5 @@ UNRELEASED
   - Fix: a router that knew few others often failed to find a destination that
     was online. A search now fetches the closer floodfills it hears of from the
     one that named them, and waits for them before it asks farther ones.
+  - Fix: streams took delayed packets for lost ones and slowed down for them, and
+    one whose acknowledgements stopped arriving stood still.
