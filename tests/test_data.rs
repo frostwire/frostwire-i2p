@@ -14,7 +14,7 @@ use i2p::data::{Address, Destination, Hash, Keys, Lease, LeaseSet, Mapping, Rout
 use i2p::encoding::{base32_decode, base32_encode, base64_decode, base64_encode};
 use i2p::i2np::{Body, Entry, Lookup, LookupKind, Message, Store, gunzip, gzip, unpack_router};
 use i2p::netdb::{NetDb, routing_key, utc_date};
-use i2p::reseed::{unzip, verify_su3, verify_su3_with};
+use i2p::reseed::{fetch, reseed_from, unzip, verify_su3, verify_su3_with};
 
 const NOW: u32 = common::NOW;
 const NOW_MS: u64 = NOW as u64 * 1000;
@@ -160,6 +160,10 @@ fn test_every_message_survives_both_headers() {
         assert_eq!(read.to_standard(), standard);
         assert_eq!(Message::from_short(&short).unwrap().to_short(), short);
         cuts_fail(&standard, Message::from_standard);
+        // The short header has no checksum: here the payload's own parser must notice.
+        if !matches!(&message.body, Body::Store(Store { entry: Entry::LeaseSet(_), .. })) {
+            cuts_fail(&short, Message::from_short);
+        }
         let mut broken = standard.clone();
         *broken.last_mut().unwrap() ^= 1;
         assert!(Message::from_standard(&broken).is_err(), "the checksum");
@@ -257,4 +261,84 @@ fn test_reseed_files_are_used_only_if_a_known_signer_vouches_for_them() {
         assert!(verify_su3_with(&broken, now, known(now)).is_err(), "byte {at}");
     }
     assert!(unzip(b"no archive").is_err());
+}
+
+#[test]
+fn test_reseeding_asks_host_after_host_until_it_has_enough() {
+    let hosts = ["a", "b", "c", "d"];
+    let info = |number| describe(&Keys::router(), number, "XfR");
+    let refuse = |_: &str| Err(i2p::Error::Timeout);
+    // All fail: the last error, after as many tries as allowed.
+    let mut log = Vec::new();
+    assert!(matches!(reseed_from(&hosts, 9, 3, refuse, |line| log.push(line)), Err(i2p::Error::Timeout)));
+    assert!(log.len() == 3 && log[0].contains("failed: timed out"), "{log:?}");
+    assert!(reseed_from(&[], 9, 3, refuse, |_| {}).is_err());
+    // One fails, two bring a router each, and then it is enough.
+    let mut asked = HashSet::new();
+    let ask = |host: &str| {
+        assert!(asked.insert(host.to_owned()), "no host twice");
+        if asked.len() == 1 { Err(i2p::Error::Timeout) } else { Ok(vec![info(asked.len())]) }
+    };
+    assert_eq!(reseed_from(&hosts, 2, 4, ask, |_| {}).unwrap().len(), 2);
+    assert_eq!(asked.len(), 3);
+}
+
+#[test]
+fn test_reseed_files_come_over_https_only() {
+    assert!(fetch("http://127.0.0.1:1/").is_err());
+    assert!(fetch("https://127.0.0.1:1/").is_err(), "nobody listens");
+    assert!(i2p::reseed::read_su3(SU3, u64::from(NOW)).is_err(), "the test signer is not a real one");
+}
+
+/// A message of a type with a payload, as it comes over a link.
+fn short(kind: u8, payload: &[u8]) -> i2p::Result<Message> {
+    Message::from_short(&[&[kind, 0, 0, 0, 1, 0, 0, 0, 1], payload].concat())
+}
+
+#[test]
+fn test_payloads_that_break_the_rules_are_errors() {
+    let (lookup, short_build, reply) = (2, 25, 26);
+    for kind in [short_build, reply] {
+        assert!(short(kind, &[0]).is_err(), "no records");
+        assert!(short(kind, &[&[9][..], &[0; 9 * 218]].concat()).is_err(), "more than eight");
+    }
+    let ask = |flags: u8, rest: &[u8]| short(lookup, &[&[1; 64][..], &[flags], rest].concat());
+    assert!(ask(0, &[0, 0]).is_ok());
+    assert!(ask(0, &[0xff; 2_000]).is_err(), "too many excluded peers");
+    assert!(ask(0x02, &[0; 100]).is_err(), "reply encryption we do not know");
+    assert!(ask(0x10, &[&[0; 34][..], &[2], &[0; 64]].concat()).is_err(), "two reply tags");
+    let store = |kind: u8| short(1, &[&[1; 32][..], &[kind], &[0; 4]].concat()).unwrap();
+    assert!(matches!(store(5).body, Body::Store(Store { entry: Entry::Other(5), .. })));
+}
+
+#[test]
+fn test_mappings_parse_only_as_pairs() {
+    let read = |body: &[u8]| {
+        let raw = [&(body.len() as u16).to_be_bytes()[..], body].concat();
+        Mapping::read(&mut i2p::wire::Reader::new(&raw))
+    };
+    let whole = b"\x01a=\x01b;\x01c=\x00;";
+    let mapping = read(whole).unwrap();
+    assert_eq!((mapping.get("a"), mapping.get("c"), mapping.get("d")), (Some("b"), Some(""), None));
+    for len in 0..whole.len() {
+        assert_eq!(read(&whole[..len]).is_ok(), len == 0 || len == 6, "{len} bytes");
+    }
+    assert!(read(b"\x01a:\x01b;").is_err() && read(b"\x01a=\x01b,").is_err());
+    assert!(read(b"\x01\xff=\x01b;").is_err(), "not UTF-8");
+}
+
+#[test]
+fn test_addresses_need_whole_keys() {
+    let address = |s: &str, i: &str| Address {
+        cost: 1,
+        style: "NTCP2".into(),
+        options: Mapping::of(&[("host", "9.8.7.6"), ("port", "80"), ("s", s), ("i", i), ("v", "2")]),
+    };
+    let (key, iv) = (base64_encode(&[9; 32]), base64_encode(&[9; 16]));
+    assert!(address(&key, &iv).dialable_ntcp2());
+    for (s, i) in [(&*iv, &*iv), (&key, &key), ("?", &iv), (&key, "?"), ("", "")] {
+        assert!(!address(s, i).dialable_ntcp2(), "{s} {i}");
+    }
+    let bare = Address { cost: 1, style: "NTCP2".into(), options: Mapping::default() };
+    assert!(bare.socket().is_none() && bare.static_key().is_none() && bare.iv().is_none());
 }

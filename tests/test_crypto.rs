@@ -63,3 +63,13 @@ fn test_chacha20_starts_at_block_one() {
     chacha20_xor(&key, counter, &mut plain);
     assert_eq!(sealed[..100], plain);
 }
+
+#[test]
+fn test_signature_types_keep_their_numbers() {
+    for code in 0..40 {
+        match SigType::from_code(code) {
+            Ok(kind) => assert_eq!(kind.code(), code),
+            Err(_) => assert!(matches!(code, 8..=10 | 12..), "{code}"),
+        }
+    }
+}

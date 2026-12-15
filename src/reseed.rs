@@ -216,7 +216,7 @@ pub fn read_su3(file: &[u8], now: u64) -> Result<Vec<RouterInfo>> {
 }
 
 /// Downloads one host's reseed file. Blocks.
-fn fetch(host: &str) -> Result<Vec<u8>> {
+pub fn fetch(host: &str) -> Result<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(TIMEOUT))
@@ -231,8 +231,19 @@ fn fetch(host: &str) -> Result<Vec<u8>> {
 
 /// Asks random hosts, one after the other, until `wanted` router infos came in or `tries` hosts
 /// were asked. Blocks for up to 45 seconds per host. `log` hears about each host.
-pub fn reseed(wanted: usize, tries: usize, now: u64, mut log: impl FnMut(String)) -> Result<Vec<RouterInfo>> {
-    let mut hosts = HOSTS.to_vec();
+pub fn reseed(wanted: usize, tries: usize, now: u64, log: impl FnMut(String)) -> Result<Vec<RouterInfo>> {
+    reseed_from(HOSTS, wanted, tries, |host| read_su3(&fetch(host)?, now), log)
+}
+
+/// [`reseed`] with other hosts and another way to ask one.
+pub fn reseed_from(
+    hosts: &[&str],
+    wanted: usize,
+    tries: usize,
+    mut ask: impl FnMut(&str) -> Result<Vec<RouterInfo>>,
+    mut log: impl FnMut(String),
+) -> Result<Vec<RouterInfo>> {
+    let mut hosts = hosts.to_vec();
     let mut found = std::collections::HashMap::new();
     let mut last = Error::Network("no reseed host left".to_owned());
     for _ in 0..tries {
@@ -240,7 +251,7 @@ pub fn reseed(wanted: usize, tries: usize, now: u64, mut log: impl FnMut(String)
             break;
         }
         let host = hosts.swap_remove(random_below(hosts.len()));
-        match fetch(host).and_then(|file| read_su3(&file, now)) {
+        match ask(host) {
             Ok(infos) => {
                 log(format!("reseed: {} router infos from {host}", infos.len()));
                 found.extend(infos.into_iter().map(|info| (info.hash(), info)));

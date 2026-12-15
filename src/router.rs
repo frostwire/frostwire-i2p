@@ -227,6 +227,16 @@ impl Router {
     /// assert!(Router::start(Config::new("/dev/null/i2p")).is_err());
     /// ```
     pub fn start(config: Config) -> Result<Self> {
+        Self::start_via(config, |at| at)
+    }
+
+    /// [`Router::start`] for tests: `route` says where a dialed address really leads. What may be
+    /// dialed is decided before, so private addresses stay off limits.
+    #[doc(hidden)]
+    pub fn start_via(
+        config: Config,
+        route: impl Fn(SocketAddr) -> SocketAddr + Send + Sync + 'static,
+    ) -> Result<Self> {
         if config.sam.is_some_and(|at| !at.ip().is_loopback()) {
             return Err(Error::Invalid("the SAM bridge must listen on a loopback address"));
         }
@@ -246,7 +256,7 @@ impl Router {
             Some(at) => Some(runtime.block_on(crate::sam::listen(at, handle.clone(), &config.data_dir))?),
             None => None,
         };
-        let driver = Driver::new(config, shared.clone())?;
+        let driver = Driver::new(config, shared.clone(), Box::new(route))?;
         let watched = shared.clone();
         let driving = runtime.spawn(driver.run(receiver));
         runtime.spawn(async move {
@@ -377,8 +387,13 @@ struct LinkTask {
     abort: AbortHandle,
 }
 
+/// Where a dialed address really leads.
+type Route = Box<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>;
+
 /// Owns the sockets and the core.
 struct Driver {
+    /// Maps addresses before dialing; only tests change any.
+    route: Route,
     /// The settings.
     config: Config,
     /// Status and counters.
@@ -409,13 +424,14 @@ struct Driver {
 
 impl Driver {
     /// Loads or makes keys and loads the NetDB.
-    fn new(config: Config, shared: Arc<Shared>) -> Result<Self> {
+    fn new(config: Config, shared: Arc<Shared>, route: Route) -> Result<Self> {
         let (keys, transport) = load_keys(&config.data_dir.join("router.keys"))?;
         let info = describe(&keys, &transport)?;
         let mut netdb = NetDb::new(info.hash());
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
         let core = Core::new(keys.clone(), info.clone(), netdb, now_ms());
         Ok(Self {
+            route,
             config,
             shared,
             keys,
@@ -527,7 +543,7 @@ impl Driver {
         let router = info.hash();
         let target = info.ntcp2().and_then(|address| {
             let peer = Peer { hash: router, static_key: address.static_key()?, iv: address.iv()? };
-            Some((address.socket()?, peer))
+            Some(((self.route)(address.socket()?), peer))
         });
         let (ours, our_info) = (self.transport.clone(), self.info.clone());
         let (shared, events) = (self.shared.clone(), events.clone());
