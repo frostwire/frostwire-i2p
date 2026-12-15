@@ -152,6 +152,38 @@ fn test_a_stream_survives_losses_and_the_end_of_its_tunnels() {
     }
 }
 
+/// Speed is judged by these numbers, so they have to be right.
+#[test]
+fn test_a_trace_tells_what_streams_and_tunnels_do() {
+    let mut net = Net::new(60, 2, 60);
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let mut stream = connect(&mut net, &alice, bob.keys.public()).unwrap();
+    let other = bob.incoming.try_recv().unwrap();
+    write(&mut net, 1, &other, &vec![7; 60_000]);
+    assert_eq!(read(&mut net, &mut stream, 60).0.len(), 60_000);
+    // Tunnels are tested every 45 s.
+    net.run(100, |_| false);
+    let lines = |net: &Net, core: usize, kind: &str| -> Vec<Vec<String>> {
+        let lines = net.cores[core].1.trace();
+        let split = lines.iter().map(|line| line.split(',').map(str::to_owned).collect::<Vec<_>>());
+        split.filter(|fields| fields[0] == kind).collect()
+    };
+    let streams = lines(&net, 1, "S");
+    assert_eq!(streams.len(), 1);
+    let sender = &streams[0];
+    assert_eq!((sender.len(), &*sender[3]), (20, &alice.keys.public().hash().b32()[..6]));
+    let number = |at: usize| sender[at].parse::<f64>().unwrap();
+    // Nothing is in flight or unsent, and everything was acknowledged after a round trip.
+    assert!(number(6) == 0.0 && number(7) == 0.0 && number(8) > 0.0, "{sender:?}");
+    assert!(number(11) >= 34.0 && number(16) >= 60_000.0, "{sender:?}");
+    // It writes into a tunnel that the other router reads from, through one of its own.
+    let (here, there) = (lines(&net, 1, "T"), lines(&net, 0, "T"));
+    assert!(there.iter().any(|tunnel| tunnel[2] == "in" && tunnel[3] == sender[18]), "{sender:?} {there:?}");
+    assert!(here.iter().any(|tunnel| tunnel[2] == "out" && tunnel[3] == sender[17]), "{sender:?} {here:?}");
+    let tested = here.iter().filter(|tunnel| tunnel[4].parse::<u64>().is_ok_and(|delay| delay > 0));
+    assert!(tested.count() > 3, "{here:?}");
+}
+
 #[test]
 fn test_names_resolve_and_unknown_ones_fail() {
     let mut net = Net::new(60, 2, 60);

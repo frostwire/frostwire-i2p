@@ -121,6 +121,7 @@ fn test_a_router_links_to_others_talks_and_says_goodbye() {
         assert!(Instant::now() < end, "no message came");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(router.trace().is_empty(), "a trace lists tunnels that work, and streams");
     router.stop();
     let end = Instant::now() + Duration::from_secs(10);
     while seen.goodbyes.load(Ordering::Relaxed) == 0 {
