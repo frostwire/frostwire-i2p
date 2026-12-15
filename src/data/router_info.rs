@@ -1,0 +1,212 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! RouterInfo: what a router publishes about itself.
+#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use super::{Hash, Identity, Keys, Mapping};
+use crate::encoding::base64_decode;
+use crate::error::{Error, Result};
+use crate::wire::{Put, Reader};
+
+/// The most addresses a router may list. Real ones list at most six or so.
+const MAX_ADDRESSES: u8 = 32;
+
+/// One transport address of a router.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct Address {
+    /// Lower is preferred.
+    pub cost: u8,
+    /// `NTCP2` or `SSU2`.
+    pub style: String,
+    /// Host, port, keys and capabilities.
+    pub options: Mapping,
+}
+
+impl Address {
+    /// Where to dial this address, when it is published with a literal IP address.
+    pub fn socket(&self) -> Option<SocketAddr> {
+        let ip: IpAddr = self.options.get("host")?.parse().ok()?;
+        let port: u16 = self.options.get("port")?.parse().ok()?;
+        (port != 0).then(|| SocketAddr::new(ip, port))
+    }
+
+    /// The transport's static public key.
+    pub fn static_key(&self) -> Option<[u8; 32]> {
+        base64_decode(self.options.get("s")?).ok()?.try_into().ok()
+    }
+
+    /// The IV that hides NTCP2's ephemeral keys.
+    pub fn iv(&self) -> Option<[u8; 16]> {
+        base64_decode(self.options.get("i")?).ok()?.try_into().ok()
+    }
+
+    /// Whether this is an NTCP2 address we can dial: a public IPv4 address, version 2, with keys.
+    pub fn dialable_ntcp2(&self) -> bool {
+        matches!(self.style.as_str(), "NTCP2" | "NTCP")
+            && self.options.get("v").is_some_and(|versions| versions.split(',').any(|v| v == "2"))
+            && self.static_key().is_some()
+            && self.iv().is_some()
+            && self.socket().is_some_and(|at| at.is_ipv4() && is_public(at.ip()))
+    }
+}
+
+/// Whether an address can exist on the public internet. A RouterInfo is untrusted, and must not be
+/// able to point us at the local network.
+pub(crate) fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_documentation()
+                || a == 0
+                || a >= 224
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (b == 18 || b == 19)))
+        }
+        IpAddr::V6(v6) => v6.segments().first().is_some_and(|first| first & 0xe000 == 0x2000),
+    }
+}
+
+/// A router's signed self-description. Cheap to clone.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct RouterInfo(Arc<Inner>);
+
+/// The parsed fields of a [`RouterInfo`].
+#[derive(Debug)]
+struct Inner {
+    /// The exact signed bytes.
+    raw: Vec<u8>,
+    /// Who it describes.
+    identity: Identity,
+    /// When it was published, in milliseconds since the epoch.
+    published: u64,
+    /// How to reach it.
+    addresses: Vec<Address>,
+    /// Capabilities, version and so on.
+    options: Mapping,
+}
+
+impl RouterInfo {
+    /// Parses a RouterInfo and checks its signature.
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut reader = Reader::new(data);
+        let identity = Identity::read(&mut reader)?;
+        let published = reader.u64()?;
+        let count = reader.u8()?;
+        if count > MAX_ADDRESSES {
+            return Err(Error::Invalid("too many router addresses"));
+        }
+        let mut addresses = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let cost = reader.u8()?;
+            reader.u64()?; // Expiration, always zero.
+            let style = reader.string()?.to_owned();
+            let options = Mapping::read(&mut reader)?;
+            addresses.push(Address { cost, style, options });
+        }
+        let peers = usize::from(reader.u8()?);
+        reader.bytes(peers.saturating_mul(32))?;
+        let options = Mapping::read(&mut reader)?;
+        let signed_len = data.len().saturating_sub(reader.remaining());
+        let signature = reader.bytes(identity.sig_type().signature_len())?;
+        if !reader.is_empty() {
+            return Err(Error::Invalid("bytes after the router info"));
+        }
+        identity.verify(data.get(..signed_len).ok_or(Error::Truncated)?, signature)?;
+        Ok(Self(Arc::new(Inner { raw: data.to_vec(), identity, published, addresses, options })))
+    }
+
+    /// Signs a RouterInfo for our own router.
+    pub fn create(keys: &Keys, published: u64, addresses: &[Address], options: &Mapping) -> Result<Self> {
+        let mut raw = keys.public().as_bytes().to_vec();
+        raw.put_u64(published);
+        raw.put_u8(u8::try_from(addresses.len()).map_err(|_| Error::Invalid("too many addresses"))?);
+        for address in addresses {
+            raw.put_u8(address.cost);
+            raw.put_u64(0);
+            raw.put_string(&address.style);
+            address.options.write(&mut raw);
+        }
+        raw.put_u8(0);
+        options.write(&mut raw);
+        let signature = keys.sign(&raw);
+        raw.put(&signature);
+        Self::parse(&raw)
+    }
+
+    /// The exact signed bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0.raw
+    }
+
+    /// The router's hash.
+    pub fn hash(&self) -> Hash {
+        self.0.identity.hash()
+    }
+
+    /// The router's identity.
+    pub fn identity(&self) -> &Identity {
+        &self.0.identity
+    }
+
+    /// When it was published, in milliseconds since the epoch.
+    pub fn published(&self) -> u64 {
+        self.0.published
+    }
+
+    /// How to reach it.
+    pub fn addresses(&self) -> &[Address] {
+        &self.0.addresses
+    }
+
+    /// Its options.
+    pub fn options(&self) -> &Mapping {
+        &self.0.options
+    }
+
+    /// Its capability letters.
+    pub fn caps(&self) -> &str {
+        self.0.options.get("caps").unwrap_or_default()
+    }
+
+    /// Whether it has a capability letter.
+    pub fn has_cap(&self, cap: char) -> bool {
+        self.caps().contains(cap)
+    }
+
+    /// Whether it stores NetDB entries for others.
+    pub fn is_floodfill(&self) -> bool {
+        self.has_cap('f')
+    }
+
+    /// The protocol version it claims, as `(major, minor, patch)`.
+    pub fn version(&self) -> (u16, u16, u16) {
+        let mut parts = self.0.options.get("router.version").unwrap_or_default().splitn(3, '.');
+        let mut next = || parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        (next(), next(), next())
+    }
+
+    /// The first NTCP2 address we can dial.
+    pub fn ntcp2(&self) -> Option<&Address> {
+        self.0.addresses.iter().find(|address| address.dialable_ntcp2())
+    }
+
+    /// The /16 network of its dialable address, so a tunnel never takes two hops from one network.
+    pub fn network(&self) -> Option<[u8; 2]> {
+        match self.ntcp2()?.socket()?.ip() {
+            IpAddr::V4(v4) => {
+                let [a, b, ..] = v4.octets();
+                Some([a, b])
+            }
+            IpAddr::V6(_) => None,
+        }
+    }
+}

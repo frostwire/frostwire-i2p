@@ -1,0 +1,8 @@
+/target
+fuzz/target
+fuzz/artifacts
+fuzz/coverage
+*.swp
+.DS_Store
+__pycache__/
+*.pyc
