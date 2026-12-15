@@ -6,16 +6,19 @@ https://i2p.net/en/docs/ and follows the behaviour of the Java I2P router
 (https://github.com/i2p/i2p.i2p, version 2.14.1), whose core, router and streaming
 code is in the public domain except where its LICENSE.txt says otherwise.
 
-Read for behaviour and constants, then written anew in Rust (public domain in Java I2P):
+Read for behaviour and constants, then written anew in Rust. No code was copied:
   router/java/src/net/i2p/router/transport/ntcp       NTCP2 handshake and frames
   router/java/src/net/i2p/router/tunnel               build requests, peer selection
   router/java/src/net/i2p/router/crypto/ratchet       ECIES-X25519-AEAD-Ratchet sessions
   router/java/src/net/i2p/router/networkdb            reseeding, lookups, stores
   apps/streaming/java/src                             streaming protocol behaviour
-  core/java/src/net/i2p/crypto/CryptoConstants.java   the DSA group parameters
+
+The numbers of I2P's DSA group (src/crypto/sign.rs) are the published ones that
+core/java/src/net/i2p/crypto/CryptoConstants.java also lists. That file is
+Copyright (c) 2003, TheCrypto, under a BSD licence; only the numbers were used.
 
 Copied as data: installer/resources/certificates/reseed (the public certificates of the
-reseed operators, public domain), in src/certs. The .n files are their RSA moduli.
+reseed operators), in src/certs. The .n files are their RSA moduli.
 
 Nothing was taken from the parts of Java I2P under the GPL, LGPL or other licences
 (i2psnark, i2ptunnel, UPnP, the Noise and SipHash libraries, and so on).
