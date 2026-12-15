@@ -12,6 +12,7 @@ use crate::crypto::random;
 use crate::data::{Destination, Hash, LeaseSet};
 use crate::error::{Error, Result};
 use crate::i2np::{Body, Lookup, LookupKind, seconds};
+use crate::netdb::routing_key;
 
 /// How long we wait for one floodfill, in milliseconds.
 const ASK_TIMEOUT: u64 = 8_000;
@@ -23,8 +24,13 @@ const MAX_ASKED: usize = 14;
 const PARALLEL: usize = 3;
 /// The most searches at a time; later ones are refused.
 const MAX_SEARCHES: usize = 128;
+/// The most searches for routers at a time that exploring may cause.
+const MAX_EXPLORED: usize = 24;
 /// The most searches for routers at a time.
-const MAX_ROUTER_SEARCHES: usize = 24;
+const MAX_ROUTER_SEARCHES: usize = 64;
+/// How long a search waits for a closer floodfill it has only heard of before it asks one farther
+/// away, in milliseconds.
+const NAMED_PATIENCE: u64 = 5_000;
 /// We explore while we know fewer routers than this.
 const ENOUGH_ROUTERS: usize = 1500;
 /// How often we explore, in milliseconds.
@@ -50,6 +56,8 @@ struct Search {
     asked: HashSet<Hash>,
     /// Floodfills that have not answered, and when they were asked.
     waiting: HashMap<Hash, u64>,
+    /// Routers that answers named and we did not know, and when we first heard of them.
+    named: HashMap<Hash, u64>,
     /// When it started, in milliseconds since the epoch.
     since: u64,
     /// Who wants to know.
@@ -97,26 +105,61 @@ impl Core {
 
     /// Starts a search, or joins the one under way.
     fn search(&mut self, key: Hash, kind: LookupKind, owner: Option<ClientId>, waiter: Option<Waiter>) {
+        if self.add_search(key, kind, owner, waiter) {
+            self.advance_search(key);
+        }
+    }
+
+    /// Notes a new search without asking anybody yet. False if it runs already or is refused.
+    fn add_search(
+        &mut self,
+        key: Hash,
+        kind: LookupKind,
+        owner: Option<ClientId>,
+        waiter: Option<Waiter>,
+    ) -> bool {
         if let Some(search) = self.lookups.searches.get_mut(&key) {
             search.waiters.extend(waiter);
-            return;
+            return false;
         }
         if self.lookups.searches.len() >= MAX_SEARCHES {
             if let Some(waiter) = waiter {
                 self.tell(waiter, key, Err(Error::Network("too many lookups".into())));
             }
-            return;
+            return false;
         }
         let search = Search {
             kind,
             owner,
             asked: HashSet::new(),
             waiting: HashMap::new(),
+            named: HashMap::new(),
             since: self.now,
             waiters: waiter.into_iter().collect(),
         };
         self.lookups.searches.insert(key, search);
-        self.advance_search(key);
+        true
+    }
+
+    /// How close to the key the closest floodfill is that we have heard of and are still fetching.
+    /// Asking one farther away meanwhile would waste one of the few questions a search has.
+    fn closest_named(&self, search: &Search, target: &Hash) -> Option<[u8; 32]> {
+        let fetching = |peer: &Hash| self.lookups.searches.contains_key(peer);
+        let fresh = |since: u64| self.now.saturating_sub(since) < NAMED_PATIENCE;
+        let named = search.named.iter().filter(|(peer, since)| fresh(**since) && fetching(peer));
+        named.map(|(peer, _)| target.distance(peer)).min()
+    }
+
+    /// Asks one floodfill on behalf of a search, and notes that.
+    fn ask_for(&mut self, key: Hash, floodfill: Hash) -> bool {
+        let Some(search) = self.lookups.searches.get(&key) else { return false };
+        let (kind, owner, asked) = (search.kind, search.owner, search.asked.clone());
+        let sent = self.ask(floodfill, key, kind, owner, &asked);
+        if sent && let Some(search) = self.lookups.searches.get_mut(&key) {
+            search.asked.insert(floodfill);
+            search.waiting.insert(floodfill, self.now);
+        }
+        sent
     }
 
     /// Asks more floodfills, or gives up.
@@ -135,24 +178,22 @@ impl Core {
         let parallel = if search.kind == LookupKind::LeaseSet { PARALLEL } else { 1 };
         let room =
             parallel.min(MAX_ASKED.saturating_sub(search.asked.len())).saturating_sub(search.waiting.len());
-        let (kind, owner, asked) = (search.kind, search.owner, search.asked.clone());
+        let asked = search.asked.clone();
         let over = now.saturating_sub(search.since) > SEARCH_TIMEOUT;
         let idle = search.waiting.is_empty();
         for floodfill in late {
             self.netdb.failed(&floodfill, now);
         }
+        let target = routing_key(&key, now);
+        let Some(search) = self.lookups.searches.get(&key) else { return };
+        let coming = self.closest_named(search, &target);
         let mut sent = false;
         for floodfill in self.netdb.closest_floodfills(&key, room, &asked, now) {
-            if !over && self.ask(floodfill, key, kind, owner, &asked) {
-                sent = true;
-                if let Some(search) = self.lookups.searches.get_mut(&key) {
-                    search.asked.insert(floodfill);
-                    search.waiting.insert(floodfill, now);
-                }
-            }
+            let closer = coming.is_none_or(|coming| target.distance(&floodfill) < coming);
+            sent |= !over && closer && self.ask_for(key, floodfill);
         }
         // Without tunnels nothing can be sent yet; then only the time limit ends the search.
-        let exhausted = room > 0 && !sent && self.ready();
+        let exhausted = room > 0 && !sent && coming.is_none() && self.ready();
         if idle && !sent && (over || exhausted) {
             self.finish_search(key, &Err(Error::Network("not found in the network database".into())));
         }
@@ -229,10 +270,15 @@ impl Core {
         }
         let explored = search.kind == LookupKind::Explore;
         self.netdb.succeeded(&from);
-        for peer in peers.iter().take(16) {
-            if self.netdb.get(peer).is_none() && *peer != self.us() {
-                self.find_router(*peer);
+        let us = self.us();
+        for peer in peers.iter().take(16).filter(|peer| **peer != us) {
+            if self.netdb.get(peer).is_some() {
+                continue;
             }
+            if let Some(search) = self.lookups.searches.get_mut(&key) {
+                search.named.entry(*peer).or_insert(self.now);
+            }
+            self.find_router(*peer, from, if explored { MAX_EXPLORED } else { MAX_ROUTER_SEARCHES });
         }
         if explored {
             self.lookups.searches.remove(&key);
@@ -241,12 +287,13 @@ impl Core {
         }
     }
 
-    /// Looks for a router we have only heard of.
-    fn find_router(&mut self, key: Hash) {
+    /// Looks for a router we have only heard of, unless `limit` such searches run. Asks the
+    /// floodfill that named it first: that one has its router info.
+    fn find_router(&mut self, key: Hash, namer: Hash, limit: usize) {
         let running =
             self.lookups.searches.values().filter(|search| search.kind == LookupKind::Router).count();
-        if running < MAX_ROUTER_SEARCHES {
-            self.search(key, LookupKind::Router, None, None);
+        if running < limit && self.add_search(key, LookupKind::Router, None, None) {
+            self.ask_for(key, namer); // If that fails, the next tick asks others.
         }
     }
 

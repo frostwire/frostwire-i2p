@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering;
 
 use common::net::Net;
 use i2p::core::{ClientId, ClientSettings, StreamHandle};
-use i2p::data::{Destination, Hash, Keys};
+use i2p::data::{Destination, Hash, Keys, Lease, LeaseSet};
+use i2p::i2np::Entry;
 use i2p::{Error, Result};
 use tokio::sync::{mpsc, oneshot};
 
@@ -96,7 +97,8 @@ fn test_a_router_builds_tunnels_tests_them_and_learns_the_network() {
     assert!(net.run(20, |net| net.cores[0].1.ready()), "no tunnels");
     net.run(300, |_| false);
     let counters = net.cores[0].1.counters();
-    assert!(counters.routers > 60, "{counters:?}");
+    // It knew about 20 of the 40 that are no floodfills, the kind that exploring brings.
+    assert!(counters.routers - counters.floodfills > 30, "{counters:?}");
     assert!(counters.tunnels.inbound >= 2 && counters.tunnels.outbound >= 2, "{counters:?}");
     assert!(counters.tunnels.tests_passed > 10 && counters.tunnels.tests_failed == 0, "{counters:?}");
     // Past the lifetime of the first tunnels there are still some.
@@ -215,4 +217,27 @@ fn test_closing_a_destination_ends_its_streams_and_tunnels() {
     assert!(ended && stream.broken.load(Ordering::Acquire), "the reset reached the other side");
     net.cores[0].1.stop();
     assert!(net.cores[0].1.counters().clients == 0 && net.cores[0].1.counters().links == 0);
+}
+
+/// Seen on the live network: a new router could not find a destination that was online.
+#[test]
+fn test_a_router_that_knows_few_others_finds_what_only_four_floodfills_have() {
+    let mut net = Net::new(1000, 1, 40);
+    assert!(net.run(60, |net| net.cores[0].1.ready()));
+    let mut answers = Vec::new();
+    for _ in 0..12 {
+        let keys = Keys::destination();
+        let seconds = (net.now / 1000) as u32;
+        let lease = Lease { gateway: Hash([1; 32]), tunnel: 1, expires: seconds + 600 };
+        let set = LeaseSet::create(&keys, &[9; 32], &[lease], seconds).unwrap();
+        net.publish(set.hash(), &Entry::LeaseSet(set.as_bytes().to_vec()));
+        let (reply, answer) = oneshot::channel();
+        let now = net.now;
+        net.cores[0].1.resolve(set.hash(), reply, now);
+        answers.push(answer);
+    }
+    net.run(30, |_| false);
+    let found =
+        answers.iter_mut().map(oneshot::Receiver::try_recv).filter(|got| matches!(got, Ok(Ok(_)))).count();
+    assert_eq!(found, 12, "of 12 within 30 seconds");
 }

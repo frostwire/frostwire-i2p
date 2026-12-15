@@ -12,7 +12,7 @@ use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
 use i2p::garlic::{Clove, open_as_router, seal_tagged};
 use i2p::i2np::{Body, Entry, LookupKind, Message, Store};
-use i2p::netdb::NetDb;
+use i2p::netdb::{NetDb, routing_key};
 use i2p::tunnel::gateway::{Assembler, Delivery, Packer};
 
 use super::{Joined, NOW, join};
@@ -23,6 +23,8 @@ pub struct Relay {
     pub info: RouterInfo,
     tunnels: HashMap<u32, (Joined, Assembler)>,
     stored: HashMap<Hash, Entry>,
+    /// Routers it has named in answers, whose router infos it therefore has.
+    named: HashSet<Hash>,
     /// Answers builds with this code.
     pub code: u8,
     /// Takes messages and does nothing.
@@ -67,8 +69,8 @@ impl Net {
             .map(|number| {
                 let keys = Keys::router();
                 let info = describe(&keys, number, if number % 2 == 0 { "XfR" } else { "PR" });
-                let (tunnels, stored) = Default::default();
-                (info.hash(), Relay { keys, info, tunnels, stored, code: 0, deaf: false, asked: 0 })
+                let (tunnels, stored, named) = Default::default();
+                (info.hash(), Relay { keys, info, tunnels, stored, named, code: 0, deaf: false, asked: 0 })
             })
             .collect();
         let cores = (0..cores)
@@ -234,22 +236,27 @@ impl Net {
             Body::Store(store) => self.store(us, &store),
             Body::Lookup(lookup) => {
                 let found = relay.stored.get(&lookup.key).cloned();
-                let router = self.relays.get(&lookup.key).map(|relay| relay.info.clone());
+                // A floodfill knows the routers near it, and those that it names to others.
+                let near =
+                    relay.named.contains(&lookup.key) || self.closest(&lookup.key, 8, &[]).contains(&us);
+                let router = self.relays.get(&lookup.key).filter(|_| near).map(|relay| relay.info.clone());
                 let body = match (lookup.kind, found, router) {
                     (LookupKind::LeaseSet, Some(entry), _) => {
                         Body::Store(Store { key: lookup.key, reply: None, entry })
                     }
                     (LookupKind::Router, _, Some(info)) => Body::Store(Store::router(&info, None).unwrap()),
                     _ => {
-                        // Those closest to the key, as real floodfills answer.
-                        let mut peers: Vec<Hash> = self
-                            .relays
-                            .keys()
-                            .filter(|peer| !lookup.excluded.contains(peer))
-                            .copied()
-                            .collect();
-                        peers.sort_by_key(|peer| peer.distance(&lookup.key));
-                        peers.truncate(5);
+                        let peers = if lookup.kind == LookupKind::Explore {
+                            // Exploring asks for the routers that are no floodfills.
+                            let others = self.relays.iter().filter(|(_, relay)| !relay.info.is_floodfill());
+                            let mut others: Vec<Hash> = others.map(|(hash, _)| *hash).collect();
+                            others.sort_by_key(|hash| hash.distance(&lookup.key));
+                            others.truncate(3);
+                            others
+                        } else {
+                            self.closest(&lookup.key, 3, &lookup.excluded)
+                        };
+                        self.relays.get_mut(&us).unwrap().named.extend(peers.iter().copied());
                         Body::SearchReply { key: lookup.key, peers, from: us }
                     }
                 };
@@ -263,12 +270,27 @@ impl Net {
         }
     }
 
-    /// A floodfill keeps an entry, confirms it and floods it to the others.
+    /// The floodfills closest to a key today, which are those that real ones name.
+    fn closest(&self, key: &Hash, count: usize, skip: &[Hash]) -> Vec<Hash> {
+        let target = routing_key(key, self.now);
+        let floodfills = self.relays.iter().filter(|(_, relay)| relay.info.is_floodfill());
+        let mut near: Vec<Hash> = floodfills.map(|(hash, _)| *hash).filter(|it| !skip.contains(it)).collect();
+        near.sort_by_key(|hash| target.distance(hash));
+        near.truncate(count);
+        near
+    }
+
+    /// Puts an entry where it belongs: only on the few floodfills closest to its key.
+    pub fn publish(&mut self, key: Hash, entry: &Entry) {
+        for hash in self.closest(&key, 4, &[]) {
+            self.relays.get_mut(&hash).unwrap().stored.insert(key, entry.clone());
+        }
+    }
+
+    /// A floodfill confirms an entry and floods it to those that should have it.
     fn store(&mut self, us: Hash, store: &Store) {
         assert!(self.relays[&us].info.is_floodfill());
-        for relay in self.relays.values_mut().filter(|relay| relay.info.is_floodfill()) {
-            relay.stored.insert(store.key, store.entry.clone());
-        }
+        self.publish(store.key, &store.entry);
         if let Some((id, tunnel, gateway)) = store.reply {
             let status = self.message(Body::DeliveryStatus { id, time: self.now });
             self.enter_tunnel(us, gateway, tunnel, &status);

@@ -3,3 +3,6 @@ UNRELEASED
   - An embeddable I2P router: reseeding, NTCP2, ECIES tunnels, NetDB, ratchet
     sessions, streaming, and a SAM 3.1 bridge for libtorrent. Outgoing links
     only; it carries no traffic for others.
+  - Fix: a router that knew few others often failed to find a destination that
+    was online. A search now fetches the closer floodfills it hears of from the
+    one that named them, and waits for them before it asks farther ones.
