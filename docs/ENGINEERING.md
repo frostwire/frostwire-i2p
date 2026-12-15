@@ -1,0 +1,22 @@
+# Engineering
+
+| Gate | Command | Bar |
+|---|---|---|
+| Format, lints | `make fmt-check clippy` | no warning, pedantic |
+| Tests | `make test` | all pass; none uses the internet |
+| Docs | `make doc doc-examples` | no warning; an example for each public item |
+| Dependencies | `make deny` | `deny.toml` |
+| Oldest Rust | `make msrv` | 1.100 |
+| Coverage | `make coverage` | the floors in the Makefile, which only go up |
+| Fuzz corpora | `make fuzz-build fuzz-replay` | no crash |
+
+`make gates` runs formatting, lints, tests and docs; do that before a commit. CI runs every line on Linux;
+start it by hand for macOS and Windows.
+
+- Tests live in `tests/`. `tests/common` holds hops, gateways and floodfills written from the
+  specifications, not from this crate, and a network of them in memory.
+- A bug gets a test that fails without the fix.
+- Fuzzing: `make fuzz TARGET=i2np FUZZ_SECONDS=600`, then `make fuzz-cmin TARGET=i2np` before
+  committing the corpus, then `make fuzz-clean`. `examples/fuzz_seeds.rs` writes valid inputs.
+- Live checks: `make live`. It asks reseed hosts only when fewer than 40 routers are known; keep its
+  data directory between runs.
