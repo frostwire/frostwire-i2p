@@ -1,7 +1,262 @@
 // Created by Angel Leon (@gubatron)
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
-//! An embeddable I2P router.
+//! An I2P router that runs inside your program, with a SAM v3 bridge for programs that speak I2P
+//! through one, such as BitTorrent clients.
+//!
+//! This page is the manual: what I2P is, the words it uses, how to start, watch and stop a router,
+//! how to carry traffic over it, and what to do when it does not work. The crate is **experimental**.
+//! Nobody has reviewed it for anonymity, so do not rely on it where that matters.
+//!
+//! 1. [What I2P is](#what-i2p-is)
+//! 2. [Concepts](#concepts)
+//! 3. [Quick start](#quick-start)
+//! 4. [Watching the router](#watching-the-router)
+//! 5. [Stopping](#stopping)
+//! 6. [Carrying traffic through SAM](#carrying-traffic-through-sam)
+//! 7. [Settings](#settings)
+//! 8. [Troubleshooting](#troubleshooting)
+//! 9. [Limits](#limits)
+//!
+//! # What I2P is
+//!
+//! I2P is a network on top of the internet in which both ends of a conversation stay hidden from each
+//! other and from those in between. Every participant runs a router. Traffic passes through several
+//! routers run by strangers, in layers of encryption, so that no single one knows both who speaks and
+//! who listens. Services live inside the network: web sites in it are called eepsites, and BitTorrent
+//! works there too.
+//!
+//! I2P hides *whom you talk to*. It does not hide *that you use I2P*: your internet provider, the
+//! routers you link to and the hosts that hand out the first router addresses all see your IP address.
+//!
+//! # Concepts
+//!
+//! | Word | Meaning | In this crate |
+//! |---|---|---|
+//! | Router | A program that takes part in the network. Its identity is public and tied to an IP address. | [`Router`] |
+//! | Destination | An endpoint of anonymous traffic, like an address and port. It is a public key, and it is not tied to a router in public. | [`data::Destination`], made by [`data::Keys`] |
+//! | `.b32.i2p` name | A short name for a destination: the hash of its key in base32. | [`data::Hash::b32`] |
+//! | Tunnel | A one-way path through a few routers, rebuilt every ten minutes. Traffic leaves through outbound tunnels and arrives through inbound ones, so a conversation needs both. | counted in [`Status`] |
+//! | NetDB | The network's distributed directory of routers and destinations. Routers called floodfills keep it. | [`Status::known_routers`], [`Status::floodfills`] |
+//! | Reseeding | Fetching the first routers over HTTPS from a few public hosts, as a signed file. | [`Config::reseed`] |
+//! | SAM | A line-based protocol on a local TCP port, through which other programs open destinations and streams. | [`Config::sam`] |
+//!
+//! # Quick start
+//!
+//! Add the crate. It is not on crates.io yet, so name the repository:
+//!
+//! ```toml
+//! [dependencies]
+//! frostwire-i2p = { git = "https://github.com/frostwire/frostwire-i2p" }
+//! ```
+//!
+//! The library is called `i2p`. Start a router, wait for its tunnels, use it, stop it:
+//!
+//! ```no_run
+//! use std::time::{Duration, Instant};
+//! use i2p::{Config, Router};
+//!
+//! // Keys and known routers are kept here. Use the same directory every time.
+//! let config = Config::new("i2p-data").sam("127.0.0.1:0".parse().unwrap());
+//! let router = Router::start(config)?;
+//!
+//! let deadline = Instant::now() + Duration::from_secs(300);
+//! while !router.status().tunnels_ready {
+//!     if Instant::now() > deadline {
+//!         eprintln!("no tunnels: {:?}", router.status().last_error);
+//!         break;
+//!     }
+//!     std::thread::sleep(Duration::from_secs(1));
+//! }
+//! println!("SAM bridge at {:?}", router.sam_address());
+//!
+//! router.stop();
+//! # Ok::<(), i2p::Error>(())
+//! ```
+//!
+//! The API is synchronous. The router brings its own threads, so your program needs no async runtime.
+//!
+//! # Watching the router
+//!
+//! [`Router::status`] returns a snapshot and never waits for the network. Two fields matter most:
+//! [`Status::state`] says whether the router has met others, and [`Status::tunnels_ready`] whether it
+//! can carry traffic.
+//!
+//! ```
+//! use i2p::{State, Status};
+//!
+//! /// One line for people.
+//! fn describe(status: &Status) -> String {
+//!     match status.state {
+//!         State::Started if status.tunnels_ready => format!(
+//!             "ready: {} tunnels in, {} out, {} routers known",
+//!             status.inbound_tunnels, status.outbound_tunnels, status.known_routers
+//!         ),
+//!         State::Started => "connected, building tunnels".to_owned(),
+//!         State::Starting => "looking for other routers".to_owned(),
+//!         _ => "off".to_owned(),
+//!     }
+//! }
+//! assert_eq!(describe(&Status::default()), "off");
+//! ```
+//!
+//! # Stopping
+//!
+//! [`Router::stop`] closes streams and links, saves the NetDB and ends the router's threads before it
+//! returns, which takes up to a few seconds. Dropping the router does the same. Afterwards a new router
+//! can start in the same data directory, with the same identity:
+//!
+//! ```
+//! use i2p::{Config, Router};
+//!
+//! # let dir = std::env::temp_dir().join(format!("i2p-guide-stop-{}", std::process::id()));
+//! let config = Config::new(&dir).reseed(false); // Offline, for this example.
+//! Router::start(config.clone())?.stop();
+//!
+//! let again = Router::start(config)?;
+//! drop(again); // As good as `stop`.
+//! # std::fs::remove_dir_all(dir)?;
+//! # Ok::<(), i2p::Error>(())
+//! ```
+//!
+//! # Carrying traffic through SAM
+//!
+//! The crate has no API of its own for streams yet: use the SAM bridge, from your program or from
+//! another one. A client connects to [`Router::sam_address`] and sends one command per line. The first
+//! is always `HELLO VERSION`. These commands need no network, so this example runs as it stands:
+//!
+//! ```
+//! use std::io::{BufRead, BufReader, Write};
+//! use std::net::TcpStream;
+//! use i2p::{Config, Router, data::Keys};
+//!
+//! /// Sends a command and returns the reply.
+//! fn ask(sam: &mut BufReader<TcpStream>, command: &str) -> std::io::Result<String> {
+//!     sam.get_mut().write_all(format!("{command}\n").as_bytes())?;
+//!     let mut reply = String::new();
+//!     sam.read_line(&mut reply)?;
+//!     Ok(reply.trim_end().to_owned())
+//! }
+//!
+//! # let dir = std::env::temp_dir().join(format!("i2p-guide-sam-{}", std::process::id()));
+//! let router = Router::start(Config::new(&dir).reseed(false).sam("127.0.0.1:0".parse().unwrap()))?;
+//! let mut sam = BufReader::new(TcpStream::connect(router.sam_address().unwrap())?);
+//!
+//! let hello = ask(&mut sam, "HELLO VERSION MIN=3.0 MAX=3.1")?;
+//! assert_eq!(hello, "HELLO REPLY RESULT=OK VERSION=3.1");
+//!
+//! // New keys for a destination. Keep PRIV secret, and give it back later to have the same address.
+//! let made = ask(&mut sam, "DEST GENERATE SIGNATURE_TYPE=7")?;
+//! let private = made.split_once("PRIV=").unwrap().1;
+//! println!("my address: {}", Keys::from_base64(private)?.public().hash().b32());
+//!
+//! router.stop();
+//! # std::fs::remove_dir_all(dir)?;
+//! # Ok::<(), i2p::Error>(())
+//! ```
+//!
+//! With tunnels up, a *session* opens a destination and a *stream* connects it to another. The session
+//! lasts as long as the connection that created it, and each stream takes a connection of its own:
+//!
+//! ```no_run
+//! use std::io::{BufRead, BufReader, Read, Write};
+//! use std::net::{SocketAddr, TcpStream};
+//!
+//! /// Connects to the bridge and sends commands; returns the connection and the last reply.
+//! fn sam(at: SocketAddr, command: &str) -> std::io::Result<(BufReader<TcpStream>, String)> {
+//!     let mut sam = BufReader::new(TcpStream::connect(at)?);
+//!     let mut reply = String::new();
+//!     for line in ["HELLO VERSION MIN=3.0 MAX=3.1", command] {
+//!         sam.get_mut().write_all(format!("{line}\n").as_bytes())?;
+//!         reply.clear();
+//!         sam.read_line(&mut reply)?;
+//!     }
+//!     Ok((sam, reply))
+//! }
+//!
+//! /// Fetches the front page of an eepsite.
+//! fn fetch(at: SocketAddr, host: &str) -> std::io::Result<String> {
+//!     // Keep `_session`: closing it closes the destination and its streams.
+//!     let (_session, reply) = sam(at, "SESSION CREATE STYLE=STREAM ID=demo DESTINATION=TRANSIENT")?;
+//!     if !reply.contains("RESULT=OK") {
+//!         return Err(std::io::Error::other(reply));
+//!     }
+//!     let (mut stream, reply) = sam(at, &format!("STREAM CONNECT ID=demo DESTINATION={host}"))?;
+//!     if !reply.contains("RESULT=OK") {
+//!         return Err(std::io::Error::other(reply));
+//!     }
+//!     // From here on the connection is the stream.
+//!     write!(stream.get_mut(), "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")?;
+//!     let mut page = String::new();
+//!     stream.read_to_string(&mut page)?;
+//!     Ok(page)
+//! }
+//! ```
+//!
+//! | Command | What it does here |
+//! |---|---|
+//! | `HELLO VERSION` | Agrees on 3.0 or 3.1. |
+//! | `DEST GENERATE` | Makes Ed25519 keys (`SIGNATURE_TYPE=7`, the only type we make). |
+//! | `SESSION CREATE STYLE=STREAM` | Opens a destination, `TRANSIENT` or from private keys. Replies once others can reach it. |
+//! | `STREAM CONNECT` | Connects to a `.b32.i2p` name, a name in `hosts.txt` or a whole destination. |
+//! | `STREAM ACCEPT` | Waits for one incoming stream. |
+//! | `STREAM FORWARD` | Hands every incoming stream to a server on loopback. |
+//! | `NAMING LOOKUP` | Turns a name into a destination; `NAME=ME` is the session's own. |
+//! | `PING`, `QUIT` | Keep a connection alive, end it. |
+//!
+//! `SESSION CREATE` understands `inbound.quantity` and `outbound.quantity` (tunnels each way, 1 to 6, 2
+//! unless given) and `inbound.length` and `outbound.length` (hops, 1 to 4, 3 unless given). The larger
+//! of the two counts for both directions. Other options are ignored.
+//!
+//! # Settings
+//!
+//! [`Config`] has three:
+//!
+//! | Setting | Default | Meaning |
+//! |---|---|---|
+//! | [`Config::data_dir`] | none, you choose | Where the files below live. Give each running router its own. |
+//! | [`Config::sam`] | off | Address of the SAM bridge. Loopback only: SAM has no passwords, so every program on the computer may use it. |
+//! | [`Config::reseed`] | on | Whether to fetch routers over HTTPS when fewer than 40 are known. |
+//!
+//! | File in the data directory | Content |
+//! |---|---|
+//! | `router.keys` | The router's private keys, readable by its owner only (on Unix). Without it the router gets a new identity. |
+//! | `netdb.dat` | Known routers. Saves the next start from reseeding. |
+//! | `hosts.txt` | Yours to write: one `name.i2p=destination` per line, for names that do not end in `.b32.i2p`. |
+//!
+//! # Troubleshooting
+//!
+//! | What you see | Likely cause and what to do |
+//! |---|---|
+//! | [`Router::start`] fails | The data directory cannot be written, the SAM port is taken (use port 0), the SAM address is not loopback, or `router.keys` is damaged. The [`Error`] says which. |
+//! | `known_routers` stays 0 | No reseed host could be reached or used. [`Status::last_error`] starts with `reseeding failed`. The router tries again after 15 minutes; HTTPS to the internet must be allowed. With `reseed(false)` and an empty data directory this is expected. |
+//! | Routers are known, but `peers` stays 0 | A firewall blocks outgoing TCP to arbitrary ports, or the computer's clock is wrong: links fail when two clocks differ by more than 60 seconds. |
+//! | `peers` grows, but `tunnels_ready` stays false | Builds are refused or lost. Some always are: compare `builds_succeeded` with `builds_sent` and give it a few minutes. |
+//! | `SESSION STATUS RESULT=DUPLICATED_ID` | Another connection holds a session with this `ID`. |
+//! | `NAMING REPLY RESULT=KEY_NOT_FOUND` | The destination is offline, or the name is not in `hosts.txt`. |
+//! | `STREAM STATUS RESULT=CANT_REACH_PEER` or `TIMEOUT` | The other side is offline or slow. Try again. |
+//! | `last_error` is `the router crashed` | A bug. The state is [`State::Stopped`]; start a new router, and please report it. |
+//!
+//! # Limits
+//!
+//! What the router does not do today:
+//!
+//! - It accepts no links from outside, and dials others over NTCP2 (TCP) and IPv4 only: no SSU2, no
+//!   IPv6.
+//! - It carries no traffic for others and keeps no part of the NetDB for them. It says so to the
+//!   network with the capabilities `LUG`.
+//! - SAM has streams only: no datagrams, and nothing from version 3.2 on.
+//! - There are no encrypted lease sets (the long `.b32.i2p` names), no post-quantum handshakes, and no
+//!   subscriptions to address books.
+//! - Destinations of our own always use Ed25519 signatures.
+//!
+//! Fixed bounds keep memory in check, among them 120 links to other routers, 1024 streams for each
+//! destination and 1024 connections to the SAM bridge.
+//!
+//! # The rest of the API
+//!
+//! [`data`] holds destinations, their keys and their names. [`encoding`] holds I2P's base64 and base32.
+//! Everything that can fail returns [`Error`].
 #![forbid(unsafe_code)]
 
 #[doc(hidden)]
@@ -35,3 +290,8 @@ pub mod wire;
 
 pub use error::{Error, Result};
 pub use router::{Config, Router, State, Status};
+
+/// The README's example, compiled by `cargo test --doc` so that it stays true.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

@@ -1,10 +1,31 @@
 // Created by Angel Leon (@gubatron)
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
-//! I2P's base64 and base32 alphabets.
+//! Text forms of binary data: I2P's base64 and base32.
 //!
-//! I2P base64 is standard base64 with `-` and `~` in place of `+` and `/`. Base32 is RFC 4648 in
-//! lower case without padding, used for `.b32.i2p` names.
+//! I2P writes keys and destinations in base64 and short host names in base32. Its base64 uses `-`
+//! and `~` where the standard has `+` and `/`, so an ordinary base64 library cannot read it. Its
+//! base32 is the one of RFC 4648, in lower case and without padding.
+//!
+//! You rarely need this module: [`Destination`](crate::data::Destination),
+//! [`Keys`](crate::data::Keys) and [`Hash`](crate::data::Hash) read and write their own text forms.
+//! Use it for other values that I2P programs exchange.
+//!
+//! ```
+//! use i2p::encoding::{base32_encode, base64_decode, base64_encode};
+//!
+//! let secret = [0xfb, 0xff, 0x00, 0x01];
+//! let text = base64_encode(&secret);
+//! assert_eq!(text, "-~8AAQ==");
+//! assert_eq!(base64_decode(&text)?, secret);
+//! // Padding is optional when reading, and the standard alphabet is an error.
+//! assert_eq!(base64_decode("-~8AAQ")?, secret);
+//! assert!(base64_decode("+/8AAQ==").is_err());
+//!
+//! // 32 bytes make the 52 letters of a `.b32.i2p` name.
+//! assert_eq!(base32_encode(&[7; 32]).len(), 52);
+//! # Ok::<(), i2p::Error>(())
+//! ```
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use crate::error::{Error, Result};

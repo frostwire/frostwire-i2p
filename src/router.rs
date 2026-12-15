@@ -214,8 +214,11 @@ pub struct Router {
 }
 
 impl Router {
-    /// Starts a router. Returns as soon as it runs; getting tunnels takes from several seconds to
-    /// a few minutes more. Watch [`Router::status`].
+    /// Starts a router. Returns as soon as it runs. Tunnels take longer: seconds when the data
+    /// directory has known routers, more the first time. Watch [`Router::status`].
+    ///
+    /// Fails if the data directory or the keys in it cannot be used, or if the SAM bridge cannot
+    /// listen. Trouble with the network is no failure; [`Status::last_error`] tells of it.
     ///
     /// ```
     /// use i2p::{Config, Router};
@@ -258,14 +261,19 @@ impl Router {
         Ok(Self { runtime: Some(runtime), handle, shared, done, sam })
     }
 
-    /// What the router is doing.
+    /// What the router is doing: a snapshot, taken without waiting for the network.
     ///
-    /// ```no_run
-    /// # fn wait(router: &i2p::Router) {
-    /// while !router.status().tunnels_ready {
-    ///     std::thread::sleep(std::time::Duration::from_secs(1));
-    /// }
-    /// # }
+    /// ```
+    /// use i2p::{Config, Router, State};
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("i2p-doc-status-{}", std::process::id()));
+    /// let router = Router::start(Config::new(&dir).reseed(false))?;
+    /// let status = router.status();
+    /// assert_eq!(status.state, State::Starting); // Nobody to talk to: no reseeding, no NetDB.
+    /// assert_eq!((status.known_routers, status.tunnels_ready), (0, false));
+    /// # router.stop();
+    /// # std::fs::remove_dir_all(dir)?;
+    /// # Ok::<(), i2p::Error>(())
     /// ```
     pub fn status(&self) -> Status {
         let mut status = self.shared.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -274,14 +282,20 @@ impl Router {
         status
     }
 
-    /// Where the SAM bridge listens, with the real port.
+    /// Where the SAM bridge listens, with the real port; `None` if [`Config::sam`] is off.
     ///
-    /// ```no_run
-    /// # fn show(router: &i2p::Router) {
-    /// if let Some(at) = router.sam_address() {
-    ///     println!("point your torrent client at {at}");
-    /// }
-    /// # }
+    /// ```
+    /// use i2p::{Config, Router};
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("i2p-doc-sam-{}", std::process::id()));
+    /// let config = Config::new(&dir).reseed(false).sam("127.0.0.1:0".parse().unwrap());
+    /// let router = Router::start(config)?;
+    /// let at = router.sam_address().unwrap();
+    /// assert_ne!(at.port(), 0);
+    /// println!("point your SAM client at {at}");
+    /// # router.stop();
+    /// # std::fs::remove_dir_all(dir)?;
+    /// # Ok::<(), i2p::Error>(())
     /// ```
     pub const fn sam_address(&self) -> Option<SocketAddr> {
         self.sam
@@ -290,10 +304,18 @@ impl Router {
     /// Stops the router: closes streams and links, saves the NetDB, and ends all its threads.
     /// Takes up to a few seconds.
     ///
-    /// ```no_run
-    /// # fn quit(router: i2p::Router) {
+    /// ```
+    /// use std::net::TcpStream;
+    /// use i2p::{Config, Router};
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("i2p-doc-stop-{}", std::process::id()));
+    /// let config = Config::new(&dir).reseed(false).sam("127.0.0.1:0".parse().unwrap());
+    /// let router = Router::start(config)?;
+    /// let at = router.sam_address().unwrap();
     /// router.stop();
-    /// # }
+    /// assert!(TcpStream::connect(at).is_err()); // Nothing is left running.
+    /// # std::fs::remove_dir_all(dir)?;
+    /// # Ok::<(), i2p::Error>(())
     /// ```
     pub fn stop(mut self) {
         self.shut_down();

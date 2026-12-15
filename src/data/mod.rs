@@ -1,7 +1,35 @@
 // Created by Angel Leon (@gubatron)
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
-//! I2P's common structures: hashes, mappings, identities, router infos and lease sets.
+//! Destinations, their keys and their names.
+//!
+//! A [`Destination`] is the public address of an endpoint in I2P, and [`Keys`] are the private half
+//! that lets you be that endpoint. Make them once, store the private text somewhere safe, and the
+//! address stays yours. The [`Hash`](struct@Hash) of a destination gives its short `.b32.i2p` name.
+//!
+//! The module works without a running [`Router`](crate::Router). Its values meet the router at the
+//! SAM bridge: `SESSION CREATE` takes the text of [`Keys::to_base64`], and `STREAM CONNECT` takes
+//! that of [`Destination::to_base64`](Identity::to_base64) or a `.b32.i2p` name.
+//!
+//! ```
+//! use i2p::data::{Destination, Hash, Keys};
+//!
+//! // Make an address, and keep its private text like a password.
+//! let keys = Keys::destination();
+//! let private = keys.to_base64();
+//! let open = format!("SESSION CREATE STYLE=STREAM ID=mine DESTINATION={private}");
+//! # assert!(open.len() > 900);
+//!
+//! // Later, the same text gives the same address.
+//! let mine = Keys::from_base64(&private)?;
+//! assert_eq!(mine.public(), keys.public());
+//!
+//! // Tell others the short name, or the whole destination.
+//! let name = mine.public().hash().b32();
+//! let whole = mine.public().to_base64();
+//! assert_eq!(Hash::from_b32(&name)?, Destination::from_base64(&whole)?.hash());
+//! # Ok::<(), i2p::Error>(())
+//! ```
 
 mod identity;
 mod lease_set;

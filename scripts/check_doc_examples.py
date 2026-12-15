@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fails when a public item has no doc comment with a code example.
 
-Usage: check_doc_examples.py FILE...
+Usage: check_doc_examples.py FILE... [--modules FILE...]
 
 The files are those of the supported API; the other modules are `#[doc(hidden)]` and only public for
 the tests.
@@ -47,10 +47,18 @@ def offenders(path):
             yield index + 1, match.group(1), match.group(2)
 
 
+def module_has_example(path):
+    """Whether the module's own docs (`//!` lines) contain a code example."""
+    return any(line.startswith("//! ```") for line in path.read_text().split("\n"))
+
+
 def main(argv=None):
     """Entry point; returns the process exit status."""
     argv = sys.argv[1:] if argv is None else argv
-    bad = [(p, *o) for p in map(Path, argv) for o in offenders(p)]
+    # Files before `--modules` are checked item by item, those after it for module docs.
+    split = argv.index("--modules") if "--modules" in argv else len(argv)
+    bad = [(p, *o) for p in map(Path, argv[:split]) for o in offenders(p)]
+    bad += [(p, 1, "module", p) for p in map(Path, argv[split + 1 :]) if not module_has_example(p)]
     for path, line, kind, name in bad:
         print(f"{path}:{line}: public {kind} `{name}` has no code example in its docs")
     if bad:

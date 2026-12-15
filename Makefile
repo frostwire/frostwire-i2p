@@ -7,7 +7,8 @@ CARGO_CMD=/usr/bin/env cargo
 MSRV?=1.100
 FUZZ_SECONDS?=60
 # No `unsafe` here, so AddressSanitizer would only slow the fuzzers down.
-FUZZ_FLAGS=-s none
+# Without --target, a prebuilt cargo-fuzz on Linux builds for the musl target it was made for itself.
+FUZZ_FLAGS=-s none --target $(shell rustc -vV | sed -n 's/^host: //p')
 # Ratchet: the measured coverage, rounded down. Only ever raise these (docs/ENGINEERING.md).
 COVERAGE_LINES?=90
 COVERAGE_FUNCTIONS?=90
@@ -15,6 +16,8 @@ COVERAGE_REGIONS?=90
 COVERAGE_DIR=target/coverage
 # The modules that are not `#[doc(hidden)]`.
 PUBLIC_API=src/router.rs src/error.rs src/encoding.rs src/data/mod.rs src/data/identity.rs
+# The crate page and the public modules: each opens with a guide and an example.
+PUBLIC_MODULES=src/lib.rs src/encoding.rs src/data/mod.rs
 LIVE_DIR?=$(HOME)/.cache/frostwire-i2p-live
 HOSTS?=udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p
 
@@ -37,7 +40,7 @@ doc: ## Build the docs; broken links and missing docs fail
 	RUSTDOCFLAGS="-D warnings" $(CARGO_CMD) doc --no-deps --locked
 
 doc-examples: ## Fail if a public item of the supported API has no compiled example
-	python3 scripts/check_doc_examples.py $(PUBLIC_API)
+	python3 scripts/check_doc_examples.py $(PUBLIC_API) --modules $(PUBLIC_MODULES)
 
 msrv: ## Type-check on the minimum supported Rust version
 	$(CARGO_CMD) +$(MSRV) check --all-targets --locked

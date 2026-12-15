@@ -4,7 +4,7 @@
 |---|---|---|
 | Format, lints | `make fmt-check clippy` | no warning, pedantic |
 | Tests | `make test` | all pass; none uses the internet |
-| Docs | `make doc doc-examples` | no warning; an example for each public item |
+| Docs | `make doc doc-examples` | no warning; an example for each public item, and a guide with one on the crate page and each public module |
 | Dependencies | `make deny` | `deny.toml` |
 | Oldest Rust | `make msrv` | 1.100 |
 | Coverage | `make coverage` | the floors in the Makefile, which only go up |
