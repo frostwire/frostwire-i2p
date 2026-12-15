@@ -243,7 +243,9 @@ impl Client {
             Ok(destination) => {
                 format!("NAMING REPLY RESULT=OK NAME={name} VALUE={}", destination.to_base64())
             }
-            Err(Error::Invalid(_)) => format!("NAMING REPLY RESULT=INVALID_KEY NAME={name}"),
+            Err(Error::Invalid(_) | Error::Truncated) => {
+                format!("NAMING REPLY RESULT=INVALID_KEY NAME={name}")
+            }
             Err(_) => format!("NAMING REPLY RESULT=KEY_NOT_FOUND NAME={name}"),
         };
         self.reply(&text).await
