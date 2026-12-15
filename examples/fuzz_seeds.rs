@@ -1,0 +1,88 @@
+//! Writes valid inputs into the fuzz corpora, so that fuzzing starts behind the signature checks:
+//! `cargo run --example fuzz_seeds -- fuzz/corpus`, then minimise (`make fuzz-cmin TARGET=...`).
+#![allow(clippy::unwrap_used)]
+
+use i2p::crypto::{KeyPair, random};
+use i2p::data::{Address, Hash, Keys, Lease, LeaseSet, Mapping, RouterInfo};
+use i2p::garlic::{Clove, NextKey, Payload, Target};
+use i2p::i2np::{Body, Entry, Lookup, LookupKind, Message, Store};
+use i2p::streaming::packet::{CLOSE, Packet, SYN};
+use i2p::tunnel::gateway::{Delivery, Packer};
+
+const NOW: u32 = 1_797_336_000;
+
+fn main() {
+    let root = std::path::PathBuf::from(std::env::args().nth(1).expect("usage: fuzz_seeds CORPUS_DIR"));
+    let save = |target: &str, name: &str, data: &[u8]| {
+        std::fs::create_dir_all(root.join(target)).unwrap();
+        std::fs::write(root.join(target).join(format!("seed-{name}")), data).unwrap();
+    };
+    let pick = |kind: u8, data: &[u8]| [&[kind], data].concat();
+    let keys = Keys::destination();
+    let options = Mapping::of(&[("host", "9.8.7.6"), ("port", "80"), ("v", "2")]);
+    let address = Address { cost: 1, style: "NTCP2".into(), options };
+    let info = RouterInfo::create(&Keys::router(), 1, &[address], &Mapping::of(&[("caps", "R")])).unwrap();
+    let lease = Lease { gateway: Hash([1; 32]), tunnel: 2, expires: NOW + 9 };
+    let set = LeaseSet::create(&keys, KeyPair::generate().public(), &[lease], NOW).unwrap();
+    save("data", "destination", &pick(0, keys.public().as_bytes()));
+    save("data", "router", &pick(1, info.as_bytes()));
+    save("data", "lease-set", &pick(2, set.as_bytes()));
+    save("data", "keys", &pick(3, &Keys::router().to_bytes()));
+    save("data", "name", &pick(4, Hash([1; 32]).b32().as_bytes()));
+    for kind in [0, 1, 2, 7, 11] {
+        save("signature", &kind.to_string(), &[&[kind], &random::<200>()[..]].concat());
+    }
+    let (key, to) = (Hash([3; 32]), Hash([4; 32]));
+    let encrypt = Some(([5; 32], [6; 8]));
+    let lookup =
+        Lookup { key, reply_to: (to, Some(7)), kind: LookupKind::LeaseSet, excluded: vec![to], encrypt };
+    let bodies = [
+        Body::Store(Store::router(&info, Some((1, 2, to))).unwrap()),
+        Body::Store(Store { key, reply: None, entry: Entry::LeaseSet(set.as_bytes().to_vec()) }),
+        Body::Lookup(lookup),
+        Body::SearchReply { key, peers: vec![to], from: to },
+        Body::DeliveryStatus { id: 1, time: 2 },
+        Body::Garlic(vec![1; 40]),
+        Body::TunnelGateway { tunnel: 1, inner: vec![1; 40] },
+        Body::Data(vec![1; 40]),
+        Body::ShortBuild(vec![[1; 218]; 4]),
+    ];
+    for (at, body) in bodies.into_iter().enumerate() {
+        let message = Message::new(u64::from(NOW) * 1000, body);
+        save("i2np", &at.to_string(), &message.to_short());
+        let block =
+            [&[3], &u16::try_from(message.to_short().len()).unwrap().to_be_bytes()[..], &message.to_short()];
+        save("ntcp2_frame", &at.to_string(), &block.concat());
+        let payload = Payload {
+            time: Some(NOW),
+            cloves: vec![Clove { target: Target::Tunnel(to, 5), message }],
+            next_keys: vec![NextKey { id: 1, key: Some([1; 32]), reverse: false, wants_reverse: true }],
+            acks: vec![(1, 2)],
+            ack_requested: true,
+            terminated: false,
+        };
+        save("garlic", &at.to_string(), &payload.encode());
+    }
+    let mut packer = Packer::default();
+    packer.push(Delivery::Tunnel(to, 1), &[1; 60]).unwrap();
+    packer.push(Delivery::Router(to), &[1; 2500]).unwrap();
+    let bodies: Vec<u8> = packer.finish().iter().flat_map(|cell| cell[21..].to_vec()).collect();
+    save("tunnel_cell", "fragments", &bodies);
+    // The archive alone, whose offsets count from its own start.
+    let file = std::fs::read("tests/data/reseed.su3").unwrap();
+    let start = file.windows(4).position(|window| window == b"PK\x03\x04").unwrap();
+    save("su3", "signed", &file);
+    save("su3", "archive", &file[start..file.len() - 512]);
+    let sender = Some(keys.public().clone());
+    let syn = Packet { from: 5, flags: SYN, sender, max_size: Some(1730), ..Packet::default() };
+    let data =
+        Packet { from: 5, seq: 1, ack_through: 3, nacks: vec![2], payload: vec![1; 50], ..Packet::default() };
+    let close = Packet { from: 5, seq: 2, flags: CLOSE, ..Packet::default() };
+    let packets: Vec<u8> = [syn.encode(Some(&keys)), data.encode(None), close.encode(Some(&keys))]
+        .iter()
+        .flat_map(|raw| [&u16::try_from(raw.len()).unwrap().to_be_bytes()[..], raw].concat())
+        .collect();
+    save("streaming", "stream", &packets);
+    save("streaming", "message", &i2p::streaming::wrap(b"hello", 1, 2).unwrap());
+    save("sam_line", "create", br#"SESSION CREATE STYLE=STREAM ID="a b" inbound.length=3 X="\"""#);
+}

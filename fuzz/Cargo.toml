@@ -1,0 +1,83 @@
+# Fuzz targets: one for every parser of network input. See docs/ENGINEERING.md.
+[package]
+name = "frostwire-i2p-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+frostwire-i2p = { path = ".." }
+
+# Its own workspace: keeps the fuzz crate out of the parent's builds and tarball.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "data"
+path = "fuzz_targets/data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signature"
+path = "fuzz_targets/signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "i2np"
+path = "fuzz_targets/i2np.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "garlic"
+path = "fuzz_targets/garlic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tunnel_cell"
+path = "fuzz_targets/tunnel_cell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ntcp2_frame"
+path = "fuzz_targets/ntcp2_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "su3"
+path = "fuzz_targets/su3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "streaming"
+path = "fuzz_targets/streaming.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sam_line"
+path = "fuzz_targets/sam_line.rs"
+test = false
+doc = false
+bench = false
