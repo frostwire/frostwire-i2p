@@ -58,7 +58,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 siphasher = { version = "1", default-features = false }
 subtle = "2.6"
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "fs", "macros"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = "1"

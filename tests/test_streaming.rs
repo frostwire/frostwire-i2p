@@ -1,0 +1,258 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! The streaming protocol: packets, and streams over a link that loses and reorders them.
+#![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+
+use i2p::data::{Hash, Keys};
+use i2p::streaming::packet::{CLOSE, NO_ACK, Packet, RESET, SYN};
+use i2p::streaming::stream::Stream;
+use i2p::streaming::{PROTOCOL, unwrap, wrap};
+
+const NOW: u32 = 1_797_336_000;
+
+#[test]
+fn test_packet_survives_a_round_trip_and_its_signature_holds() {
+    let keys = Keys::destination();
+    let packet = Packet {
+        to: 1,
+        from: 2,
+        seq: 3,
+        ack_through: 9,
+        nacks: vec![5, 6],
+        flags: SYN | NO_ACK,
+        delay: Some(100),
+        sender: Some(keys.public().clone()),
+        max_size: Some(1730),
+        payload: b"data".to_vec(),
+        signature: None,
+    };
+    let raw = packet.encode(Some(&keys));
+    let read = Packet::decode(&raw, NOW).unwrap();
+    assert_eq!((read.to, read.from, read.seq, read.ack_through), (1, 2, 3, 9));
+    assert_eq!((read.nacks.as_slice(), read.flags, read.delay), (&[5, 6][..], SYN | NO_ACK, Some(100)));
+    assert_eq!((read.max_size, read.payload.as_slice()), (Some(1730), &b"data"[..]));
+    read.verify(keys.public(), None).unwrap();
+    assert!(read.verify(Keys::destination().public(), None).is_err());
+    for at in [4, 30, raw.len() - 1] {
+        let mut broken = raw.clone();
+        broken[at] ^= 1;
+        assert!(!Packet::decode(&broken, NOW).is_ok_and(|read| read.verify(keys.public(), None).is_ok()));
+    }
+    for len in 0..raw.len() - 4 {
+        assert!(Packet::decode(&raw[..len], NOW).is_err(), "{len} bytes");
+    }
+    assert!(Packet::default().verify(keys.public(), None).is_err());
+}
+
+/// An opening packet of a destination whose own key is offline, built by hand from the
+/// specification, signed with `transient`, which `owner` vouches for until `expires`.
+fn offline_syn(owner: &Keys, transient: &Keys, expires: u32) -> Vec<u8> {
+    let mut vouched = expires.to_be_bytes().to_vec();
+    vouched.extend(7_u16.to_be_bytes());
+    vouched.extend(transient.public().signing_key());
+    let mut options = owner.public().as_bytes().to_vec();
+    options.extend(&vouched);
+    options.extend(owner.sign(&vouched));
+    options.extend([0; 64]);
+    let mut raw = vec![0; 17];
+    raw[7] = 5; // The sender's stream number.
+    raw.push(0);
+    raw.extend((0x001_u16 | 0x008 | 0x020 | 0x800).to_be_bytes());
+    raw.extend((options.len() as u16).to_be_bytes());
+    raw.extend(&options);
+    let signature = transient.sign(&raw);
+    let start = raw.len() - 64;
+    raw[start..].copy_from_slice(&signature);
+    raw
+}
+
+/// Regression: pages of destinations with offline keys never ended, because the last packet is
+/// signed with the transient key but does not carry it again.
+#[test]
+fn test_offline_keys_come_with_the_first_packet_and_sign_the_last() {
+    let (owner, transient) = (Keys::destination(), Keys::destination());
+    let syn = Packet::decode(&offline_syn(&owner, &transient, NOW + 1), NOW).unwrap();
+    syn.verify(owner.public(), None).unwrap();
+    let known = syn.transient().unwrap();
+    let close = Packet { seq: 4, flags: CLOSE, ..Packet::default() }.encode(Some(&transient));
+    let close = Packet::decode(&close, NOW).unwrap();
+    close.verify(owner.public(), Some(known)).unwrap();
+    assert!(close.verify(owner.public(), None).is_err());
+    // An expired key, and one the owner did not vouch for.
+    assert!(Packet::decode(&offline_syn(&owner, &transient, NOW - 1), NOW).is_err());
+    let mut forged = offline_syn(&owner, &transient, NOW + 1);
+    let key_at = 22 + owner.public().as_bytes().len() + 6;
+    forged[key_at] ^= 1;
+    assert!(Packet::decode(&forged, NOW).is_err());
+}
+
+#[test]
+fn test_data_messages_carry_protocol_and_ports() {
+    let wrapped = wrap(&[7; 5000], 12, 34).unwrap();
+    assert!(wrapped.len() < 200);
+    assert_eq!(unwrap(&wrapped).unwrap(), (PROTOCOL, 12, 34, vec![7; 5000]));
+    assert!(unwrap(&wrapped[..9]).is_err());
+    assert!(unwrap(&wrap(&vec![0; 70_000], 0, 0).unwrap()).is_err(), "a decompression bomb");
+}
+
+/// Two ends of a stream and the packets between them.
+struct Wire {
+    ends: [Stream; 2],
+    /// Packets on their way: when they arrive, to which end, and their bytes.
+    flying: Vec<(u64, usize, Vec<u8>)>,
+    heard: [Vec<u8>; 2],
+    finished: [bool; 2],
+    /// Out of 100 packets, how many get lost.
+    loss: u64,
+    now: u64,
+    /// State of the link's own random numbers, so that every run is the same.
+    seed: u64,
+}
+
+impl Wire {
+    fn new(loss: u64) -> Self {
+        let (alice, bob) = (Keys::destination(), Keys::destination());
+        let now = u64::from(NOW) * 1000;
+        let ends = [
+            Stream::connect(alice.clone(), bob.public().clone(), now),
+            Stream::accept(bob, alice.public().clone(), now),
+        ];
+        Self {
+            ends,
+            flying: Vec::new(),
+            heard: [vec![], vec![]],
+            finished: [false; 2],
+            loss,
+            now,
+            seed: 88_172_645_463_325_252,
+        }
+    }
+
+    /// A number below `bound` (xorshift64).
+    const fn below(&mut self, bound: u64) -> u64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        self.seed % bound
+    }
+
+    /// Lets 50 ms pass.
+    fn step(&mut self) {
+        self.now += 50;
+        let (here, flying) =
+            std::mem::take(&mut self.flying).into_iter().partition(|(at, ..)| *at <= self.now);
+        self.flying = flying;
+        let here: Vec<(u64, usize, Vec<u8>)> = here;
+        for (_, to, raw) in here {
+            let packet = Packet::decode(&raw, NOW).unwrap();
+            if packet.flags & (SYN | CLOSE | RESET) != 0 {
+                packet.verify(&self.ends[to].peer, None).unwrap();
+            }
+            let heard = self.ends[to].receive(packet, self.now);
+            self.heard[to].extend(heard.data.concat());
+            self.finished[to] |= heard.finished;
+        }
+        for from in 0..2 {
+            // Bob does not exist before the first packet reaches him.
+            if from == 1 && self.ends[1].peer_id() == 0 {
+                continue;
+            }
+            for raw in self.ends[from].poll(self.now) {
+                if self.below(100) >= self.loss {
+                    let at = self.now + 300 + self.below(200);
+                    self.flying.push((at, 1 - from, raw));
+                }
+            }
+        }
+    }
+
+    /// Runs until both ends are over; returns how many seconds that took.
+    fn finish(&mut self) -> u64 {
+        let start = self.now;
+        while !(self.ends[0].is_over(self.now) && self.ends[1].is_over(self.now)) {
+            self.step();
+            assert!(
+                self.now - start < 1_200_000,
+                "stuck at {} and {}",
+                self.heard[0].len(),
+                self.heard[1].len()
+            );
+        }
+        (self.now - start) / 1000
+    }
+}
+
+/// Bytes that show reordering.
+fn data(len: usize) -> Vec<u8> {
+    (0..len).map(|at| (at / 7) as u8 ^ (at >> 9) as u8).collect()
+}
+
+#[test]
+fn test_both_directions_arrive_complete_whatever_the_link_loses() {
+    for loss in [0, 5, 20] {
+        let mut wire = Wire::new(loss);
+        let (up, down) = (data(3_000), data(400_000));
+        wire.ends[0].write(&up);
+        wire.ends[0].close(wire.now);
+        wire.ends[1].write(&down);
+        wire.ends[1].close(wire.now);
+        let took = wire.finish();
+        assert!(wire.heard[1] == up && wire.heard[0] == down, "{loss}% loss");
+        assert_eq!(wire.finished, [true, true]);
+        assert!(!wire.ends[0].is_dead() && !wire.ends[1].is_dead());
+        if loss == 0 {
+            assert!(took < 30, "{took} s without loss");
+            assert!(wire.ends[1].retransmitted < 12, "{} for nothing", wire.ends[1].retransmitted);
+            let rtt = wire.ends[1].round_trip().unwrap();
+            assert!((500.0..1500.0).contains(&rtt), "{rtt}");
+        }
+    }
+}
+
+#[test]
+fn test_a_reader_that_stops_stops_the_writer() {
+    let mut wire = Wire::new(0);
+    wire.ends[1].write(&data(2_000_000));
+    for _ in 0..60 {
+        wire.step();
+    }
+    wire.ends[0].choke(true, wire.now);
+    for _ in 0..40 {
+        wire.step();
+    }
+    let stopped_at = wire.heard[0].len();
+    for _ in 0..200 {
+        wire.step();
+    }
+    assert!(wire.heard[0].len() < stopped_at + 1000, "{stopped_at} and {}", wire.heard[0].len());
+    wire.ends[0].choke(false, wire.now);
+    for _ in 0..60 {
+        wire.step();
+    }
+    assert!(wire.heard[0].len() > stopped_at + 30_000, "{stopped_at} and {}", wire.heard[0].len());
+}
+
+#[test]
+fn test_silence_kills_a_stream_and_a_reset_ends_it_at_once() {
+    let mut alone = Wire::new(100);
+    while !alone.ends[0].is_dead() {
+        alone.step();
+        assert!(alone.now < u64::from(NOW) * 1000 + 600_000);
+    }
+    let mut wire = Wire::new(0);
+    for _ in 0..60 {
+        wire.step();
+    }
+    let reset = Packet::decode(&wire.ends[0].reset(), NOW).unwrap();
+    reset.verify(&wire.ends[1].peer, None).unwrap();
+    wire.ends[1].receive(reset, wire.now);
+    assert!(wire.ends[1].is_dead() && wire.ends[1].is_over(wire.now));
+    assert!(wire.ends[1].poll(wire.now).is_empty());
+}
+
+#[test]
+fn test_opening_packets_name_their_receiver() {
+    let nacks = Packet::receiver_nacks(&Hash([1; 32]));
+    assert_eq!(nacks, [0x0101_0101; 8]);
+}

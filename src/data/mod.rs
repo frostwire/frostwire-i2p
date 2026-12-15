@@ -8,7 +8,7 @@ mod lease_set;
 mod router_info;
 
 pub use identity::{Destination, Identity, Keys};
-pub(crate) use lease_set::LS2;
+pub(crate) use lease_set::{LS2, read_offline};
 pub use lease_set::{Lease, LeaseSet, LeaseSetKeys};
 pub use router_info::{Address, RouterInfo};
 

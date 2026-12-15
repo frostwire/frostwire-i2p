@@ -190,10 +190,22 @@ const DSA_G: &str = "0c1f4d27d40093b429e962d7223824e0bbc47e7c832a39236fc683af848
     985e43d136cdcfc6bd5409cd2f450821142a5e6f8eb1c3ab5d0484b8129fcf17bce4f7f3\
     3321c3cb3dbb14a905e7b2b3e93be4708cbcc82";
 
+/// Parses one of the constants. `BoxedUint::from_be_hex` panics unless the digits fill whole
+/// 64-bit limbs, which the 160 bits of `q` do not.
+fn hex_number(hex: &str) -> Option<dsa::BoxedUint> {
+    let digits: Option<Vec<u8>> =
+        hex.chars().map(|digit| digit.to_digit(16).and_then(|digit| u8::try_from(digit).ok())).collect();
+    let digits = digits?;
+    let odd = digits.len() % 2;
+    let bytes: Vec<u8> =
+        [&[0][..odd], &digits].concat().as_chunks().0.iter().map(|[high, low]| high << 4 | low).collect();
+    let bits = u32::try_from(bytes.len().checked_mul(8)?).ok()?;
+    dsa::BoxedUint::from_be_slice(&bytes, bits).ok()
+}
+
 /// I2P's DSA group as the `dsa` crate wants it.
 fn dsa_group() -> Option<dsa::Components> {
-    let number = |hex: &str, bits| dsa::BoxedUint::from_be_hex(hex, bits).into_option();
-    dsa::Components::from_components(number(DSA_P, 1024)?, number(DSA_Q, 160)?, number(DSA_G, 1024)?).ok()
+    dsa::Components::from_components(hex_number(DSA_P)?, hex_number(DSA_Q)?, hex_number(DSA_G)?).ok()
 }
 
 /// DSA-SHA1 over I2P's fixed 1024-bit group. Weak by today's standards, and only ever used to

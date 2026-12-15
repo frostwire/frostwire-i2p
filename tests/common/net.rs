@@ -1,0 +1,277 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! A whole I2P network in memory: hops, gateways, endpoints and floodfills written from the
+//! specifications, and the cores under test among them.
+
+use std::collections::{HashMap, HashSet};
+
+use i2p::core::{Action, Core};
+use i2p::crypto::{KeyPair, random_below};
+use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
+use i2p::encoding::base64_encode;
+use i2p::garlic::{Clove, open_as_router, seal_tagged};
+use i2p::i2np::{Body, Entry, LookupKind, Message, Store};
+use i2p::netdb::NetDb;
+use i2p::tunnel::gateway::{Assembler, Delivery, Packer};
+
+use super::{Joined, NOW, join};
+
+/// A router that takes part in tunnels and stores entries.
+pub struct Relay {
+    pub keys: Keys,
+    pub info: RouterInfo,
+    tunnels: HashMap<u32, (Joined, Assembler)>,
+    stored: HashMap<Hash, Entry>,
+    /// Answers builds with this code.
+    pub code: u8,
+    /// Takes messages and does nothing.
+    pub deaf: bool,
+    /// Builds it was asked to join.
+    pub asked: usize,
+}
+
+/// Who is who and what is on its way.
+pub struct Net {
+    pub now: u64,
+    pub relays: HashMap<Hash, Relay>,
+    pub cores: Vec<(Hash, Core)>,
+    /// Arrival time, sender, receiver, message as it crosses the wire.
+    flying: Vec<(u64, Hash, Hash, Vec<u8>)>,
+    /// Links about to open: when, core, router.
+    dialing: Vec<(u64, usize, Hash)>,
+    links: HashSet<(usize, Hash)>,
+    /// Routers that do not answer when dialed.
+    pub unreachable: HashSet<Hash>,
+    /// Out of 1000 messages between routers, how many vanish.
+    pub loss: usize,
+}
+
+/// A router info like a real one's.
+pub fn describe(keys: &Keys, number: usize, caps: &str) -> RouterInfo {
+    let host = format!("{}.{}.7.7", 11 + number / 200, number % 200);
+    let key = base64_encode(KeyPair::generate().public());
+    let iv = base64_encode(&[7; 16]);
+    let options = [("host", host.as_str()), ("port", "9999"), ("s", &key), ("i", &iv), ("v", "2")];
+    let address = Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) };
+    let options = Mapping::of(&[("caps", caps), ("netId", "2"), ("router.version", "0.9.71")]);
+    RouterInfo::create(keys, u64::from(NOW) * 1000, &[address], &options).unwrap()
+}
+
+impl Net {
+    /// A network of `relays` routers, half of them floodfills, and `cores` routers under test
+    /// that know `known` of them.
+    pub fn new(relays: usize, cores: usize, known: usize) -> Self {
+        let now = u64::from(NOW) * 1000;
+        let relays: HashMap<_, _> = (0..relays)
+            .map(|number| {
+                let keys = Keys::router();
+                let info = describe(&keys, number, if number % 2 == 0 { "XfR" } else { "PR" });
+                let (tunnels, stored) = Default::default();
+                (info.hash(), Relay { keys, info, tunnels, stored, code: 0, deaf: false, asked: 0 })
+            })
+            .collect();
+        let cores = (0..cores)
+            .map(|_| {
+                let keys = Keys::router();
+                let options = Mapping::of(&[("caps", "LUG"), ("netId", "2"), ("router.version", "0.9.71")]);
+                let info = RouterInfo::create(&keys, now, &[], &options).unwrap();
+                let mut netdb = NetDb::new(info.hash());
+                for relay in relays.values().take(known) {
+                    assert!(netdb.add(relay.info.clone(), now));
+                }
+                (info.hash(), Core::new(keys, info, netdb, now))
+            })
+            .collect();
+        let (flying, dialing, links, unreachable) = Default::default();
+        Self { now, relays, cores, flying, dialing, links, unreachable, loss: 0 }
+    }
+
+    /// Lets time pass in steps of 50 ms until `done` or for at most `seconds`.
+    pub fn run(&mut self, seconds: u64, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+        for _ in 0..seconds * 20 {
+            self.step();
+            if done(self) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Breaks the link between a core and a router.
+    pub fn cut(&mut self, core: usize, router: Hash) {
+        self.links.remove(&(core, router));
+        self.cores[core].1.link_down(router, self.now);
+    }
+
+    /// The routers a core has links to.
+    pub fn linked(&self, core: usize) -> Vec<Hash> {
+        self.links.iter().filter(|(number, _)| *number == core).map(|(_, router)| *router).collect()
+    }
+
+    fn step(&mut self) {
+        self.now += 50;
+        let now = self.now;
+        let (due, later) = std::mem::take(&mut self.dialing).into_iter().partition(|(at, ..)| *at <= now);
+        self.dialing = later;
+        let due: Vec<(u64, usize, Hash)> = due;
+        for (_, core, router) in due {
+            if self.unreachable.contains(&router) {
+                self.cores[core].1.link_down(router, now);
+            } else {
+                self.links.insert((core, router));
+                self.cores[core].1.link_up(router, now);
+            }
+        }
+        let (due, later) = std::mem::take(&mut self.flying).into_iter().partition(|(at, ..)| *at <= now);
+        self.flying = later;
+        let due: Vec<(u64, Hash, Hash, Vec<u8>)> = due;
+        for (_, from, to, raw) in due {
+            let message = Message::from_short(&raw).unwrap();
+            if let Some(core) = self.cores.iter().position(|(hash, _)| *hash == to) {
+                // Nobody can dial a core: messages arrive only over links it opened.
+                if self.links.contains(&(core, from)) {
+                    self.cores[core].1.receive(from, message, now);
+                }
+            } else {
+                self.relay(to, message);
+            }
+        }
+        for core in 0..self.cores.len() {
+            self.cores[core].1.tick(now);
+            let us = self.cores[core].0;
+            for action in self.cores[core].1.take_actions() {
+                match action {
+                    Action::Dial(info) => self.dialing.push((now + 100, core, info.hash())),
+                    Action::Send(to, message) => {
+                        assert!(self.links.contains(&(core, to)), "sent over a closed link");
+                        self.send(us, to, &message);
+                    }
+                    Action::Close(router) => {
+                        self.links.remove(&(core, router));
+                    }
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, from: Hash, to: Hash, message: &Message) {
+        if random_below(1000) >= self.loss {
+            self.flying.push((self.now + 50, from, to, message.to_short()));
+        }
+    }
+
+    fn message(&self, body: Body) -> Message {
+        Message::new(self.now + 60_000, body)
+    }
+
+    /// Sends a message into a tunnel at its gateway.
+    fn enter_tunnel(&mut self, from: Hash, gateway: Hash, tunnel: u32, message: &Message) {
+        let message = self.message(Body::TunnelGateway { tunnel, inner: message.to_standard() });
+        self.send(from, gateway, &message);
+    }
+
+    /// What a relay does with a message.
+    fn relay(&mut self, us: Hash, message: Message) {
+        let Some(relay) = self.relays.get_mut(&us).filter(|relay| !relay.deaf) else { return };
+        match message.body {
+            Body::ShortBuild(mut records) => {
+                relay.asked += 1;
+                let crypto = relay.keys.crypto().unwrap();
+                let joined = join(us, crypto, &mut records, relay.code);
+                let (next, tunnel, id) = (joined.next_router, joined.next_tunnel, joined.next_message);
+                let garlic = joined.garlic.clone();
+                relay.tunnels.insert(joined.receive_tunnel, (joined, Assembler::default()));
+                if let Some((key, tag)) = garlic {
+                    let reply = Message { id, ..self.message(Body::BuildReply(records)) };
+                    let sealed = self.message(Body::Garlic(seal_tagged(&key, &tag, &[Clove::local(reply)])));
+                    self.enter_tunnel(us, next, tunnel, &sealed);
+                } else {
+                    let onward = Message { id, ..self.message(Body::ShortBuild(records)) };
+                    self.send(us, next, &onward);
+                }
+            }
+            Body::TunnelGateway { tunnel, inner } => {
+                let Some((hop, _)) = relay.tunnels.get(&tunnel) else { return };
+                assert_eq!(hop.flags, 0x80, "only a gateway takes whole messages");
+                let mut packer = Packer::default();
+                packer.push(Delivery::Local, &inner).unwrap();
+                let (next, tunnel) = (hop.next_router, hop.next_tunnel);
+                let mut cells = packer.finish();
+                for cell in &mut cells {
+                    hop.layer.encrypt(cell);
+                }
+                for cell in cells {
+                    let message = self.message(Body::TunnelData { tunnel, data: Box::new(cell) });
+                    self.send(us, next, &message);
+                }
+            }
+            Body::TunnelData { tunnel, mut data } => {
+                let Some((hop, assembler)) = relay.tunnels.get_mut(&tunnel) else { return };
+                hop.layer.encrypt(&mut data);
+                if hop.flags & 0x40 == 0 {
+                    let (next, tunnel) = (hop.next_router, hop.next_tunnel);
+                    let message = self.message(Body::TunnelData { tunnel, data });
+                    return self.send(us, next, &message);
+                }
+                for (delivery, inner) in assembler.push(&data, self.now).expect("a cell with all layers off")
+                {
+                    let message = Message::from_standard(&inner).unwrap();
+                    match delivery {
+                        Delivery::Tunnel(gateway, tunnel) => self.enter_tunnel(us, gateway, tunnel, &message),
+                        Delivery::Router(router) => self.send(us, router, &message),
+                        Delivery::Local => panic!("an outbound tunnel cannot deliver locally"),
+                    }
+                }
+            }
+            Body::Garlic(data) => {
+                let payload = open_as_router(relay.keys.crypto().unwrap(), &data).unwrap();
+                assert!(payload.time.is_some());
+                for clove in payload.cloves {
+                    self.relay(us, clove.message);
+                }
+            }
+            Body::Store(store) => self.store(us, &store),
+            Body::Lookup(lookup) => {
+                let found = relay.stored.get(&lookup.key).cloned();
+                let router = self.relays.get(&lookup.key).map(|relay| relay.info.clone());
+                let body = match (lookup.kind, found, router) {
+                    (LookupKind::LeaseSet, Some(entry), _) => {
+                        Body::Store(Store { key: lookup.key, reply: None, entry })
+                    }
+                    (LookupKind::Router, _, Some(info)) => Body::Store(Store::router(&info, None).unwrap()),
+                    _ => {
+                        // Those closest to the key, as real floodfills answer.
+                        let mut peers: Vec<Hash> = self
+                            .relays
+                            .keys()
+                            .filter(|peer| !lookup.excluded.contains(peer))
+                            .copied()
+                            .collect();
+                        peers.sort_by_key(|peer| peer.distance(&lookup.key));
+                        peers.truncate(5);
+                        Body::SearchReply { key: lookup.key, peers, from: us }
+                    }
+                };
+                let (key, tag) = lookup.encrypt.expect("lookups ask for encrypted answers");
+                let answer = Clove::local(self.message(body));
+                let sealed = self.message(Body::Garlic(seal_tagged(&key, &tag, &[answer])));
+                let (gateway, tunnel) = lookup.reply_to;
+                self.enter_tunnel(us, gateway, tunnel.expect("lookups hide who asks"), &sealed);
+            }
+            other => panic!("a relay got {other:?}"),
+        }
+    }
+
+    /// A floodfill keeps an entry, confirms it and floods it to the others.
+    fn store(&mut self, us: Hash, store: &Store) {
+        assert!(self.relays[&us].info.is_floodfill());
+        for relay in self.relays.values_mut().filter(|relay| relay.info.is_floodfill()) {
+            relay.stored.insert(store.key, store.entry.clone());
+        }
+        if let Some((id, tunnel, gateway)) = store.reply {
+            let status = self.message(Body::DeliveryStatus { id, time: self.now });
+            self.enter_tunnel(us, gateway, tunnel, &status);
+        }
+    }
+}

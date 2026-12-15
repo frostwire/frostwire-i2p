@@ -4,6 +4,8 @@
 //! Shared by the tests: a cooperating set of routers without sockets.
 #![allow(dead_code, clippy::unwrap_used)]
 
+pub mod net;
+
 use i2p::crypto::{KeyPair, Noise, chacha20_xor, open, seal};
 use i2p::data::Hash;
 use i2p::i2np::ShortRecord;

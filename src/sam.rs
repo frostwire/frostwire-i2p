@@ -1,0 +1,448 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! The SAM v3 bridge: how programs in other languages use the router.
+//!
+//! See <https://i2p.net/en/docs/api/samv3/>. Versions 3.0 and 3.1, streams only: what libtorrent
+//! needs.
+
+mod line;
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+use crate::core::ClientSettings;
+use crate::data::{Destination, Hash, Keys};
+use crate::error::{Error, Result};
+use crate::handle::{Endpoint, Handle, StreamIo};
+pub use line::Line;
+
+/// The longest command we read. Private keys in base64 take about 900 bytes.
+const MAX_LINE: usize = 8 * 1024;
+/// The most clients at a time.
+const MAX_CLIENTS: usize = 1024;
+/// How long a new client may take for its first commands.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a stream may take to open.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+/// Our only signature type: Ed25519.
+const ED25519: &str = "7";
+/// Tunnels of a session that does not ask for a number.
+const DEFAULT_QUANTITY: usize = 2;
+/// Hops of a session that does not ask for a number.
+const DEFAULT_LENGTH: usize = 3;
+
+/// What all clients share.
+struct Bridge {
+    /// Reaches the router.
+    handle: Handle,
+    /// Sessions by ID.
+    sessions: Mutex<HashMap<String, Arc<Endpoint>>>,
+    /// The address book: lines of `name=destination`.
+    hosts: PathBuf,
+}
+
+/// Starts to listen and returns the real address. Ends with the runtime it runs in.
+pub async fn listen(at: SocketAddr, handle: Handle, data_dir: &Path) -> Result<SocketAddr> {
+    let listener = TcpListener::bind(at).await?;
+    let at = listener.local_addr()?;
+    let sessions = Mutex::new(HashMap::new());
+    let bridge = Arc::new(Bridge { handle, sessions, hosts: data_dir.join("hosts.txt") });
+    let room = Arc::new(Semaphore::new(MAX_CLIENTS));
+    tokio::spawn(async move {
+        loop {
+            let Ok(permit) = room.clone().acquire_owned().await else { return };
+            let Ok((socket, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await; // Out of file descriptors.
+                continue;
+            };
+            let bridge = bridge.clone();
+            tokio::spawn(async move {
+                // Whatever went wrong, the client has been told or is gone.
+                let _ = Client::new(bridge, socket).serve().await;
+                drop(permit);
+            });
+        }
+    });
+    Ok(at)
+}
+
+/// One connection to the bridge.
+struct Client {
+    /// What all clients share.
+    bridge: Arc<Bridge>,
+    /// Commands, and later data.
+    reader: BufReader<OwnedReadHalf>,
+    /// Replies, and later data.
+    writer: OwnedWriteHalf,
+    /// The client's own address, to which it may forward streams.
+    from: Option<IpAddr>,
+    /// The session this connection keeps open.
+    session: Option<String>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(id) = self.session.take() {
+            self.bridge.sessions.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        }
+    }
+}
+
+impl Client {
+    /// Wraps a new connection.
+    fn new(bridge: Arc<Bridge>, socket: TcpStream) -> Self {
+        let from = socket.peer_addr().ok().map(|at| at.ip());
+        let _ = socket.set_nodelay(true); // Only a matter of speed.
+        let (reader, writer) = socket.into_split();
+        Self { bridge, reader: BufReader::new(reader), writer, from, session: None }
+    }
+
+    /// Reads one command; `None` when the client is gone.
+    async fn command(&mut self) -> Result<Option<Line>> {
+        let mut raw = Vec::new();
+        let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX);
+        (&mut self.reader).take(limit).read_until(b'\n', &mut raw).await?;
+        if raw.last() != Some(&b'\n') {
+            return if raw.len() >= MAX_LINE {
+                Err(Error::Invalid("SAM command is too long"))
+            } else {
+                Ok(None)
+            };
+        }
+        let text = std::str::from_utf8(&raw).map_err(|_| Error::Invalid("SAM command is not UTF-8"))?;
+        Line::parse(text.trim_end()).map(Some)
+    }
+
+    /// Sends one reply.
+    async fn reply(&mut self, text: &str) -> Result<()> {
+        Ok(self.writer.write_all(format!("{text}\n").as_bytes()).await?)
+    }
+
+    /// Handles commands until the client leaves or the connection becomes a stream.
+    async fn serve(mut self) -> Result<()> {
+        let first =
+            tokio::time::timeout(COMMAND_TIMEOUT, self.command()).await.map_err(|_| Error::Timeout)??;
+        let Some(hello) = first.filter(|line| line.is("HELLO", "VERSION")) else {
+            return self.reply("HELLO REPLY RESULT=I2P_ERROR MESSAGE=\"HELLO VERSION expected\"").await;
+        };
+        let Some(version) = version(hello.get("MIN"), hello.get("MAX")) else {
+            return self.reply("HELLO REPLY RESULT=NOVERSION").await;
+        };
+        self.reply(&format!("HELLO REPLY RESULT=OK VERSION={version}")).await?;
+        loop {
+            let line = if self.session.is_some() {
+                self.command().await?
+            } else {
+                tokio::time::timeout(COMMAND_TIMEOUT, self.command()).await.map_err(|_| Error::Timeout)??
+            };
+            let Some(line) = line else { return Ok(()) };
+            match (line.verb.as_str(), line.action.as_str()) {
+                ("DEST", "GENERATE") => self.generate(&line).await?,
+                ("SESSION", "CREATE") => self.create_session(&line).await?,
+                ("NAMING", "LOOKUP") => self.lookup(&line).await?,
+                ("STREAM", "CONNECT") => return self.connect(&line).await,
+                ("STREAM", "ACCEPT") => return self.accept(&line).await,
+                ("STREAM", "FORWARD") => return self.forward(&line).await,
+                ("PING", text) => {
+                    let pong = format!("PONG {text}");
+                    self.reply(pong.trim_end()).await?;
+                }
+                ("QUIT" | "STOP" | "EXIT", _) => return Ok(()),
+                (verb, _) => {
+                    let text = format!("{verb} STATUS RESULT=I2P_ERROR MESSAGE=\"unknown command\"");
+                    return self.reply(&text).await;
+                }
+            }
+        }
+    }
+
+    /// `DEST GENERATE`.
+    async fn generate(&mut self, line: &Line) -> Result<()> {
+        if !is_ed25519(line.get("SIGNATURE_TYPE")) {
+            return self.reply("DEST REPLY RESULT=I2P_ERROR MESSAGE=\"only SIGNATURE_TYPE=7\"").await;
+        }
+        let keys = Keys::destination();
+        let text = format!("DEST REPLY PUB={} PRIV={}", keys.public().to_base64(), keys.to_base64());
+        self.reply(&text).await
+    }
+
+    /// `SESSION CREATE`: answers once others can reach the destination.
+    async fn create_session(&mut self, line: &Line) -> Result<()> {
+        let refuse = |result: &str, why: &str| format!("SESSION STATUS RESULT={result} MESSAGE=\"{why}\"");
+        let id = line.get("ID").unwrap_or_default().to_owned();
+        if id.is_empty() || self.session.is_some() {
+            return self.reply(&refuse("I2P_ERROR", "one session per connection, with an ID")).await;
+        }
+        if !line.get("STYLE").is_some_and(|style| style.eq_ignore_ascii_case("STREAM")) {
+            return self.reply(&refuse("I2P_ERROR", "only STYLE=STREAM")).await;
+        }
+        if self.bridge.session(&id).is_some() {
+            return self.reply(&refuse("DUPLICATED_ID", "this ID is in use")).await;
+        }
+        let keys = match line.get("DESTINATION") {
+            Some("TRANSIENT") if is_ed25519(line.get("SIGNATURE_TYPE")) => Ok(Keys::destination()),
+            Some("TRANSIENT") => return self.reply(&refuse("I2P_ERROR", "only SIGNATURE_TYPE=7")).await,
+            Some(key) => Keys::from_base64(key),
+            None => Err(Error::Truncated),
+        };
+        let Ok(keys) = keys else {
+            return self.reply(&refuse("INVALID_KEY", "bad private key")).await;
+        };
+        let number = |names: [&str; 2], default| {
+            names.iter().filter_map(|name| line.get(name)?.parse::<usize>().ok()).max().unwrap_or(default)
+        };
+        let settings = ClientSettings {
+            quantity: number(["inbound.quantity", "outbound.quantity"], DEFAULT_QUANTITY),
+            length: number(["inbound.length", "outbound.length"], DEFAULT_LENGTH),
+        };
+        let private = keys.to_base64();
+        // A client that hangs up meanwhile gets its tunnels torn down.
+        let opened = tokio::select! {
+            opened = self.bridge.handle.open(keys, settings) => opened,
+            _ = self.reader.fill_buf() => return Err(Error::Stopped),
+        };
+        match opened {
+            Ok(endpoint) => {
+                let added = {
+                    let mut sessions = self.bridge.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                    let free = !sessions.contains_key(&id);
+                    if free {
+                        sessions.insert(id.clone(), Arc::new(endpoint));
+                    }
+                    free
+                };
+                if !added {
+                    return self.reply(&refuse("DUPLICATED_ID", "this ID is in use")).await;
+                }
+                self.session = Some(id);
+                self.reply(&format!("SESSION STATUS RESULT=OK DESTINATION={private}")).await
+            }
+            Err(error) => self.reply(&refuse("I2P_ERROR", &error.to_string())).await,
+        }
+    }
+
+    /// `NAMING LOOKUP`.
+    async fn lookup(&mut self, line: &Line) -> Result<()> {
+        let name = line.get("NAME").unwrap_or_default();
+        let found = if name == "ME" {
+            let session = self.session.as_deref().and_then(|id| self.bridge.session(id));
+            session.map(|session| session.keys.public().clone()).ok_or(Error::Invalid("no session"))
+        } else {
+            self.bridge.find(name).await
+        };
+        let text = match found {
+            Ok(destination) => {
+                format!("NAMING REPLY RESULT=OK NAME={name} VALUE={}", destination.to_base64())
+            }
+            Err(Error::Invalid(_)) => format!("NAMING REPLY RESULT=INVALID_KEY NAME={name}"),
+            Err(_) => format!("NAMING REPLY RESULT=KEY_NOT_FOUND NAME={name}"),
+        };
+        self.reply(&text).await
+    }
+
+    /// The session a command names, or a reply that there is none.
+    async fn session_of(&mut self, line: &Line) -> Result<Option<Arc<Endpoint>>> {
+        let session = self.bridge.session(line.get("ID").unwrap_or_default());
+        if session.is_none() {
+            self.reply("STREAM STATUS RESULT=INVALID_ID MESSAGE=\"no such session\"").await?;
+        }
+        Ok(session)
+    }
+
+    /// `STREAM CONNECT`.
+    async fn connect(mut self, line: &Line) -> Result<()> {
+        let Some(session) = self.session_of(line).await? else { return Ok(()) };
+        let silent = is_true(line.get("SILENT"));
+        let opening = async {
+            let to = self.bridge.find(line.get("DESTINATION").unwrap_or_default()).await?;
+            session.connect(to).await
+        };
+        let opened = tokio::time::timeout(CONNECT_TIMEOUT, opening).await.unwrap_or(Err(Error::Timeout));
+        drop(session);
+        match opened {
+            Ok(stream) => {
+                if !silent {
+                    self.reply("STREAM STATUS RESULT=OK").await?;
+                }
+                self.pipe(stream).await
+            }
+            Err(_) if silent => Ok(()),
+            Err(error) => {
+                let result = match error {
+                    Error::Invalid(_) | Error::Truncated => "INVALID_KEY",
+                    Error::Timeout => "TIMEOUT",
+                    Error::Stopped => "I2P_ERROR",
+                    _ => "CANT_REACH_PEER",
+                };
+                self.reply(&format!("STREAM STATUS RESULT={result} MESSAGE=\"{error}\"")).await
+            }
+        }
+    }
+
+    /// `STREAM ACCEPT`: one stream.
+    async fn accept(mut self, line: &Line) -> Result<()> {
+        let Some(session) = self.session_of(line).await? else { return Ok(()) };
+        let silent = is_true(line.get("SILENT"));
+        if !silent {
+            self.reply("STREAM STATUS RESULT=OK").await?;
+        }
+        // Do not keep the session open: that is the job of the connection that made it.
+        let session = Arc::downgrade(&session);
+        let stream = tokio::select! {
+            stream = accept_weak(&session) => stream,
+            _ = self.reader.fill_buf() => return Ok(()), // Gone before anybody came.
+        };
+        match stream {
+            Ok(stream) => {
+                if !silent {
+                    let peer = stream.peer().to_base64();
+                    self.reply(&peer).await?;
+                }
+                self.pipe(stream).await
+            }
+            Err(error) if !silent => {
+                self.reply(&format!("STREAM STATUS RESULT=I2P_ERROR MESSAGE=\"{error}\"")).await
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// `STREAM FORWARD`: every stream becomes a connection to the client's own server, for as long
+    /// as this connection lasts.
+    async fn forward(mut self, line: &Line) -> Result<()> {
+        let Some(session) = self.session_of(line).await? else { return Ok(()) };
+        let silent = is_true(line.get("SILENT"));
+        let host = line.get("HOST").map_or(Ok(self.from), |host| host.parse().map(Some));
+        let target = match (host, line.get("PORT").and_then(|port| port.parse::<u16>().ok())) {
+            // Streams of strangers go to this computer only.
+            (Ok(Some(host)), Some(port)) if host.is_loopback() => SocketAddr::new(host, port),
+            _ => {
+                return self.reply("STREAM STATUS RESULT=I2P_ERROR MESSAGE=\"loopback HOST and PORT\"").await;
+            }
+        };
+        self.reply("STREAM STATUS RESULT=OK").await?;
+        let session = Arc::downgrade(&session);
+        let serving = async {
+            while let Ok(stream) = accept_weak(&session).await {
+                tokio::spawn(async move {
+                    let mut socket = TcpStream::connect(target).await?;
+                    if !silent {
+                        let line = format!("{}\n", stream.peer().to_base64());
+                        socket.write_all(line.as_bytes()).await?;
+                    }
+                    let (reader, writer) = socket.into_split();
+                    pipe(BufReader::new(reader), writer, stream).await
+                });
+            }
+        };
+        tokio::select! {
+            () = serving => {}
+            _ = self.reader.fill_buf() => {}
+        }
+        Ok(())
+    }
+
+    /// Turns the connection into a stream.
+    async fn pipe(mut self, stream: StreamIo) -> Result<()> {
+        let (reader, writer) = (&mut self.reader, &mut self.writer);
+        pipe(reader, writer, stream).await
+    }
+}
+
+/// Waits for a stream of a session without keeping the session alive for longer than a moment.
+async fn accept_weak(session: &std::sync::Weak<Endpoint>) -> Result<StreamIo> {
+    loop {
+        let session = session.upgrade().ok_or(Error::Stopped)?;
+        if let Ok(stream) = tokio::time::timeout(Duration::from_secs(1), session.accept()).await {
+            return stream;
+        }
+    }
+}
+
+/// Copies both ways until both are done.
+async fn pipe(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    mut stream: StreamIo,
+) -> Result<()> {
+    let (mut from_net, to_net) = stream.split();
+    let upload = async {
+        loop {
+            let data = reader.fill_buf().await?;
+            if data.is_empty() {
+                return to_net.finish().await;
+            }
+            let len = data.len();
+            to_net.write(data).await?;
+            reader.consume(len);
+        }
+    };
+    let download = async {
+        while let Some(data) = from_net.read().await? {
+            writer.write_all(&data).await?;
+        }
+        writer.shutdown().await?;
+        Ok::<_, Error>(())
+    };
+    tokio::try_join!(upload, download)?;
+    Ok(())
+}
+
+impl Bridge {
+    /// A session by ID.
+    fn session(&self, id: &str) -> Option<Arc<Endpoint>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned()
+    }
+
+    /// The destination behind a `.b32.i2p` name, an address book name, or itself in base64.
+    async fn find(&self, name: &str) -> Result<Destination> {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".b32.i2p") {
+            return self.handle.resolve(Hash::from_b32(&lower)?).await;
+        }
+        if lower.strip_suffix(".i2p").is_some() {
+            let hosts = tokio::fs::read_to_string(&self.hosts).await.unwrap_or_default();
+            let entry = hosts.lines().find_map(|line| {
+                let (host, value) = line.split_once('=')?;
+                host.trim().eq_ignore_ascii_case(&lower).then_some(value)
+            });
+            // Newer address books add signed properties after `#!`.
+            let value = entry.and_then(|value| value.split('#').next()).map(str::trim);
+            return Destination::from_base64(value.ok_or(Error::Network("unknown host".into()))?);
+        }
+        Destination::from_base64(name)
+    }
+}
+
+/// The version both sides speak.
+fn version(min: Option<&str>, max: Option<&str>) -> Option<&'static str> {
+    let number = |text: &str| -> Option<(u32, u32)> {
+        let (major, minor) = text.split_once('.')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    };
+    let min = min.map_or(Some((3, 0)), number)?;
+    let max = max.map_or(Some((3, 1)), number)?;
+    [("3.1", (3, 1)), ("3.0", (3, 0))]
+        .into_iter()
+        .find(|(_, ours)| (min..=max).contains(ours))
+        .map(|(name, _)| name)
+}
+
+/// Whether a signature type is the one we make; also if none is named.
+fn is_ed25519(kind: Option<&str>) -> bool {
+    kind.is_none_or(|kind| kind == ED25519 || kind.eq_ignore_ascii_case("EdDSA_SHA512_Ed25519"))
+}
+
+/// Whether an option is set to true.
+fn is_true(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}

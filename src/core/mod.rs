@@ -1,0 +1,415 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! The router's brain: a state machine without sockets, clocks or tasks.
+//!
+//! [`Core`] takes events (a message came in, a link opened, time passed) and returns [`Action`]s
+//! (dial, send, hang up). Whoever drives it owns the sockets, which lets the tests run whole
+//! networks in memory.
+
+mod client;
+mod lookups;
+mod tunnels;
+
+pub use client::{ClientSettings, Inbound, StreamHandle};
+pub use tunnels::TunnelStats;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use tokio::sync::oneshot;
+
+use crate::crypto::{Key, random};
+use crate::data::{Destination, Hash, Keys, RouterInfo};
+use crate::error::{Error, Result};
+use crate::garlic::{Clove, Payload, Target, open_tagged};
+use crate::i2np::{Body, Entry, Message, Store, unpack_router};
+use crate::netdb::NetDb;
+
+use client::Client;
+use lookups::Lookups;
+use tunnels::Tunnels;
+
+/// How long a message may travel, in milliseconds.
+const MESSAGE_LIFETIME: u64 = 60_000;
+/// How long the key for one encrypted answer stays valid, in milliseconds.
+const TAG_LIFETIME: u64 = 90_000;
+/// The most messages that wait for a link to open.
+const MAX_WAITING: usize = 32;
+/// The most links at a time. Beyond it, only idle ones make room.
+const MAX_LINKS: usize = 120;
+/// How long a link may carry nothing before we close it, in milliseconds.
+const LINK_IDLE: u64 = 240_000;
+/// How often we publish our own router info, in milliseconds.
+const PUBLISH_EVERY: u64 = 30 * 60_000;
+
+/// What the driver must do.
+#[derive(Debug)]
+pub enum Action {
+    /// Open a link.
+    Dial(RouterInfo),
+    /// Send a message over an open link.
+    Send(Hash, Message),
+    /// Close a link.
+    Close(Hash),
+}
+
+/// Names a local destination.
+pub type ClientId = u64;
+
+/// What a one-time tag is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagUse {
+    /// Answers of an outbound build.
+    Build,
+    /// Answer to a lookup.
+    Lookup,
+    /// A tunnel test.
+    Test,
+}
+
+/// How a message reached us.
+#[derive(Debug, Clone, Copy)]
+enum Via {
+    /// Straight from a router.
+    Link,
+    /// Out of an inbound tunnel of the router or of a destination.
+    Tunnel(Option<ClientId>),
+}
+
+/// A link to another router.
+struct Link {
+    /// Whether the handshake is done.
+    up: bool,
+    /// When it last carried something, in milliseconds.
+    used: u64,
+    /// Messages for when it opens.
+    waiting: VecDeque<Message>,
+}
+
+/// Counters for the status.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Counters {
+    /// Open links.
+    pub links: usize,
+    /// Routers we know.
+    pub routers: usize,
+    /// Floodfills among them.
+    pub floodfills: usize,
+    /// Tunnels and builds.
+    pub tunnels: TunnelStats,
+    /// Local destinations.
+    pub clients: usize,
+    /// Open streams.
+    pub streams: usize,
+}
+
+/// The router's state.
+pub struct Core {
+    /// Milliseconds since the epoch; set by every entry point.
+    now: u64,
+    /// Our router keys.
+    keys: Keys,
+    /// Our own router info.
+    info: RouterInfo,
+    /// The routers we know.
+    pub netdb: NetDb,
+    /// Links by router.
+    links: HashMap<Hash, Link>,
+    /// All tunnels and builds.
+    tunnels: Tunnels,
+    /// Keys of answers we expect: key, use and expiry.
+    tags: HashMap<[u8; 8], (Key, TagUse, u64)>,
+    /// Running NetDB searches.
+    lookups: Lookups,
+    /// Local destinations.
+    clients: HashMap<ClientId, Client>,
+    /// Number of the next client.
+    next_client: ClientId,
+    /// What the driver must do next.
+    actions: Vec<Action>,
+    /// When we last published our router info.
+    published: u64,
+    /// When the last housekeeping was.
+    housekeeping: u64,
+}
+
+impl Core {
+    /// A router with no links yet. `info` describes it and `keys` are its own.
+    pub fn new(keys: Keys, info: RouterInfo, netdb: NetDb, now: u64) -> Self {
+        Self {
+            now,
+            keys,
+            info,
+            netdb,
+            links: HashMap::new(),
+            tunnels: Tunnels::default(),
+            tags: HashMap::new(),
+            lookups: Lookups::default(),
+            clients: HashMap::new(),
+            next_client: 1,
+            actions: Vec::new(),
+            published: 0,
+            housekeeping: 0,
+        }
+    }
+
+    /// Our router's hash.
+    fn us(&self) -> Hash {
+        self.info.hash()
+    }
+
+    /// Takes what the driver must do.
+    pub fn take_actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.actions)
+    }
+
+    /// Replaces our own router info, for the next time it is published.
+    pub fn set_info(&mut self, info: RouterInfo) {
+        self.info = info;
+    }
+
+    /// The numbers for the status.
+    pub fn counters(&self) -> Counters {
+        Counters {
+            links: self.links.values().filter(|link| link.up).count(),
+            routers: self.netdb.len(),
+            floodfills: self.netdb.floodfills(),
+            tunnels: self.tunnels.stats(),
+            clients: self.clients.len(),
+            streams: self.clients.values().map(Client::streams).sum(),
+        }
+    }
+
+    // ---- Links ----
+
+    /// A link opened.
+    pub fn link_up(&mut self, router: Hash, now: u64) {
+        self.now = now;
+        let Some(link) = self.links.get_mut(&router) else {
+            self.actions.push(Action::Close(router));
+            return;
+        };
+        link.up = true;
+        link.used = now;
+        let waiting = std::mem::take(&mut link.waiting);
+        self.actions.extend(waiting.into_iter().map(|message| Action::Send(router, message)));
+        self.fill_pools();
+    }
+
+    /// A link closed, or could not be opened.
+    pub fn link_down(&mut self, router: Hash, now: u64) {
+        self.now = now;
+        if let Some(link) = self.links.remove(&router) {
+            if !link.up {
+                self.netdb.failed(&router, now);
+            }
+            self.tunnels_lost_link(router);
+        }
+    }
+
+    /// Opens a link unless there is one.
+    fn connect(&mut self, router: Hash) -> bool {
+        if self.links.contains_key(&router) {
+            return true;
+        }
+        let Some(info) = self.netdb.get(&router).filter(|info| info.ntcp2().is_some()) else { return false };
+        if self.links.len() >= MAX_LINKS {
+            return false;
+        }
+        self.actions.push(Action::Dial(info.clone()));
+        self.links.insert(router, Link { up: false, used: self.now, waiting: VecDeque::new() });
+        true
+    }
+
+    /// Sends a message to a router, opening a link first if need be.
+    fn send(&mut self, router: Hash, message: Message) -> bool {
+        if !self.connect(router) {
+            return false;
+        }
+        let now = self.now;
+        let Some(link) = self.links.get_mut(&router) else { return false };
+        link.used = now;
+        if link.up {
+            self.actions.push(Action::Send(router, message));
+        } else if link.waiting.len() < MAX_WAITING {
+            link.waiting.push_back(message);
+        }
+        true
+    }
+
+    /// A message with the usual lifetime.
+    fn message(&self, body: Body) -> Message {
+        Message::new(self.now + MESSAGE_LIFETIME, body)
+    }
+
+    /// Closes links that no tunnel needs.
+    fn close_idle_links(&mut self) {
+        let needed = self.tunnels.adjacent();
+        let idle: Vec<_> = self
+            .links
+            .iter()
+            .filter(|(router, link)| {
+                link.up && !needed.contains(router) && self.now.saturating_sub(link.used) > LINK_IDLE
+            })
+            .map(|(router, _)| *router)
+            .collect();
+        for router in idle {
+            self.links.remove(&router);
+            self.actions.push(Action::Close(router));
+        }
+    }
+
+    // ---- Messages ----
+
+    /// Handles a message that came over a link. Garbage is dropped: the sender may be anyone.
+    pub fn receive(&mut self, from: Hash, message: Message, now: u64) {
+        self.now = now;
+        if let Some(link) = self.links.get_mut(&from) {
+            link.used = now;
+        }
+        match message.body {
+            Body::TunnelData { tunnel, data } => self.tunnel_data(from, tunnel, *data),
+            _ => self.handle(message, Via::Link),
+        }
+    }
+
+    /// Handles a message for us: directly, or out of one of our tunnels.
+    fn handle(&mut self, message: Message, via: Via) {
+        match message.body {
+            Body::Store(store) => self.store_received(&store),
+            Body::SearchReply { key, peers, from } => self.search_reply(key, &peers, from),
+            Body::DeliveryStatus { id, .. } => self.delivered(id),
+            Body::Garlic(data) => self.garlic(&data, via),
+            Body::ShortBuild(records) => self.build_answered(message.id, &records),
+            _ => {}
+        }
+    }
+
+    /// Decrypts a garlic message and handles what is inside.
+    fn garlic(&mut self, data: &[u8], via: Via) {
+        let tag: Option<[u8; 8]> = data.first_chunk().copied();
+        if let Some((key, _, _)) = tag.and_then(|tag| self.tags.remove(&tag)) {
+            if let Ok(payload) = open_tagged(&key, data) {
+                self.tagged(payload);
+            }
+        } else if let Via::Tunnel(Some(client)) = via {
+            self.client_garlic(client, data);
+        } else if let Some(keys) = self.keys.crypto()
+            && let Ok(payload) = crate::garlic::open_as_router(keys, data)
+        {
+            self.tagged(payload);
+        }
+    }
+
+    /// Handles cloves that are not part of a destination's session.
+    fn tagged(&mut self, payload: Payload) {
+        for Clove { target, message } in payload.cloves {
+            match (target, message.body) {
+                (Target::Local, Body::BuildReply(records)) => self.build_answered(message.id, &records),
+                (Target::Local, Body::Store(store)) => self.store_received(&store),
+                (Target::Local, Body::SearchReply { key, peers, from }) => {
+                    self.search_reply(key, &peers, from);
+                }
+                (Target::Local, Body::DeliveryStatus { id, .. }) => self.delivered(id),
+                _ => {}
+            }
+        }
+    }
+
+    /// Makes a key and a tag for an encrypted answer.
+    fn expect(&mut self, usage: TagUse) -> ([u8; 32], [u8; 8]) {
+        let (key, tag) = (random(), random());
+        self.expect_with(Key::new(key), tag, usage);
+        (key, tag)
+    }
+
+    /// Expects an answer under a given key and tag.
+    fn expect_with(&mut self, key: Key, tag: [u8; 8], usage: TagUse) {
+        self.tags.insert(tag, (key, usage, self.now + TAG_LIFETIME));
+    }
+
+    /// Handles a NetDB entry somebody sent us.
+    fn store_received(&mut self, store: &Store) {
+        match &store.entry {
+            Entry::Router(packed) => {
+                let Ok(info) = unpack_router(packed) else { return };
+                if info.hash() != store.key {
+                    return;
+                }
+                let floodfill = info.is_floodfill();
+                self.netdb.add(info, self.now);
+                self.router_found(store.key, floodfill);
+            }
+            Entry::LeaseSet(raw) => self.lease_set_received(store.key, raw),
+            Entry::Other(_) => {}
+        }
+    }
+
+    /// An acknowledgement: a tunnel test came back, or a floodfill stored something.
+    fn delivered(&mut self, id: u32) {
+        if !self.test_passed(id) {
+            self.lease_set_stored(id);
+        }
+    }
+
+    // ---- Time ----
+
+    /// Does what is due. Call it every 50 to 100 ms while [`Core::busy`], else every second.
+    pub fn tick(&mut self, now: u64) {
+        self.now = now;
+        self.tick_clients();
+        if now.saturating_sub(self.housekeeping) < 1000 {
+            return;
+        }
+        self.housekeeping = now;
+        self.tags.retain(|_, (_, _, until)| *until > now);
+        self.expire_tunnels();
+        self.fill_pools();
+        self.tick_lookups();
+        self.maintain_clients();
+        self.close_idle_links();
+        self.netdb.expire(now);
+        self.publish();
+    }
+
+    /// Whether streams need short ticks.
+    pub fn busy(&self) -> bool {
+        self.clients.values().any(|client| client.streams() > 0)
+    }
+
+    /// Publishes our router info, through a tunnel so that the floodfill learns nothing else.
+    fn publish(&mut self) {
+        if self.now.saturating_sub(self.published) < PUBLISH_EVERY || !self.ready() {
+            return;
+        }
+        let near = self.netdb.closest_floodfills(&self.us(), 2, &HashSet::new(), self.now);
+        let Ok(store) = Store::router(&self.info, None) else { return };
+        self.published = self.now;
+        for floodfill in near {
+            let message = self.message(Body::Store(store.clone()));
+            self.send_to_floodfill(None, floodfill, message);
+        }
+    }
+
+    /// Whether the router has exploratory tunnels both ways.
+    pub fn ready(&self) -> bool {
+        self.tunnels.has_pair(None)
+    }
+
+    /// Looks up the destination behind a `.b32.i2p` hash.
+    pub fn resolve(&mut self, key: Hash, reply: oneshot::Sender<Result<Destination>>, now: u64) {
+        self.now = now;
+        self.want_lease_set(key, None, lookups::Waiter::Resolve(reply));
+    }
+
+    /// Ends all waiting calls, before the driver stops.
+    pub fn stop(&mut self) {
+        self.fail_lookups(&Error::Stopped);
+        let clients: Vec<_> = self.clients.keys().copied().collect();
+        for client in clients {
+            self.close_client(client);
+        }
+        let links: Vec<_> = self.links.drain().map(|(router, _)| router).collect();
+        self.actions.extend(links.into_iter().map(Action::Close));
+    }
+}

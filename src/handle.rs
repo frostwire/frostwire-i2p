@@ -1,0 +1,235 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! Talking to the router's core from other tasks.
+
+use std::sync::atomic::Ordering;
+
+use tokio::sync::{mpsc, oneshot};
+
+use crate::core::{ClientId, ClientSettings, Core, Inbound, StreamHandle};
+use crate::data::{Destination, Hash, Keys};
+use crate::error::{Error, Result};
+
+/// Something to do in the core.
+pub enum Command {
+    /// Open a local destination.
+    Open {
+        /// Its keys.
+        keys: Box<Keys>,
+        /// Its tunnels.
+        settings: ClientSettings,
+        /// Where streams from others go.
+        inbound: Inbound,
+        /// Hears its number at once.
+        id: oneshot::Sender<ClientId>,
+        /// Hears when others can reach it.
+        ready: oneshot::Sender<Result<()>>,
+    },
+    /// Close a local destination.
+    Close(ClientId),
+    /// Open a stream.
+    Connect(ClientId, Destination, oneshot::Sender<Result<StreamHandle>>),
+    /// Send data down a stream.
+    Write(ClientId, u32, Vec<u8>),
+    /// End our side of a stream.
+    CloseStream(ClientId, u32),
+    /// Find the destination behind a hash.
+    Resolve(Hash, oneshot::Sender<Result<Destination>>),
+    /// Stop the router.
+    Stop,
+}
+
+impl Command {
+    /// Does it.
+    pub fn run(self, core: &mut Core, now: u64) {
+        match self {
+            Self::Open { keys, settings, inbound, id, ready } => {
+                let number = core.open_client(*keys, settings, inbound, ready, now);
+                if id.send(number).is_err() {
+                    core.close_client(number);
+                }
+            }
+            Self::Close(client) => core.close_client(client),
+            Self::Connect(client, to, reply) => core.connect_stream(client, to, reply, now),
+            Self::Write(client, stream, data) => core.write(client, stream, &data, now),
+            Self::CloseStream(client, stream) => core.close_stream(client, stream, now),
+            Self::Resolve(key, reply) => core.resolve(key, reply, now),
+            Self::Stop => {}
+        }
+    }
+}
+
+/// Sends commands to the core. Cheap to clone.
+#[derive(Clone)]
+pub struct Handle(mpsc::Sender<Command>);
+
+impl Handle {
+    /// Wraps the sending side of the command queue.
+    pub const fn new(commands: mpsc::Sender<Command>) -> Self {
+        Self(commands)
+    }
+
+    /// Sends a command and waits for its answer.
+    async fn call<T>(&self, command: Command, reply: oneshot::Receiver<T>) -> Result<T> {
+        self.0.send(command).await.map_err(|_| Error::Stopped)?;
+        reply.await.map_err(|_| Error::Stopped)
+    }
+
+    /// Opens a local destination and waits until others can reach it.
+    pub async fn open(&self, keys: Keys, settings: ClientSettings) -> Result<Endpoint> {
+        let (inbound, incoming) = mpsc::channel(64);
+        let (id, id_reply) = oneshot::channel();
+        let (ready, is_ready) = oneshot::channel();
+        let command = Command::Open { keys: Box::new(keys.clone()), settings, inbound, id, ready };
+        let id = self.call(command, id_reply).await?;
+        // From here on, dropping the endpoint closes the destination.
+        let endpoint =
+            Endpoint { handle: self.clone(), id, keys, incoming: tokio::sync::Mutex::new(incoming) };
+        is_ready.await.map_err(|_| Error::Stopped)??;
+        Ok(endpoint)
+    }
+
+    /// Finds the destination behind a hash.
+    pub async fn resolve(&self, key: Hash) -> Result<Destination> {
+        let (reply, answer) = oneshot::channel();
+        self.call(Command::Resolve(key, reply), answer).await?
+    }
+
+    /// Asks the driver to stop.
+    pub fn stop(&self) {
+        // Outside of the runtime, so blocking is fine; a closed queue means it has stopped.
+        let _ = self.0.blocking_send(Command::Stop);
+    }
+
+    /// Sends a command without waiting for room, for use in `drop`.
+    fn send_later(&self, command: Command) {
+        if let Err(mpsc::error::TrySendError::Full(command)) = self.0.try_send(command)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let queue = self.0.clone();
+            runtime.spawn(async move {
+                let _ = queue.send(command).await;
+            });
+        }
+    }
+}
+
+/// An open local destination. Dropping it closes it.
+pub struct Endpoint {
+    /// Reaches the core.
+    handle: Handle,
+    /// Its number in the core.
+    id: ClientId,
+    /// Its keys.
+    pub keys: Keys,
+    /// Streams that others opened.
+    incoming: tokio::sync::Mutex<mpsc::Receiver<StreamHandle>>,
+}
+
+impl Endpoint {
+    /// Opens a stream.
+    pub async fn connect(&self, to: Destination) -> Result<StreamIo> {
+        let (reply, answer) = oneshot::channel();
+        let stream = self.handle.call(Command::Connect(self.id, to, reply), answer).await??;
+        Ok(StreamIo { handle: self.handle.clone(), stream })
+    }
+
+    /// Waits for a stream that somebody else opens.
+    pub async fn accept(&self) -> Result<StreamIo> {
+        let stream = self.incoming.lock().await.recv().await.ok_or(Error::Stopped)?;
+        Ok(StreamIo { handle: self.handle.clone(), stream })
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.handle.send_later(Command::Close(self.id));
+    }
+}
+
+/// An open stream. Dropping it ends our side.
+pub struct StreamIo {
+    /// Reaches the core.
+    handle: Handle,
+    /// The channels.
+    stream: StreamHandle,
+}
+
+impl StreamIo {
+    /// The other side.
+    pub const fn peer(&self) -> &Destination {
+        &self.stream.peer
+    }
+
+    /// Splits the stream into a side to read and a side to write.
+    pub fn split(&mut self) -> (ReadSide<'_>, WriteSide<'_>) {
+        let StreamHandle { client, id, incoming, buffered, permits, broken, .. } = &mut self.stream;
+        let write = WriteSide { handle: &self.handle, client: *client, id: *id, permits };
+        (ReadSide { incoming, buffered, broken }, write)
+    }
+}
+
+impl Drop for StreamIo {
+    fn drop(&mut self) {
+        self.handle.send_later(Command::CloseStream(self.stream.client, self.stream.id));
+    }
+}
+
+/// Reads a stream.
+pub struct ReadSide<'a> {
+    /// Received data.
+    incoming: &'a mut mpsc::UnboundedReceiver<Vec<u8>>,
+    /// Counts what waits to be read.
+    buffered: &'a std::sync::atomic::AtomicUsize,
+    /// Whether the stream broke.
+    broken: &'a std::sync::atomic::AtomicBool,
+}
+
+impl ReadSide<'_> {
+    /// Waits for more data; `None` at the end.
+    pub async fn read(&mut self) -> Result<Option<Vec<u8>>> {
+        match self.incoming.recv().await {
+            Some(data) => {
+                self.buffered.fetch_sub(data.len(), Ordering::AcqRel);
+                Ok(Some(data))
+            }
+            None if self.broken.load(Ordering::Acquire) => Err(Error::Network("the stream broke".into())),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Writes a stream.
+pub struct WriteSide<'a> {
+    /// Reaches the core.
+    handle: &'a Handle,
+    /// The local destination.
+    client: ClientId,
+    /// The stream.
+    id: u32,
+    /// One permit per byte.
+    permits: &'a tokio::sync::Semaphore,
+}
+
+impl WriteSide<'_> {
+    /// Sends data, waiting while too much is on its way.
+    pub async fn write(&self, data: &[u8]) -> Result<()> {
+        for piece in data.chunks(32 * 1024) {
+            let wanted = u32::try_from(piece.len()).unwrap_or(u32::MAX);
+            self.permits
+                .acquire_many(wanted)
+                .await
+                .map_err(|_| Error::Network("the stream is closed".into()))?
+                .forget();
+            let command = Command::Write(self.client, self.id, piece.to_vec());
+            self.handle.0.send(command).await.map_err(|_| Error::Stopped)?;
+        }
+        Ok(())
+    }
+
+    /// Ends our side: the peer reads everything, then the end.
+    pub async fn finish(&self) -> Result<()> {
+        self.handle.0.send(Command::CloseStream(self.client, self.id)).await.map_err(|_| Error::Stopped)
+    }
+}

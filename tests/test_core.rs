@@ -1,0 +1,218 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! Whole routers on a network in memory: tunnels, the NetDB, destinations and streams.
+#![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+
+mod common;
+
+use std::sync::atomic::Ordering;
+
+use common::net::Net;
+use i2p::core::{ClientId, ClientSettings, StreamHandle};
+use i2p::data::{Destination, Hash, Keys};
+use i2p::{Error, Result};
+use tokio::sync::{mpsc, oneshot};
+
+const SETTINGS: ClientSettings = ClientSettings { quantity: 2, length: 3 };
+
+/// A destination on one of the cores.
+struct Site {
+    core: usize,
+    client: ClientId,
+    keys: Keys,
+    incoming: mpsc::Receiver<StreamHandle>,
+}
+
+/// Waits for an answer while the network runs.
+fn wait<T>(net: &mut Net, seconds: u64, mut answer: oneshot::Receiver<T>) -> T {
+    let mut got = None;
+    net.run(seconds, |_| {
+        got = answer.try_recv().ok();
+        got.is_some()
+    });
+    got.expect("an answer in time")
+}
+
+fn open(net: &mut Net, core: usize) -> Site {
+    let keys = Keys::destination();
+    let (inbound, incoming) = mpsc::channel(8);
+    let (ready, is_ready) = oneshot::channel();
+    let now = net.now;
+    let client = net.cores[core].1.open_client(keys.clone(), SETTINGS, inbound, ready, now);
+    wait(net, 120, is_ready).unwrap();
+    Site { core, client, keys, incoming }
+}
+
+fn connect(net: &mut Net, from: &Site, to: &Destination) -> Result<StreamHandle> {
+    let (reply, answer) = oneshot::channel();
+    let now = net.now;
+    net.cores[from.core].1.connect_stream(from.client, to.clone(), reply, now);
+    wait(net, 120, answer)
+}
+
+/// Writes as a well-behaved user: only with permits.
+fn write(net: &mut Net, core: usize, stream: &StreamHandle, data: &[u8]) {
+    for piece in data.chunks(20_000) {
+        let mut sent = false;
+        net.run(600, |net| {
+            if let Ok(permits) = stream.permits.try_acquire_many(piece.len() as u32) {
+                permits.forget();
+                let now = net.now;
+                net.cores[core].1.write(stream.client, stream.id, piece, now);
+                sent = true;
+            }
+            sent
+        });
+        assert!(sent, "the window never opened");
+    }
+}
+
+/// Reads until the end or until nothing has come for a while.
+fn read(net: &mut Net, stream: &mut StreamHandle, seconds: u64) -> (Vec<u8>, bool) {
+    let mut data = Vec::new();
+    let mut ended = false;
+    net.run(seconds, |_| {
+        loop {
+            match stream.incoming.try_recv() {
+                Ok(piece) => {
+                    stream.buffered.fetch_sub(piece.len(), Ordering::AcqRel);
+                    data.extend(piece);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return false,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    ended = true;
+                    return true;
+                }
+            }
+        }
+    });
+    (data, ended)
+}
+
+#[test]
+fn test_a_router_builds_tunnels_tests_them_and_learns_the_network() {
+    let mut net = Net::new(80, 1, 40);
+    assert!(net.run(20, |net| net.cores[0].1.ready()), "no tunnels");
+    net.run(300, |_| false);
+    let counters = net.cores[0].1.counters();
+    assert!(counters.routers > 60, "{counters:?}");
+    assert!(counters.tunnels.inbound >= 2 && counters.tunnels.outbound >= 2, "{counters:?}");
+    assert!(counters.tunnels.tests_passed > 10 && counters.tunnels.tests_failed == 0, "{counters:?}");
+    // Past the lifetime of the first tunnels there are still some.
+    for _ in 0..20 {
+        net.run(60, |_| false);
+        assert!(net.cores[0].1.ready(), "{:?}", net.cores[0].1.counters());
+    }
+}
+
+#[test]
+fn test_two_destinations_exchange_data_both_ways_and_close() {
+    let mut net = Net::new(60, 2, 60);
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let mut stream = connect(&mut net, &alice, bob.keys.public()).unwrap();
+    let mut other = bob.incoming.try_recv().unwrap();
+    assert_eq!(other.peer, *alice.keys.public());
+    let (up, down): (Vec<u8>, Vec<u8>) =
+        ((0..50_000_u32).map(|at| at as u8).collect(), (0..700_000_u32).map(|at| (at / 3) as u8).collect());
+    write(&mut net, 0, &stream, &up);
+    let (got, ended) = read(&mut net, &mut other, 60);
+    assert!(got == up && !ended);
+    // More than fits in flight, so the reader and the writer take turns.
+    let mut got = Vec::new();
+    for piece in down.chunks(100_000) {
+        write(&mut net, 1, &other, piece);
+        got.extend(read(&mut net, &mut stream, 2).0);
+    }
+    let now = net.now;
+    net.cores[1].1.close_stream(other.client, other.id, now);
+    let (rest, ended) = read(&mut net, &mut stream, 300);
+    got.extend(rest);
+    assert!(got == down && ended, "{} of {}", got.len(), down.len());
+    assert!(!stream.broken.load(Ordering::Acquire));
+    let now = net.now;
+    net.cores[0].1.close_stream(stream.client, stream.id, now);
+    assert!(net.run(120, |net| net.cores.iter().all(|(_, core)| core.counters().streams == 0)));
+}
+
+#[test]
+fn test_a_stream_survives_losses_and_the_end_of_its_tunnels() {
+    let mut net = Net::new(60, 2, 60);
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let mut stream = connect(&mut net, &alice, bob.keys.public()).unwrap();
+    let other = bob.incoming.try_recv().unwrap();
+    net.loss = 5;
+    // Longer than any tunnel lives.
+    for round in 0..13_u8 {
+        write(&mut net, 1, &other, &[round; 5000]);
+        let (got, ended) = read(&mut net, &mut stream, 60);
+        assert!(got == [round; 5000] && !ended, "round {round}: {} bytes", got.len());
+    }
+}
+
+#[test]
+fn test_names_resolve_and_unknown_ones_fail() {
+    let mut net = Net::new(60, 2, 60);
+    let bob = open(&mut net, 1);
+    assert!(net.run(60, |net| net.cores[0].1.ready()));
+    let ask = |net: &mut Net, key: Hash| {
+        let (reply, answer) = oneshot::channel();
+        let now = net.now;
+        net.cores[0].1.resolve(key, reply, now);
+        wait(net, 100, answer)
+    };
+    assert_eq!(ask(&mut net, bob.keys.public().hash()).unwrap(), *bob.keys.public());
+    // The second time the answer is at hand.
+    assert_eq!(ask(&mut net, bob.keys.public().hash()).unwrap(), *bob.keys.public());
+    assert!(matches!(ask(&mut net, Hash([9; 32])), Err(Error::Network(_))));
+    let alice = open(&mut net, 0);
+    let nobody = Keys::destination();
+    assert!(matches!(connect(&mut net, &alice, nobody.public()), Err(Error::Network(_))));
+}
+
+#[test]
+fn test_routers_that_refuse_or_ignore_us_are_avoided() {
+    let mut net = Net::new(80, 1, 80);
+    for (at, relay) in net.relays.values_mut().enumerate() {
+        relay.code = if at % 4 == 0 { 30 } else { 0 };
+        relay.deaf = at % 4 == 1;
+    }
+    let unreachable: Vec<Hash> = net.relays.keys().copied().take(10).collect();
+    net.unreachable.extend(unreachable);
+    assert!(net.run(200, |net| net.cores[0].1.ready()), "{:?}", net.cores[0].1.counters());
+    net.run(600, |_| false);
+    let early = net.cores[0].1.counters().tunnels;
+
+    net.run(21_600, |_| false);
+    let late = net.cores[0].1.counters().tunnels;
+    let rate = |built: u64, asked: u64| built * 100 / asked.max(1);
+    let (before, after) =
+        (rate(early.built, early.asked), rate(late.built - early.built, late.asked - early.asked));
+    // Half of all routers are useless here, so picking blindly would build one tunnel in five.
+    assert!(after > 35 && late.refused > 0 && late.lost > 0, "{before}% then {after}%: {late:?}");
+}
+
+#[test]
+fn test_lost_links_take_their_tunnels_along_and_are_replaced() {
+    let mut net = Net::new(60, 1, 60);
+    assert!(net.run(30, |net| net.cores[0].1.ready()));
+    for router in net.linked(0) {
+        net.cut(0, router);
+    }
+    assert!(!net.cores[0].1.ready());
+    assert!(net.run(60, |net| net.cores[0].1.ready()));
+}
+
+#[test]
+fn test_closing_a_destination_ends_its_streams_and_tunnels() {
+    let mut net = Net::new(60, 2, 60);
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let mut stream = connect(&mut net, &alice, bob.keys.public()).unwrap();
+    let _other = bob.incoming.try_recv().unwrap();
+    net.cores[1].1.close_client(bob.client);
+    assert_eq!(net.cores[1].1.counters().clients, 0);
+    let (_, ended) = read(&mut net, &mut stream, 30);
+    assert!(ended && stream.broken.load(Ordering::Acquire), "the reset reached the other side");
+    net.cores[0].1.stop();
+    assert!(net.cores[0].1.counters().clients == 0 && net.cores[0].1.counters().links == 0);
+}
