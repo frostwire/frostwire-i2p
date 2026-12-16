@@ -42,6 +42,8 @@ const MAX_LEASE_SETS: usize = 2000;
 const NAME_PATIENCE: u64 = 6_000;
 /// The same for a name that was not found lately, and how long that counts.
 const MISSING_PATIENCE: (u64, u64) = (2_000, 600_000);
+/// For this long after a name was not found, nobody who asks for it waits at all, in milliseconds.
+const MISSING_FOR_NOW: u64 = 30_000;
 /// The most names kept, of those found and of those not found.
 const MAX_NAMES: usize = 2000;
 
@@ -124,8 +126,12 @@ impl Core {
             drop(reply.send(Ok(destination.clone()))); // The caller may have gone away.
             return;
         }
-        let patience =
-            if self.lookups.missing.contains_key(&key) { MISSING_PATIENCE.0 } else { NAME_PATIENCE };
+        let missing = self.lookups.missing.get(&key).map(|since| now.saturating_sub(*since));
+        if missing.is_some_and(|age| age < MISSING_FOR_NOW) {
+            drop(reply.send(Err(Error::Network("not found in the network database".into()))));
+            return;
+        }
+        let patience = if missing.is_some() { MISSING_PATIENCE.0 } else { NAME_PATIENCE };
         self.want_lease_set(key, None, Waiter::Resolve(reply, now + patience));
     }
 

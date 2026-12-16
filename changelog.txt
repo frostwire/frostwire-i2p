@@ -26,6 +26,6 @@ UNRELEASED
     wait for the answer and go together.
   - Fix: looking up a name that nobody knows took a minute. libtorrent asks for one name at
     a time, so a few peers that were gone kept its trackers waiting until they timed out.
-    It now takes 6 s, or 2 s if the name was not found lately, and the search goes on for
-    whoever asks next.
+    It now takes 6 s, or 2 s if the name was not found lately, or no time at all if that was
+    within 30 s. The search goes on for whoever asks next.
   - A destination that was found once stays known after its lease set ran out.

@@ -341,10 +341,11 @@ fn test_a_name_that_nobody_knows_does_not_hold_up_others_for_long() {
     };
     let first = ask(&mut net);
     assert!(first <= 7_500, "{first} ms");
-    for pause in [0, 120] {
+    // Several torrents often have the same peer, and ask for it one after the other.
+    for (pause, limit) in [(0, 50), (20, 50), (120, 3_500), (0, 50)] {
         net.run(pause, |_| false);
         let again = ask(&mut net);
-        assert!(again <= 3_500, "{again} ms, {pause} s later");
+        assert!(again <= limit, "{again} ms, {pause} s later");
     }
 }
 
