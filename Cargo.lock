@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "frostwire-i2p"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes",
  "chacha20",

@@ -25,7 +25,8 @@ The crate is young: one release (0.1.0, August 2026) and one author. It was read
 added: no `unsafe`, no build script, field arithmetic from fiat-crypto, MIT or Apache-2.0. The exact pin
 keeps a later release from coming in unread; before moving it, read the difference.
 `tests/test_crypto.rs` checks decoding against all published vectors of elligator.org, and that the keys
-we encode decode to themselves. A person decides about this crate again before the first release.
+we encode decode to themselves. The maintainer accepted it on 2026-12-16, for
+0.1.2.
 
 ## Licences
 

@@ -1,4 +1,4 @@
-UNRELEASED
+0.1.2 2026-12-16
 
   - Fix: a destination whose answers take longer than about 20 s never got a session, because
     we had forgotten the handshakes they belonged to. Further handshakes now wait longer.
