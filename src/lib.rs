@@ -224,12 +224,13 @@
 //!
 //! # Settings
 //!
-//! [`Config`] has three:
+//! [`Config`] has four:
 //!
 //! | Setting | Default | Meaning |
 //! |---|---|---|
 //! | [`Config::data_dir`] | none, you choose | Where the files below live. Give each running router its own. |
 //! | [`Config::sam`] | off | Address of the SAM bridge. Loopback only: SAM has no passwords, so every program on the computer may use it. |
+//! | [`Config::incoming`] | off | Where to accept links from other routers, and the public address that leads there. The router opens no port at your gateway. |
 //! | [`Config::reseed`] | on | Whether to fetch routers over HTTPS when fewer than 40 are known. |
 //!
 //! | File in the data directory | Content |
@@ -255,10 +256,10 @@
 //!
 //! What the router does not do today:
 //!
-//! - It accepts no links from outside, and dials others over NTCP2 (TCP) and IPv4 only: no SSU2, no
-//!   IPv6.
+//! - It talks to other routers over NTCP2 (TCP) and IPv4 only: no SSU2, no IPv6. It accepts links from
+//!   outside only with [`Config::incoming`], for which you must know your public address.
 //! - It carries no traffic for others and keeps no part of the NetDB for them. It says so to the
-//!   network with the capabilities `LUG`.
+//!   network with the capability `G`.
 //! - SAM has streams only: no datagrams, and nothing from version 3.2 on.
 //! - There are no encrypted lease sets (the long `.b32.i2p` names), no post-quantum handshakes, and no
 //!   subscriptions to address books.

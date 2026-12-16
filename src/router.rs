@@ -4,30 +4,39 @@
 //! The embeddable router: its settings, its status, and the threads that drive it.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::core::{Action, Core};
-use crate::crypto::KeyPair;
+use crate::crypto::{KeyPair, hkdf1};
 use crate::data::{Address, Hash, Keys, Mapping, RouterInfo};
 use crate::encoding::base64_encode;
 use crate::error::{Error, Result};
 use crate::handle::{Command, Handle};
 use crate::i2np::{Message, seconds};
 use crate::netdb::NetDb;
-use crate::transport::link::{self, LinkReader, LinkWriter};
+use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
 
 /// The protocol version we claim, because we behave like it.
 const ROUTER_VERSION: &str = "0.9.71";
-/// What we are: a slow router (L) behind a firewall (U) that takes no part in others' tunnels (G).
-const CAPS: &str = "LUG";
+/// What we are: a slow router (L) that takes no part in others' tunnels (G).
+const CAPS: &str = "LG";
+/// The same behind a firewall (U).
+const CAPS_FIREWALLED: &str = "LUG";
+/// The same after somebody has reached us (R).
+const CAPS_REACHABLE: &str = "LRG";
+/// Dialers whose handshake may be under way at the same time, in all and from one address.
+const MAX_GREETING: (usize, usize) = (64, 4);
+/// How long two routers may have taken to dial each other at once.
+const CROSSING: Duration = Duration::from_secs(20);
 /// Below this many routers we ask a reseed host for more.
 const RESEED_BELOW: usize = 40;
 /// How many routers one reseed should bring.
@@ -66,6 +75,9 @@ pub struct Config {
     pub sam: Option<SocketAddr>,
     /// Whether to ask reseed hosts for routers when too few are known.
     pub reseed: bool,
+    /// Where to accept links from other routers, and the public address that leads there. `None`
+    /// is for routers behind a firewall.
+    pub incoming: Option<(SocketAddr, SocketAddr)>,
 }
 
 impl Config {
@@ -75,7 +87,7 @@ impl Config {
     /// assert!(i2p::Config::new("i2p-data").reseed);
     /// ```
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        Self { data_dir: data_dir.into(), sam: None, reseed: true }
+        Self { data_dir: data_dir.into(), sam: None, reseed: true, incoming: None }
     }
 
     /// Turns on the SAM bridge at an address. Port 0 picks a free one; see [`Router::sam_address`].
@@ -87,6 +99,26 @@ impl Config {
     #[must_use]
     pub const fn sam(mut self, at: SocketAddr) -> Self {
         self.sam = Some(at);
+        self
+    }
+
+    /// Accepts links from other routers at `listen`, and tells the network to dial `public`.
+    ///
+    /// Use it only if `public` really leads here: a public IPv4 address of this computer, or a port
+    /// that the gateway forwards. The router does not ask the gateway for one, and it does not find
+    /// out its own address. Without this setting everything works too, but every link is one that we
+    /// dialed. [`Status::links_accepted`] tells whether somebody has come through.
+    ///
+    /// The address is published for anyone to read, with the router's identity.
+    ///
+    /// ```
+    /// let (listen, public) = ("0.0.0.0:9111".parse().unwrap(), "11.22.33.44:9111".parse().unwrap());
+    /// let config = i2p::Config::new("i2p-data").incoming(listen, public);
+    /// assert_eq!(config.incoming, Some((listen, public)));
+    /// ```
+    #[must_use]
+    pub const fn incoming(mut self, listen: SocketAddr, public: SocketAddr) -> Self {
+        self.incoming = Some((listen, public));
         self
     }
 
@@ -137,6 +169,8 @@ pub struct Status {
     pub tunnels_ready: bool,
     /// Open links to other routers.
     pub peers: usize,
+    /// Links that other routers opened since the start; see [`Config::incoming`].
+    pub links_accepted: u64,
     /// Routers in the NetDB.
     pub known_routers: usize,
     /// Floodfills among them.
@@ -218,7 +252,8 @@ impl Router {
     /// directory has known routers, more the first time. Watch [`Router::status`].
     ///
     /// Fails if the data directory or the keys in it cannot be used, or if the SAM bridge cannot
-    /// listen. Trouble with the network is no failure; [`Status::last_error`] tells of it.
+    /// listen, or the address for [`Config::incoming`] cannot be used. Trouble with the network is no
+    /// failure; [`Status::last_error`] tells of it.
     ///
     /// ```
     /// use i2p::{Config, Router};
@@ -240,6 +275,9 @@ impl Router {
         if config.sam.is_some_and(|at| !at.ip().is_loopback()) {
             return Err(Error::Invalid("the SAM bridge must listen on a loopback address"));
         }
+        if config.incoming.is_some_and(|(_, public)| !can_be_dialed(public)) {
+            return Err(Error::Invalid("others can only dial a public IPv4 address with a port"));
+        }
         std::fs::create_dir_all(&config.data_dir)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -256,9 +294,13 @@ impl Router {
             Some(at) => Some(runtime.block_on(crate::sam::listen(at, handle.clone(), &config.data_dir))?),
             None => None,
         };
+        let listener = match config.incoming {
+            Some((listen, _)) => Some(runtime.block_on(TcpListener::bind(listen))?),
+            None => None,
+        };
         let driver = Driver::new(config, shared.clone(), Box::new(route))?;
         let watched = shared.clone();
-        let driving = runtime.spawn(driver.run(receiver));
+        let driving = runtime.spawn(driver.run(receiver, listener));
         runtime.spawn(async move {
             // A bug must not leave a dead router that claims to run.
             if driving.await.is_err_and(|error| error.is_panic()) {
@@ -380,6 +422,8 @@ enum Event {
     Message(Hash, Message),
     /// A router sent its current router info.
     Info(Vec<u8>),
+    /// A router dialed us, and the handshake is over.
+    Accepted(Box<(RouterInfo, LinkReader, LinkWriter)>),
     /// Reseeding ended.
     Reseeded(Result<Vec<RouterInfo>>),
 }
@@ -392,6 +436,8 @@ struct LinkTask {
     queue: Option<mpsc::Sender<Message>>,
     /// Ends the task.
     abort: AbortHandle,
+    /// When we dialed; none if the other router did.
+    dialed: Option<Instant>,
 }
 
 /// Where a dialed address really leads.
@@ -407,8 +453,10 @@ struct Driver {
     shared: Arc<Shared>,
     /// Router keys.
     keys: Keys,
-    /// NTCP2 static key.
-    transport: Arc<KeyPair>,
+    /// NTCP2 static key, and what else it takes to answer dialers.
+    door: Arc<Door>,
+    /// Links that others opened.
+    accepted: u64,
     /// Our router info, for handshakes.
     info: RouterInfo,
     /// When it was signed.
@@ -433,7 +481,11 @@ impl Driver {
     /// Loads or makes keys and loads the NetDB.
     fn new(config: Config, shared: Arc<Shared>, route: Route) -> Result<Self> {
         let (keys, transport) = load_keys(&config.data_dir.join("router.keys"))?;
-        let info = describe(&keys, &transport)?;
+        // The IV is public and must stay the same, as others keep it with our address.
+        let mut iv = [0; 16];
+        iv.copy_from_slice(&hkdf1(&transport.secret(), b"NTCP2 published IV", "")[..16]);
+        let public = config.incoming.map(|(_, public)| public);
+        let info = describe(&keys, &transport, public, &iv, false)?;
         let mut netdb = NetDb::new(info.hash());
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
         let core = Core::new(keys.clone(), info.clone(), netdb, now_ms());
@@ -442,7 +494,8 @@ impl Driver {
             config,
             shared,
             keys,
-            transport: Arc::new(transport),
+            door: Arc::new(Door::new(transport, info.hash(), iv)),
+            accepted: 0,
             info,
             renewed: Instant::now(),
             core,
@@ -456,8 +509,10 @@ impl Driver {
     }
 
     /// Runs until told to stop.
-    async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
+    async fn run(mut self, mut commands: mpsc::Receiver<Command>, listener: Option<TcpListener>) {
         let (events, mut incoming) = mpsc::channel(EVENT_QUEUE);
+        let listening =
+            listener.map(|listener| tokio::spawn(listen(listener, self.door.clone(), events.clone())));
         let mut slow = tokio::time::interval(Duration::from_secs(1));
         loop {
             let pace = Duration::from_millis(if self.core.busy() { 50 } else { 1000 });
@@ -466,13 +521,16 @@ impl Driver {
                     None | Some(Command::Stop) => break,
                     Some(command) => command.run(&mut self.core, now_ms()),
                 },
-                Some(event) = incoming.recv() => self.handle(event),
+                Some(event) = incoming.recv() => self.handle(event, &events),
                 _ = slow.tick() => self.housekeeping(&events),
                 () = tokio::time::sleep(pace) => {}
                 Some(_) = self.tasks.join_next() => {}
             }
             self.core.tick(now_ms());
             self.act(&events);
+        }
+        if let Some(listening) = listening {
+            listening.abort();
         }
         self.core.stop();
         self.act(&events);
@@ -487,7 +545,7 @@ impl Driver {
     }
 
     /// Passes news on to the core.
-    fn handle(&mut self, event: Event) {
+    fn handle(&mut self, event: Event, events: &mpsc::Sender<Event>) {
         let now = now_ms();
         match event {
             Event::Up(router, generation, queue) => {
@@ -508,6 +566,7 @@ impl Driver {
                     self.core.netdb.add(info, now);
                 }
             }
+            Event::Accepted(link) => self.accept(*link, events),
             Event::Reseeded(Ok(infos)) => {
                 for info in infos {
                     self.core.netdb.add(info, now);
@@ -552,32 +611,83 @@ impl Driver {
             let peer = Peer { hash: router, static_key: address.static_key()?, iv: address.iv()? };
             Some(((self.route)(address.socket()?), peer))
         });
-        let (ours, our_info) = (self.transport.clone(), self.info.clone());
+        let (door, our_info) = (self.door.clone(), self.info.clone());
         let (shared, events) = (self.shared.clone(), events.clone());
         let abort = self.tasks.spawn(async move {
             if let Some((at, peer)) = target {
                 let clock = || seconds(now_ms());
-                if let Ok((reader, writer, _)) = link::dial(at, &peer, &ours, &our_info, clock).await {
+                if let Ok((reader, writer, _)) = link::dial(at, &peer, &door.keys, &our_info, clock).await {
                     run_link(router, generation, reader, writer, &shared, &events).await;
                 }
             }
             // The driver may have stopped listening.
             let _ = events.send(Event::Down(router, generation)).await;
         });
-        self.links.insert(router, LinkTask { generation, queue: None, abort });
+        self.links.insert(router, LinkTask { generation, queue: None, abort, dialed: Some(Instant::now()) });
+    }
+
+    /// Takes in a router that dialed us.
+    fn accept(
+        &mut self,
+        (info, reader, writer): (RouterInfo, LinkReader, LinkWriter),
+        events: &mpsc::Sender<Event>,
+    ) {
+        let (router, now) = (info.hash(), now_ms());
+        self.accepted += 1;
+        if self.accepted == 1 {
+            self.renew(); // Now we know that the address we publish works.
+        }
+        self.core.netdb.add(info, now);
+        if let Some(link) = self.links.get(&router) {
+            // If both dialed at once, both must keep the same link: the one of the smaller hash.
+            let crossed = link.dialed.is_some_and(|at| at.elapsed() < CROSSING);
+            if crossed && self.info.hash() < router {
+                return;
+            }
+            // Otherwise the other router no longer has the old link, or it would not dial.
+            if !crossed && link.queue.is_some() {
+                self.core.link_down(router, now);
+            }
+            if let Some(link) = self.links.remove(&router).filter(|link| link.queue.is_none()) {
+                link.abort.abort();
+            }
+        }
+        if !self.core.link_offered(router, now) {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let (shared, events) = (self.shared.clone(), events.clone());
+        let abort = self.tasks.spawn(async move {
+            run_link(router, generation, reader, writer, &shared, &events).await;
+            // The driver may have stopped listening.
+            let _ = events.send(Event::Down(router, generation)).await;
+        });
+        self.links.insert(router, LinkTask { generation, queue: None, abort, dialed: None });
+    }
+
+    /// Signs a new router info.
+    fn renew(&mut self) {
+        self.renewed = Instant::now();
+        let public = self.config.incoming.map(|(_, public)| public);
+        if let Ok(info) = describe(&self.keys, &self.door.keys, public, &self.door.iv, self.accepted > 0) {
+            self.core.set_info(info.clone());
+            self.info = info;
+        }
     }
 
     /// Updates the status, reseeds, renews our router info and saves, whenever each is due.
     fn housekeeping(&mut self, events: &mpsc::Sender<Event>) {
         let counters = self.core.counters();
         let ready = self.core.ready();
-        let uptime = self.started.elapsed();
+        let (uptime, accepted) = (self.started.elapsed(), self.accepted);
         self.shared.update(|status| {
             if status.state == State::Starting && counters.links > 0 {
                 status.state = State::Started;
             }
             status.tunnels_ready = ready;
             status.peers = counters.links;
+            status.links_accepted = accepted;
             status.known_routers = counters.routers;
             status.floodfills = counters.floodfills;
             status.inbound_tunnels = counters.tunnels.inbound;
@@ -602,11 +712,7 @@ impl Driver {
             });
         }
         if self.renewed.elapsed() > RENEW_EVERY {
-            self.renewed = Instant::now();
-            if let Ok(info) = describe(&self.keys, &self.transport) {
-                self.core.set_info(info.clone());
-                self.info = info;
-            }
+            self.renew();
         }
         if self.saved.elapsed() > SAVE_EVERY {
             self.save();
@@ -676,14 +782,77 @@ async fn run_link(
     }
 }
 
-/// Signs a router info that says what we are.
-fn describe(keys: &Keys, transport: &KeyPair) -> Result<RouterInfo> {
-    let options = Mapping::of(&[("caps", CAPS), ("netId", "2"), ("router.version", ROUTER_VERSION)]);
-    // Without host and port: we can dial, but nobody can dial us.
-    let address = Address {
-        cost: 14,
-        style: "NTCP2".to_owned(),
-        options: Mapping::of(&[("caps", "4"), ("s", &base64_encode(transport.public())), ("v", "2")]),
+/// Answers routers that dial us, a few at a time.
+async fn listen(listener: TcpListener, door: Arc<Door>, events: mpsc::Sender<Event>) {
+    let mut greeting: JoinSet<IpAddr> = JoinSet::new();
+    let mut from: HashMap<IpAddr, usize> = HashMap::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if greeting.len() < MAX_GREETING.0 => {
+                let Ok((socket, at)) = accepted else {
+                    // Out of files, most likely. Trying again at once would only burn time.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let count = from.entry(at.ip()).or_default();
+                if *count < MAX_GREETING.1 {
+                    *count += 1;
+                    let (door, events) = (door.clone(), events.clone());
+                    greeting.spawn(async move {
+                        greet(socket, &door, &events).await;
+                        at.ip()
+                    });
+                }
+            }
+            Some(Ok(ip)) = greeting.join_next() => {
+                if let Some(count) = from.get_mut(&ip) {
+                    *count -= 1;
+                    if *count == 0 {
+                        from.remove(&ip);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shakes hands with one dialer.
+async fn greet(socket: TcpStream, door: &Door, events: &mpsc::Sender<Event>) {
+    // Failures are the dialer's problem: scanners fail here all day.
+    if let Ok(link) = door.answer(socket, || seconds(now_ms())).await {
+        // The driver may have stopped listening.
+        let _ = events.send(Event::Accepted(Box::new(link))).await;
+    }
+}
+
+/// Whether other routers would dial this address.
+fn can_be_dialed(at: SocketAddr) -> bool {
+    at.is_ipv4() && at.port() != 0 && crate::data::is_public(at.ip())
+}
+
+/// Signs a router info that says what we are: where to dial us, and whether that has worked.
+fn describe(
+    keys: &Keys,
+    transport: &KeyPair,
+    public: Option<SocketAddr>,
+    iv: &[u8; 16],
+    reached: bool,
+) -> Result<RouterInfo> {
+    let caps = match public {
+        None => CAPS_FIREWALLED,
+        Some(_) if reached => CAPS_REACHABLE,
+        Some(_) => CAPS,
+    };
+    let options = Mapping::of(&[("caps", caps), ("netId", "2"), ("router.version", ROUTER_VERSION)]);
+    let key = base64_encode(transport.public());
+    let address = if let Some(at) = public {
+        let (host, port, iv) = (at.ip().to_string(), at.port().to_string(), base64_encode(iv));
+        let options = [("host", &*host), ("i", &*iv), ("port", &*port), ("s", &*key), ("v", "2")];
+        Address { cost: 8, style: "NTCP2".to_owned(), options: Mapping::of(&options) }
+    } else {
+        // Without host and port: we can dial, but nobody can dial us.
+        let options = Mapping::of(&[("caps", "4"), ("s", &key), ("v", "2")]);
+        Address { cost: 14, style: "NTCP2".to_owned(), options }
     };
     RouterInfo::create(keys, now_ms(), &[address], &options)
 }

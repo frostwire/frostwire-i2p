@@ -17,9 +17,15 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
 
 - **One task owns all state.** Links and SAM clients are tasks that send it messages over bounded
   channels. A full link queue drops messages, as a congested network would.
-- **Always firewalled.** Nobody can dial us, so the last hop of an inbound tunnel is always a router
-  we already have a link to. Inbound tunnels are built first, then outbound ones whose answers come
+- **We choose our neighbours.** The last hop of an inbound tunnel is always a router that we dialed,
+  as most users are behind a firewall. With `Config::incoming` others can dial us too, but that does
+  not make them hops: whoever wants to sit next to us could simply knock. Inbound tunnels are built first, then outbound ones whose answers come
   back through them.
+- **Two routers that dial each other at once** both keep the link that the smaller hash dialed. If each
+  chose for itself, they could close both. A second link later replaces the first: the other router
+  would not dial if it still had it.
+- **Strangers get no answer.** A first message that does not prove to know our keys, or that was seen
+  before, is met with silence for a random time. 60 of the 120 links are open to others.
 - **Hops** have distinct /16 networks, a version that knows short builds, and no capability that
   says overloaded. Routers that served us are preferred; failures make a router rest for longer and
   longer.

@@ -37,6 +37,8 @@ const TAG_LIFETIME: u64 = 90_000;
 const MAX_WAITING: usize = 32;
 /// The most links at a time. Beyond it, only idle ones make room.
 const MAX_LINKS: usize = 120;
+/// How many of them may be opened by others, so that strangers cannot use up our links.
+const MAX_INCOMING: usize = 60;
 /// How long a link may carry nothing before we close it, in milliseconds.
 const LINK_IDLE: u64 = 240_000;
 /// How often we publish our own router info, in milliseconds.
@@ -78,6 +80,8 @@ enum Via {
 
 /// A link to another router.
 struct Link {
+    /// Whether the other router dialed, and we did not choose it.
+    incoming: bool,
     /// Whether the handshake is done.
     up: bool,
     /// When it last carried something, in milliseconds.
@@ -163,8 +167,11 @@ impl Core {
         std::mem::take(&mut self.actions)
     }
 
-    /// Replaces our own router info, for the next time it is published.
+    /// Replaces our own router info. It is published soon if it says something new about us.
     pub fn set_info(&mut self, info: RouterInfo) {
+        if info.caps() != self.info.caps() {
+            self.published = 0;
+        }
         self.info = info;
     }
 
@@ -204,6 +211,20 @@ impl Core {
         self.fill_pools();
     }
 
+    /// Whether a router that dialed us may stay. If so, [`Self::link_up`] has to follow.
+    pub fn link_offered(&mut self, router: Hash, now: u64) -> bool {
+        self.now = now;
+        if self.links.contains_key(&router) {
+            return true;
+        }
+        let incoming = self.links.values().filter(|link| link.incoming).count();
+        if router == self.us() || incoming >= MAX_INCOMING || self.links.len() >= MAX_LINKS {
+            return false;
+        }
+        self.links.insert(router, Link { incoming: true, up: false, used: now, waiting: VecDeque::new() });
+        true
+    }
+
     /// A link closed, or could not be opened.
     pub fn link_down(&mut self, router: Hash, now: u64) {
         self.now = now;
@@ -225,7 +246,8 @@ impl Core {
             return false;
         }
         self.actions.push(Action::Dial(info.clone()));
-        self.links.insert(router, Link { up: false, used: self.now, waiting: VecDeque::new() });
+        self.links
+            .insert(router, Link { incoming: false, up: false, used: self.now, waiting: VecDeque::new() });
         true
     }
 

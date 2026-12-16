@@ -4,8 +4,8 @@
 //! Runs a router with a SAM bridge for other programs, such as BitTorrent clients, until standard
 //! input ends (Ctrl-D). Prints a line about it now and then.
 //!
-//! `cargo run --release --example router -- DATA_DIR [SAM_ADDRESS]`; the address is 127.0.0.1:7656
-//! unless given. With `I2P_TRACE=FILE` it also writes a line about each stream and tunnel every
+//! `cargo run --release --example router -- DATA_DIR [SAM_ADDRESS [LISTEN PUBLIC]]`; the address is
+//! 127.0.0.1:7656 unless given. LISTEN and PUBLIC are for [`Config::incoming`]. With `I2P_TRACE=FILE` it also writes a line about each stream and tunnel every
 //! second, each with the time in milliseconds in front: see `Stream::trace` and `Tunnels::trace`.
 
 use std::io::{Read as _, Write as _};
@@ -20,11 +20,12 @@ const PACE: Duration = Duration::from_secs(10);
 /// One line for people.
 fn describe(s: &Status) -> String {
     format!(
-        "{:>6} s {:?} ready={} links={} routers={} tunnels={}/{} built={}/{} tests={}/{} destinations={} streams={} received={} sent={} {}",
+        "{:>6} s {:?} ready={} links={} accepted={} routers={} tunnels={}/{} built={}/{} tests={}/{} destinations={} streams={} received={} sent={} {}",
         s.uptime.as_secs(),
         s.state,
         s.tunnels_ready,
         s.peers,
+        s.links_accepted,
         s.known_routers,
         s.inbound_tunnels,
         s.outbound_tunnels,
@@ -44,7 +45,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let data_dir = args.next().ok_or("usage: router DATA_DIR [SAM_ADDRESS]")?;
     let at = args.next().unwrap_or_else(|| "127.0.0.1:7656".to_owned()).parse()?;
-    let router = Router::start(Config::new(data_dir).sam(at))?;
+    let mut config = Config::new(data_dir).sam(at);
+    if let (Some(listen), Some(public)) = (args.next(), args.next()) {
+        config = config.incoming(listen.parse()?, public.parse()?);
+    }
+    let router = Router::start(config)?;
     println!("SAM bridge at {at}; close standard input to stop");
 
     let (closed, input_closed) = channel();

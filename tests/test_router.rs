@@ -8,8 +8,8 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::bob::{Fault, respond};
@@ -17,10 +17,12 @@ use i2p::crypto::{KeyPair, random};
 use i2p::data::{Address, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
 use i2p::netdb::NetDb;
+use i2p::transport::link::{LinkReader, LinkWriter, dial};
 use i2p::transport::ntcp2::{Block, Peer};
 use i2p::{Config, Error, Router, State, Status};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
+use tokio::runtime::Runtime;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
@@ -33,12 +35,22 @@ fn now() -> u32 {
 /// What the other routers saw.
 #[derive(Default)]
 struct Seen {
+    /// Who dialed, as it described itself.
+    dialers: Mutex<Vec<RouterInfo>>,
+    /// Close links as soon as something comes in.
+    unfriendly: AtomicBool,
     messages: AtomicUsize,
     goodbyes: AtomicUsize,
 }
 
-/// A router that answers links. Returns what it publishes.
-async fn serve(number: usize, seen: Arc<Seen>) -> RouterInfo {
+/// A router that answers links.
+struct Served {
+    transport: KeyPair,
+    info: RouterInfo,
+}
+
+/// Starts a router that answers links.
+async fn serve(number: usize, seen: Arc<Seen>) -> Served {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let (keys, transport, iv) = (Keys::router(), KeyPair::generate(), random::<16>());
@@ -50,15 +62,19 @@ async fn serve(number: usize, seen: Arc<Seen>) -> RouterInfo {
     let info = RouterInfo::create(&keys, now_ms(), &[address], &options).unwrap();
     let peer = Peer { hash: info.hash(), static_key: *transport.public(), iv };
     let ours = info.clone();
+    let served = Served { transport: transport.clone(), info };
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let Some(mut bob) = respond(socket, &transport, &peer, Fault::None, now()).await else {
                 continue;
             };
-            assert_eq!(bob.alice.1.caps(), "LUG", "what we publish is what we are");
+            seen.dialers.lock().unwrap().push(bob.alice.1.clone());
             let hello = [bob.sealer.keepalive(now()).unwrap(), bob.sealer.router_info(&ours).unwrap()];
             bob.socket.write_all(&hello.concat()).await.unwrap();
             while let Some(blocks) = bob.next().await {
+                if seen.unfriendly.load(Ordering::Relaxed) {
+                    break;
+                }
                 for block in blocks {
                     match block {
                         // Send it back: a message nobody asked for must do no harm.
@@ -76,7 +92,24 @@ async fn serve(number: usize, seen: Arc<Seen>) -> RouterInfo {
             }
         }
     });
-    info
+    served
+}
+
+/// The directory of a router that knows 12 others, which are running.
+fn surrounded(name: &str, runtime: &Runtime, seen: &Arc<Seen>) -> (PathBuf, Vec<Served>) {
+    let (dir, mut netdb) = (data_dir(name), NetDb::default());
+    let served: Vec<_> = (0..12).map(|number| runtime.block_on(serve(number, seen.clone()))).collect();
+    for other in &served {
+        assert!(netdb.add(other.info.clone(), now_ms()));
+    }
+    netdb.save(&dir.join("netdb.dat")).unwrap();
+    (dir, served)
+}
+
+/// Public addresses lead to loopback.
+fn home(at: SocketAddr) -> SocketAddr {
+    assert_eq!(at.ip().to_string().split('.').next(), Some("11"));
+    SocketAddr::new("127.0.0.1".parse().unwrap(), at.port())
 }
 
 fn wait(router: &Router, what: impl Fn(&Status) -> bool) -> Status {
@@ -100,16 +133,8 @@ fn data_dir(name: &str) -> PathBuf {
 #[test]
 fn test_a_router_links_to_others_talks_and_says_goodbye() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (dir, seen) = (data_dir("links"), Arc::new(Seen::default()));
-    let mut netdb = NetDb::default();
-    for number in 0..12 {
-        assert!(netdb.add(runtime.block_on(serve(number, seen.clone())), now_ms()));
-    }
-    netdb.save(&dir.join("netdb.dat")).unwrap();
-    let home = |at: SocketAddr| {
-        assert_eq!(at.ip().to_string().split('.').next(), Some("11"));
-        SocketAddr::new("127.0.0.1".parse().unwrap(), at.port())
-    };
+    let seen = Arc::new(Seen::default());
+    let (dir, _served) = surrounded("links", &runtime, &seen);
     let router = Router::start_via(Config::new(&dir).reseed(false), home).unwrap();
     let status =
         wait(&router, |s| s.peers > 0 && s.builds_sent > 0 && s.bytes_sent > 0 && s.bytes_received > 0);
@@ -121,6 +146,7 @@ fn test_a_router_links_to_others_talks_and_says_goodbye() {
         assert!(Instant::now() < end, "no message came");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(seen.dialers.lock().unwrap().iter().all(|info| info.caps() == "LUG" && info.ntcp2().is_none()));
     assert!(router.trace().is_empty(), "a trace lists tunnels that work, and streams");
     router.stop();
     let end = Instant::now() + Duration::from_secs(10);
@@ -138,7 +164,7 @@ fn test_routers_that_cannot_be_dialed_leave_us_starting() {
     let dir = data_dir("alone");
     let mut netdb = NetDb::default();
     for number in 0..4 {
-        netdb.add(runtime.block_on(serve(number, Arc::default())), now_ms());
+        netdb.add(runtime.block_on(serve(number, Arc::default())).info, now_ms());
     }
     netdb.save(&dir.join("netdb.dat")).unwrap();
     drop(runtime); // Nobody listens any more.
@@ -152,6 +178,111 @@ fn test_routers_that_cannot_be_dialed_leave_us_starting() {
     let status = wait(&router, |status| dialed.load(Ordering::Relaxed) > 1 && status.uptime.as_secs() > 1);
     assert_eq!((status.state, status.peers, status.bytes_sent), (State::Starting, 0, 0));
     router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Waits until `what` is true.
+fn until(what: impl Fn() -> bool, why: &str) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !what() {
+        assert!(Instant::now() < end, "{why}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Dials a router under somebody's name.
+fn knock(runtime: &Runtime, at: &RouterInfo, who: &Served) -> (LinkReader, LinkWriter) {
+    let address = at.ntcp2().unwrap();
+    let peer = Peer { hash: at.hash(), static_key: address.static_key().unwrap(), iv: address.iv().unwrap() };
+    let at = home(address.socket().unwrap());
+    let (reader, writer, _) = runtime.block_on(dial(at, &peer, &who.transport, &who.info, now)).unwrap();
+    (reader, writer)
+}
+
+/// Whether the other side ends a link within two seconds.
+fn ends(runtime: &Runtime, reader: &mut LinkReader) -> bool {
+    let reading = async {
+        loop {
+            match reader.next().await {
+                Err(_) => return,
+                Ok((blocks, _)) if matches!(blocks[..], [Block::Termination(_), ..]) => return,
+                Ok(_) => {}
+            }
+        }
+    };
+    runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), reading).await.is_ok() })
+}
+
+/// A router that accepts links, and where it says to dial it.
+fn open_router(
+    name: &str,
+    runtime: &Runtime,
+    seen: &Arc<Seen>,
+) -> (Router, RouterInfo, Vec<Served>, PathBuf) {
+    let (dir, served) = surrounded(name, runtime, seen);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let public = SocketAddr::new("11.77.7.7".parse().unwrap(), free.port());
+    let router = Router::start_via(Config::new(&dir).reseed(false).incoming(free, public), home).unwrap();
+    until(|| !seen.dialers.lock().unwrap().is_empty(), "it dials nobody");
+    let info = seen.dialers.lock().unwrap()[0].clone();
+    assert_eq!((info.caps(), info.ntcp2().unwrap().socket()), ("LG", Some(public)));
+    (router, info, served, dir)
+}
+
+#[test]
+fn test_others_can_dial_a_router_that_listens() {
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let (router, info, _served, dir) = open_router("open", &runtime, &seen);
+    wait(&router, |status| status.peers == 12);
+    assert_eq!(router.status().links_accepted, 0);
+    // A port scanner is nobody.
+    drop(std::net::TcpStream::connect(home(info.ntcp2().unwrap().socket().unwrap())).unwrap());
+    let stranger = runtime.block_on(serve(50, Arc::default()));
+    let (mut reader, _writer) = knock(&runtime, &info, &stranger);
+    let status = wait(&router, |status| status.links_accepted == 1 && status.peers == 13);
+    assert_eq!(status.known_routers, 13);
+    // It dials again because its old link is gone, whatever we think. The new one counts.
+    let (mut again, writer) = knock(&runtime, &info, &stranger);
+    assert!(ends(&runtime, &mut reader), "the old link has to go");
+    assert!(!ends(&runtime, &mut again));
+    assert_eq!(wait(&router, |status| status.links_accepted == 2).peers, 13);
+    drop((again, writer));
+    wait(&router, |status| status.peers == 12);
+    // From now on it tells others that it can be reached.
+    seen.unfriendly.store(true, Ordering::Relaxed);
+    let reachable = |info: &RouterInfo| info.caps() == "LRG";
+    until(|| seen.dialers.lock().unwrap().iter().any(reachable), "it keeps that for itself");
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_two_routers_that_dial_each_other_keep_the_same_link() {
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let (router, info, served, dir) = open_router("crossing", &runtime, &seen);
+    wait(&router, |status| status.peers == 12);
+    // All at once: only links that are a few seconds old can have crossed.
+    let mut links: Vec<_> = served.iter().map(|other| knock(&runtime, &info, other)).collect();
+    for (other, (reader, _)) in served.iter().zip(&mut links) {
+        // The link that the smaller hash dialed stays: ours, or the one that the router had.
+        assert_eq!(ends(&runtime, reader), info.hash() < other.info.hash());
+        assert_eq!(router.status().peers, 12);
+    }
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_addresses_that_nobody_can_dial_are_refused() {
+    let here = "127.0.0.1:0".parse().unwrap();
+    for public in ["192.168.1.2:9000", "127.0.0.1:9000", "11.1.1.1:0", "[2001:470::1]:9000"] {
+        let config = Config::new(data_dir("refused")).reseed(false).incoming(here, public.parse().unwrap());
+        assert!(matches!(Router::start(config), Err(Error::Invalid(_))), "{public}");
+    }
+    let taken = std::net::TcpListener::bind(here).unwrap();
+    let dir = data_dir("refused");
+    let config = Config::new(&dir).incoming(taken.local_addr().unwrap(), "11.1.1.1:9000".parse().unwrap());
+    assert!(matches!(Router::start(config.reseed(false)), Err(Error::Io(_))));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
