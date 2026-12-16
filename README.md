@@ -47,7 +47,7 @@ Not ready. Each item needs the evidence named here before it is checked.
 
 | | Item | Evidence so far |
 |---|---|---|
-| [ ] | Transfers finish reliably | 16 MiB between two libtorrent sessions, limit 500 s: 5 of 7 in the newest complete set (2026-12-15). The causes found since are fixed and await a new set. 4 MiB in the long run below: 40 of 40. |
+| [ ] | Transfers finish reliably | 16 MiB between two libtorrent sessions, limit 500 s: 9 of 9 with the newest build, 5 of 9 with the first one at the same time (2026-12-15). Nine are too few to call it reliable, and the slowest took 466 s. |
 | [ ] | Others can connect to us | Works in tests with real sockets, strangers and crossing links included. Nobody on the live network has dialed us yet: that needs a computer with a public address or a forwarded port. |
 | [ ] | Runs for hours | 1.5 hours: 40 of 40 files, at most 19 MB of memory, recovered from a network outage of 5 minutes. A run of 4 hours is under way. |
 | [ ] | A real swarm: many peers, other people's routers | None. All transfers so far had one peer, on a router of ours. |
@@ -66,7 +66,7 @@ One machine, one evening, few runs; expect others to differ.
 | Stream opened | 0.9 to 4.1 s; 9.8 s and 22 s when packets were lost |
 | An 82,593-byte page | 4.4 to 5.4 s |
 | 1 MiB of random data between two of our own destinations | 7.5 to 45 s, 23 to 137 KiB/s in six runs |
-| libtorrent to libtorrent through two routers, one peer | 16 MiB at a median of 99 KiB/s in 7 runs (33 to 191); 34 KiB/s in 15 runs before the window followed RFC 9438 and late packets no longer counted as lost |
+| libtorrent to libtorrent through two routers, one peer | 16 MiB at a median of 79 KiB/s in 9 runs (37 to 109); 38 KiB/s in 9 runs of the first build at the same time (10 to 51, four of them not finished after 500 s) |
 | Tunnel tests that came back | 35 of 37 in a run of 210 s, 23 of 23 in one of 114 s |
 | Tunnel builds that succeeded | 14 of 23 and 17 of 31 in the same runs |
 
