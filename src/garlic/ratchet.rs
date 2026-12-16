@@ -30,6 +30,12 @@ const MAX_MESSAGES: u32 = 65_535;
 const MAX_PEERS: usize = 2048;
 /// The most unanswered handshakes kept per peer, in each role.
 const MAX_PENDING: usize = 8;
+/// Of these, how many of the first ones are kept when there are more. Most peers take the first
+/// session that they are offered.
+const KEEP_FIRST: usize = 4;
+/// How many handshakes may be under way before more messages have to wait, and for how long one
+/// counts, in milliseconds.
+const OPENING: (usize, u64) = (2, 3_000);
 /// The most acknowledgements waiting for a message to ride on.
 const MAX_ACKS: usize = 16;
 /// How old, and how far in the future, a New Session message may be, in seconds.
@@ -40,8 +46,8 @@ const PENDING_LIFETIME: u64 = 180_000;
 const OLD_SET_LIFETIME: u64 = 180_000;
 /// How long a silent session is kept, in milliseconds.
 const IDLE_LIFETIME: u64 = 600_000;
-/// After this long without hearing back, and this many messages, the peer has probably lost the
-/// session, and we start over.
+/// When this long has passed since the first message that was not answered, and this many messages
+/// since then, the peer has probably lost the session, and we start over.
 const LOST_AFTER: (u64, u32) = (60_000, 8);
 /// How long an acknowledgement or a key waits for a message to ride on, in milliseconds.
 const RESPONSE_DELAY: u64 = 1_000;
@@ -144,9 +150,19 @@ struct Invited {
     ephemeral: [u8; 32],
     /// The tags for our replies.
     replies: TagSet,
-    /// One possible session per reply: the set we listen under, and the one we would send under.
-    offered: Vec<(u64, TagSet)>,
+    /// One possible session per reply.
+    offered: Vec<Offer>,
     /// When it came, in milliseconds.
+    since: u64,
+}
+
+/// A session that a reply of ours offers.
+struct Offer {
+    /// The set we listen under.
+    set: u64,
+    /// The one we would send under.
+    send: TagSet,
+    /// When we sent it, in milliseconds.
     since: u64,
 }
 
@@ -259,6 +275,8 @@ struct Peer {
     used: u64,
     /// Messages sent since we last heard from the peer.
     unheard: u32,
+    /// When the first of them was sent, in milliseconds.
+    unheard_since: u64,
     /// Whether the next message asks for an acknowledgement.
     wants_ack: bool,
 }
@@ -305,6 +323,22 @@ impl Sessions {
         self.peers.get(peer).is_some_and(|peer| peer.sending.is_some())
     }
 
+    /// Whether a message to this peer should wait because enough handshakes are under way.
+    ///
+    /// Until one is answered, each message makes another. Neither side keeps many, so that most
+    /// answers would be useless. Ask again after the next message from the peer, or in a second.
+    pub fn must_wait(&self, peer: &PeerKey, now: u64) -> bool {
+        let Some(peer) = self.peers.get(peer).filter(|peer| peer.sending.is_none()) else { return false };
+        let fresh = |since: u64| now.saturating_sub(since) < OPENING.1;
+        let opening = if peer.invited.is_empty() {
+            peer.asked.iter().filter(|asked| fresh(asked.since)).count()
+        } else {
+            let offers = peer.invited.iter().flat_map(|invited| &invited.offered);
+            offers.filter(|offer| fresh(offer.since)).count()
+        };
+        opening >= OPENING.0
+    }
+
     /// Makes the next session message to this peer ask for an acknowledgement.
     pub fn request_ack(&mut self, peer: &PeerKey) {
         if let Some(peer) = self.peers.get_mut(peer) {
@@ -334,15 +368,21 @@ impl Sessions {
         let peer = self.peers.entry(*to).or_default();
         peer.used = now;
         peer.owes_since = None;
-        let lost = peer.unheard >= LOST_AFTER.1 && now.saturating_sub(peer.heard) > LOST_AFTER.0;
+        // A quiet time does not count, or the first burst after it would end a good session.
+        if peer.unheard == 0 {
+            peer.unheard_since = now;
+        }
+        let silence = now.saturating_sub(peer.unheard_since);
+        let lost = peer.unheard >= LOST_AFTER.1 && silence > LOST_AFTER.0;
         let spent = peer.sending.as_ref().is_some_and(|sending| sending.tags.next >= MAX_MESSAGES);
         if peer.sending.is_some() && (lost || spent) {
             peer.sending = None;
             peer.unheard = 0;
+            peer.unheard_since = now;
         }
         peer.unheard = peer.unheard.saturating_add(1);
         if !peer.invited.is_empty() {
-            return self.reply(to, cloves);
+            return self.reply(to, cloves, now);
         }
         let Some(sending) = &mut peer.sending else {
             return self.ask(to, cloves, now);
@@ -385,7 +425,7 @@ impl Sessions {
     }
 
     /// Makes a New Session Reply to the newest New Session message.
-    fn reply(&mut self, to: &PeerKey, cloves: &[Clove]) -> Result<Vec<u8>> {
+    fn reply(&mut self, to: &PeerKey, cloves: &[Clove], now: u64) -> Result<Vec<u8>> {
         let peer = self.peers.get_mut(to).ok_or(Error::Invalid("no such peer"))?;
         let invited = peer.invited.last_mut().ok_or(Error::Invalid("nothing to reply to"))?;
         let (_, tag, _) = invited.replies.advance().ok_or(Error::Crypto("session is used up"))?;
@@ -404,8 +444,8 @@ impl Sessions {
         let receive = TagSet::new(noise.chaining_key(), &alice, 0);
         let send = TagSet::new(noise.chaining_key(), &bob, 0);
         self.serial += 1;
-        invited.offered.push((self.serial, send));
-        let dropped = (invited.offered.len() > MAX_PENDING).then(|| invited.offered.remove(0).0);
+        invited.offered.push(Offer { set: self.serial, send, since: now });
+        let dropped = (invited.offered.len() > MAX_PENDING).then(|| invited.offered.remove(KEEP_FIRST).set);
         self.listen_as(self.serial, to, receive, SetKind::Session);
         self.drop_set(dropped);
         Ok(out)
@@ -471,14 +511,14 @@ impl Sessions {
         peer.unheard = 0;
         // The peer picked one of the sessions we offered: that one counts, the others are dropped.
         let offer = peer.invited.iter_mut().find_map(|invited| {
-            let at = invited.offered.iter().position(|(set, _)| *set == entry.set)?;
-            Some(invited.offered.swap_remove(at).1)
+            let at = invited.offered.iter().position(|offer| offer.set == entry.set)?;
+            Some(invited.offered.swap_remove(at).send)
         });
         if let Some(send) = offer {
             peer.sending = Some(Sending::new(send));
             let others: Vec<u64> = std::mem::take(&mut peer.invited)
                 .into_iter()
-                .flat_map(|invited| invited.offered.into_iter().map(|(set, _)| set))
+                .flat_map(|invited| invited.offered.into_iter().map(|offer| offer.set))
                 .collect();
             for set in others {
                 self.drop_set(Some(set));
@@ -586,8 +626,8 @@ impl Sessions {
         peer.used = now;
         peer.invited.push(Invited { noise, ephemeral, replies, offered: Vec::new(), since: now });
         if peer.invited.len() > MAX_PENDING {
-            for (set, _) in peer.invited.remove(0).offered {
-                self.drop_set(Some(set));
+            for offer in peer.invited.remove(0).offered {
+                self.drop_set(Some(offer.set));
             }
         }
         Ok(Received { peer: Some(theirs), payload })
@@ -630,7 +670,7 @@ impl Sessions {
             peer.invited.retain(|invited| {
                 let keep = !old(invited.since, PENDING_LIFETIME);
                 if !keep {
-                    dropped.extend(invited.offered.iter().map(|(set, _)| *set));
+                    dropped.extend(invited.offered.iter().map(|offer| offer.set));
                 }
                 keep
             });

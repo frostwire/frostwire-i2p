@@ -213,8 +213,8 @@ fn test_a_peer_that_lost_the_session_gets_a_new_one() {
     pair.ask("go");
     pair.bob.forget(pair.alice.public());
     assert!(pair.bob.is_empty());
-    pair.now += 61_000;
     for _ in 0..10 {
+        pair.now += 10_000;
         let sealed = pair.alice.encrypt(&bob, &says("anyone?"), pair.now).unwrap();
         if pair.bob.decrypt(&sealed, pair.now).is_ok() {
             pair.answer("back again");
@@ -223,6 +223,57 @@ fn test_a_peer_that_lost_the_session_gets_a_new_one() {
         }
     }
     panic!("the session was never replaced");
+}
+
+/// Seen on the live network: 19 torrents asked their tracker at once after some quiet minutes. The
+/// eighth message took the quiet for a lost session and threw it away.
+#[test]
+fn test_a_burst_does_not_break_a_new_or_idle_session() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    pair.ask("hello");
+    pair.answer("hi");
+    for quiet in [0, 120_000] {
+        pair.now += quiet;
+        let messages: Vec<_> =
+            (0..40).map(|_| pair.alice.encrypt(&bob, &says("x"), pair.now).unwrap()).collect();
+        assert!(pair.alice.established(&bob), "after {quiet} ms");
+        for message in messages {
+            assert!(message.len() < 100, "a session message, not a handshake");
+            pair.bob.decrypt(&message, pair.now).unwrap();
+        }
+        pair.answer("all here");
+    }
+}
+
+#[test]
+fn test_handshakes_under_way_are_few() {
+    let mut pair = Pair::new();
+    let (alice, bob) = pair.keys();
+    assert!(!pair.alice.must_wait(&bob, NOW));
+    pair.ask("one");
+    assert!(!pair.alice.must_wait(&bob, NOW), "one may get lost");
+    pair.ask("two");
+    assert!(pair.alice.must_wait(&bob, NOW));
+    assert!(!pair.alice.must_wait(&bob, NOW + 3_000), "both seem to be lost");
+    // The same for answers, until the peer picks one.
+    pair.answer("one");
+    pair.answer("two");
+    assert!(pair.bob.must_wait(&alice, NOW) && !pair.alice.must_wait(&bob, NOW));
+    pair.ask("picked");
+    assert!(!pair.bob.must_wait(&alice, NOW));
+}
+
+#[test]
+fn test_the_first_session_offered_survives_many_more() {
+    let mut pair = Pair::new();
+    let (alice, _) = pair.keys();
+    pair.ask("hello");
+    pair.answer("the one Alice takes");
+    for _ in 0..40 {
+        pair.bob.encrypt(&alice, &says("lost"), pair.now).unwrap();
+    }
+    pair.ask("still works");
 }
 
 #[test]

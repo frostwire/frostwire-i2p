@@ -37,7 +37,7 @@ fn wait<T>(net: &mut Net, seconds: u64, mut answer: oneshot::Receiver<T>) -> T {
 
 fn open(net: &mut Net, core: usize) -> Site {
     let keys = Keys::destination();
-    let (inbound, incoming) = mpsc::channel(8);
+    let (inbound, incoming) = mpsc::channel(64);
     let (ready, is_ready) = oneshot::channel();
     let now = net.now;
     let client = net.cores[core].1.open_client(keys.clone(), SETTINGS, inbound, ready, now);
@@ -259,6 +259,38 @@ fn test_a_session_opens_soon_although_two_floodfills_keep_silent() {
         open(&mut net, 0);
         assert_eq!(net.lost_stores, 0);
         assert!(net.now - start < 11_000, "{} ms", net.now - start);
+    }
+}
+
+/// Seen on the live network: a client with 19 torrents asked their tracker about all of them at
+/// once, and hardly any of the streams opened.
+#[test]
+fn test_many_streams_to_one_destination_open_at_once() {
+    for _ in 0..5 {
+        let mut net = Net::new(60, 2, 60);
+        let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+        let start = net.now;
+        let mut opening: Vec<_> = (0..40)
+            .map(|_| {
+                let (reply, answer) = oneshot::channel();
+                net.cores[0].1.connect_stream(alice.client, bob.keys.public().clone(), reply, start);
+                answer
+            })
+            .collect();
+        let mut open = Vec::new();
+        net.run(60, |_| {
+            while bob.incoming.try_recv().is_ok() {}
+            opening.retain_mut(|answer| match answer.try_recv() {
+                Ok(stream) => {
+                    open.push(stream.unwrap());
+                    false
+                }
+                Err(_) => true,
+            });
+            opening.is_empty()
+        });
+        assert!(opening.is_empty(), "{} of 40 still wait", opening.len());
+        assert!(net.now - start < 4_000, "{} ms", net.now - start);
     }
 }
 

@@ -33,8 +33,10 @@ const MAX_STREAMS: usize = 1024;
 const MAX_SILENT: usize = 16;
 /// How long to wait before looking again for a newer lease set, in milliseconds.
 const REFRESH_PAUSE: u64 = 20_000;
-/// The most packets that wait for a peer's lease set.
-const MAX_WAITING: usize = 64;
+/// The most packets that wait for a peer's lease set or for its answer to a handshake.
+const MAX_WAITING: usize = 128;
+/// How many waiting packets go into one message that opens a session.
+const BUNDLE: usize = 8;
 /// The most peers we remember per destination.
 const MAX_PEERS: usize = 4096;
 /// How long we wait for a floodfill to confirm that it stored our lease set before we ask others, in
@@ -429,6 +431,7 @@ impl Core {
                 if client.peers.len() > MAX_PEERS {
                     client.peers.retain(|_, peer| now.saturating_sub(peer.used) < 600_000);
                 }
+                core.send_waiting(client);
                 core.update_lease_set(client);
                 core.publish_lease_set(client);
                 core.announce_ready(client);
@@ -596,14 +599,46 @@ impl Core {
         };
         let Some(key) = set.x25519 else { return };
         let mut sealed = Vec::with_capacity(packets.len());
-        for packet in packets {
-            let Ok(data) = wrap(&packet, 0, 0) else { continue };
+        let mut packets = packets.into_iter().peekable();
+        while packets.peek().is_some() && !client.sessions.must_wait(&key, now) {
+            let bundle = if client.sessions.established(&key) { 1 } else { BUNDLE };
             let mut cloves: Vec<Clove> = client.lease_set_clove(&to, &key, now).into_iter().collect();
-            let message = Message::new(now + super::MESSAGE_LIFETIME, Body::Data(data));
-            cloves.push(Clove { target: Target::Destination(to), message });
+            for packet in packets.by_ref().take(bundle) {
+                let Ok(data) = wrap(&packet, 0, 0) else { continue };
+                let message = Message::new(now + super::MESSAGE_LIFETIME, Body::Data(data));
+                cloves.push(Clove { target: Target::Destination(to), message });
+            }
             sealed.extend(client.sessions.encrypt(&key, &cloves, now));
         }
-        self.send_garlic(client, to, sealed);
+        if let Some(peer) = client.peers.get_mut(&to) {
+            for packet in packets {
+                // One that was sent again meanwhile need not go twice.
+                if peer.waiting.len() < MAX_WAITING && !peer.waiting.contains(&packet) {
+                    peer.waiting.push_back(packet);
+                }
+            }
+        }
+        if !sealed.is_empty() {
+            self.send_garlic(client, to, sealed);
+        }
+    }
+
+    /// Sends the packets that waited for an answer to a handshake, if they need not wait any more.
+    fn send_waiting(&mut self, client: &mut Client) {
+        let waiting = client.peers.iter().filter(|(_, peer)| !peer.waiting.is_empty());
+        let ready: Vec<Hash> = waiting
+            .filter(|(peer, _)| {
+                let key = self.lease_set(peer).and_then(|set| set.x25519);
+                key.is_some_and(|key| !client.sessions.must_wait(&key, self.now))
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        for to in ready {
+            if let Some(peer) = client.peers.get_mut(&to) {
+                let packets = std::mem::take(&mut peer.waiting);
+                self.send_packets(client, to, packets.into());
+            }
+        }
     }
 
     /// Sends encrypted messages through one of our tunnels into one of the peer's.
@@ -674,6 +709,7 @@ impl Core {
                 _ => {}
             }
         }
+        self.with_client(id, Self::send_waiting);
     }
 
     /// Handles a data message: a packet of some stream.

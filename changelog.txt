@@ -19,3 +19,8 @@ UNRELEASED
     It now tries after 4 s.
   - Fix: a session waited 10 s before it published its lease set to others when the first
     two floodfills did not confirm it. It now waits 4 s.
+  - Fix: eight messages in a row to a destination that had been quiet for a minute, or that
+    had just answered for the first time, threw away a good session. Many streams opened at
+    once to one destination, such as a tracker, then waited for minutes.
+  - Until a destination answers, at most two handshakes are under way, and further packets
+    wait for the answer and go together.
