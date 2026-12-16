@@ -227,6 +227,36 @@ fn test_names_resolve_and_unknown_ones_fail() {
     assert!(matches!(connect(&mut net, &alice, nobody.public()), Err(Error::Network(_))));
 }
 
+/// Seen on the live network: a client could not find its tracker for eight minutes, because the
+/// floodfills that had missed one question were not asked again.
+#[test]
+fn test_a_name_is_found_soon_after_a_lookup_failed() {
+    // Everything gets lost for a while, or only the floodfills that know the answer are busy.
+    for all in [true, false] {
+        let mut net = Net::new(60, 2, 60);
+        let bob = open(&mut net, 1);
+        assert!(net.run(60, |net| net.cores[0].1.ready()));
+        let ask = |net: &mut Net| {
+            let (reply, answer) = oneshot::channel();
+            let now = net.now;
+            net.cores[0].1.resolve(bob.keys.public().hash(), reply, now);
+            wait(net, 100, answer)
+        };
+        let disturb = |net: &mut Net, on: bool| {
+            if all {
+                net.loss = if on { 1000 } else { 0 };
+            } else {
+                net.deafen(&bob.keys.public().hash(), on);
+            }
+        };
+        disturb(&mut net, true);
+        assert!(ask(&mut net).is_err());
+        disturb(&mut net, false);
+        net.run(45, |_| false);
+        assert_eq!(ask(&mut net).unwrap(), *bob.keys.public(), "everything lost: {all}");
+    }
+}
+
 #[test]
 fn test_routers_that_refuse_or_ignore_us_are_avoided() {
     let mut net = Net::new(80, 1, 80);

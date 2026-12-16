@@ -26,6 +26,9 @@ const MAX_FUTURE: u64 = 2 * 60_000 + 60_000;
 const MAX_ROUTERS: usize = 4000;
 /// How long a router rests after it failed, in milliseconds. Doubles with each further failure.
 const REST: u64 = 10 * 60_000;
+/// The same for a floodfill that missed a question. Only a few hold a given entry, so doing without
+/// them for long means not finding it.
+const FLOODFILL_REST: u64 = 15_000;
 /// The longest rest, as a number of doublings.
 const MAX_DOUBLINGS: u32 = 5;
 
@@ -50,6 +53,12 @@ impl Profile {
         let patience = if self.accepted > 0 { 3 } else { 1 };
         let Some(excess) = self.failures.checked_sub(patience) else { return false };
         now.saturating_sub(self.failed_at) < REST << excess.min(MAX_DOUBLINGS)
+    }
+
+    /// Whether not to ask it as a floodfill.
+    fn silent(&self, now: u64) -> bool {
+        let Some(excess) = self.failures.checked_sub(1) else { return false };
+        now.saturating_sub(self.failed_at) < FLOODFILL_REST << excess.min(2 * MAX_DOUBLINGS)
     }
 }
 
@@ -162,7 +171,7 @@ impl NetDb {
                 info.is_floodfill() && info.version() >= MIN_VERSION && info.identity().x25519().is_some()
             })
             .map(RouterInfo::hash)
-            .filter(|hash| !skip.contains(hash) && !self.resting(hash, now))
+            .filter(|hash| !skip.contains(hash) && !self.profiles.get(hash).is_some_and(|p| p.silent(now)))
             .map(|hash| (target.distance(&hash), hash))
             .collect();
         near.sort_unstable();

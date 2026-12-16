@@ -13,3 +13,5 @@ UNRELEASED
   - Fix: routers were blamed for what our own broken tunnels swallowed, which could leave
     nobody to build new ones with.
   - After a loss, streams speed up again as RFC 9438 (CUBIC) describes.
+  - Fix: a name could stay unknown for 10 minutes after one lookup failed, because the
+    floodfills that had missed a question were not asked again for that long.

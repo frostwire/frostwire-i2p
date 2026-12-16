@@ -106,6 +106,13 @@ impl Net {
         self.cores[core].1.link_down(router, self.now);
     }
 
+    /// The floodfills that hold an entry stop or start listening.
+    pub fn deafen(&mut self, key: &Hash, on: bool) {
+        for relay in self.relays.values_mut().filter(|relay| relay.stored.contains_key(key)) {
+            relay.deaf = on;
+        }
+    }
+
     /// Every tunnel stops working, and nobody is told.
     pub fn break_tunnels(&mut self) {
         self.relays.values_mut().for_each(|relay| relay.tunnels.clear());
