@@ -1,11 +1,13 @@
 [package]
 name = "frostwire-i2p"
-version = "0.0.1"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 description = "An embeddable I2P router in Rust: NTCP2, ECIES tunnels, garlic routing, streaming and a SAM v3 bridge, ported from the Java I2P router for FrostWire"
 license = "MIT"
 repository = "https://github.com/frostwire/frostwire-i2p"
+homepage = "https://www.frostwire.com"
+documentation = "https://docs.frostwire.com/i2p/latest/i2p/index.html"
 readme = "README.md"
 keywords = ["i2p", "p2p", "anonymity", "sam", "frostwire"]
 categories = ["network-programming", "cryptography"]

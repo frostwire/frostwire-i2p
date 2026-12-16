@@ -39,6 +39,11 @@ test: ## All tests and doc examples; none of them uses the internet
 doc: ## Build the docs; broken links and missing docs fail
 	RUSTDOCFLAGS="-D warnings" $(CARGO_CMD) doc --no-deps --locked
 
+doc-coverage: ## Fail unless every public item is documented (the number docs.frostwire.com shows)
+	rm -f target/doc-coverage/doc/i2p.json
+	RUSTC_BOOTSTRAP=1 $(CARGO_CMD) rustdoc --lib --locked --target-dir target/doc-coverage -- -Z unstable-options --show-coverage --output-format json
+	python3 scripts/check_doc_coverage.py target/doc-coverage/doc/i2p.json
+
 doc-examples: ## Fail if a public item of the supported API has no compiled example
 	python3 scripts/check_doc_examples.py $(PUBLIC_API) --modules $(PUBLIC_MODULES)
 
@@ -56,7 +61,7 @@ coverage: ## Tests under instrumentation; fails under the floors
 clean-coverage: ## Delete the instrumented build, which is as large as the normal one
 	cargo llvm-cov clean
 
-gates: fmt-check clippy test doc doc-examples ## The commit gates (deny, msrv, coverage and fuzz replay are their own CI jobs)
+gates: fmt-check clippy test doc doc-coverage doc-examples ## The commit gates (deny, msrv, coverage and fuzz replay are their own CI jobs)
 
 fuzz-build: ## Build every fuzz target (nightly, cargo-fuzz)
 	$(CARGO_CMD) +nightly fuzz build $(FUZZ_FLAGS)

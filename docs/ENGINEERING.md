@@ -4,14 +4,14 @@
 |---|---|---|
 | Format, lints | `make fmt-check clippy` | no warning, pedantic |
 | Tests | `make test` | all pass; none uses the internet |
-| Docs | `make doc doc-examples` | no warning; an example for each public item, and a guide with one on the crate page and each public module |
+| Docs | `make doc doc-coverage doc-examples` | no warning; every public item documented; an example for each public item, and a guide with one on the crate page and each public module |
 | Dependencies | `make deny` | `deny.toml` |
 | Oldest Rust | `make msrv` | 1.100 |
 | Coverage | `make coverage` | the floors in the Makefile, which only go up |
 | Fuzz corpora | `make fuzz-build fuzz-replay` | no crash |
 
-`make gates` runs formatting, lints, tests and docs; do that before a commit. CI runs every line on Linux;
-start it by hand for macOS and Windows.
+`make gates` runs formatting, lints, tests and docs; do that before a commit. CI runs every line on Linux
+and the tests on macOS and Windows too.
 
 - Tests live in `tests/`. `tests/common` holds hops, gateways and floodfills written from the
   specifications, not from this crate, and a network of them in memory.

@@ -1,9 +1,9 @@
 name: ci
 
 # Every step is a Makefile target, so `make <target>` reproduces it (docs/ENGINEERING.md).
-# The repository is private and pays for its minutes: pushes run on Linux only; start the workflow
-# by hand for macOS and Windows, which then run alone. Every job has a time limit, as a hang costs
-# money too.
+# Every push is tested on Linux, macOS and Windows. Every job has a time limit.
+# docs.frostwire.com builds the manual of this repository from `main` (frostwire-cloud, docs.yml);
+# `make doc`, `make doc-coverage` and `make doc-examples` keep it complete here.
 on:
   push:
     branches: [main]
@@ -18,13 +18,11 @@ env:
   RUSTFLAGS: -D warnings
 
 concurrency:
-  # A push must not cancel a run started by hand.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   gates:
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -35,6 +33,7 @@ jobs:
       - run: make clippy
       - run: make test
       - run: make doc
+      - run: make doc-coverage
       - run: make doc-examples
       - uses: taiki-e/install-action@v2
         with:
@@ -45,7 +44,6 @@ jobs:
       - run: make msrv
 
   other-systems:
-    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -56,11 +54,9 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
-      # All failures at once: a run is expensive.
       - run: cargo test --locked --no-fail-fast
 
   coverage:
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -76,7 +72,6 @@ jobs:
 
   fuzz:
     # Builds every target and replays the corpora. Fuzzing itself is done by hand: `make fuzz`.
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

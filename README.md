@@ -3,6 +3,12 @@
 An embeddable I2P router in Rust, FrostWire's port of the Java I2P router. It joins the I2P network
 from inside your program and offers a SAM v3 bridge on loopback, which is how libtorrent speaks I2P.
 
+```sh
+cargo add frostwire-i2p
+```
+
+The library is called `i2p`. [Manual and API](https://docs.frostwire.com/i2p/latest/i2p/index.html)
+
 ```rust,no_run
 use i2p::{Config, Router};
 
@@ -50,8 +56,8 @@ Not ready. Each item needs the evidence named here before it is checked.
 | [ ] | Transfers finish reliably | 16 MiB between two libtorrent sessions, limit 500 s: 9 of 9 with the newest build, 5 of 9 with the first one at the same time (2026-12-15). Nine are too few to call it reliable, and the slowest took 466 s. |
 | [ ] | Others can connect to us | Tested on loopback only, with real sockets, strangers and crossing links included; never by a router on the live network. It stays open because the computer we test on shares its IPv4 address with others (CGNAT), so no port can be forwarded to it. The setting is off by default, and going out only is the main case: everything measured below ran that way. |
 | [x] | Runs for hours | Twice 4 hours, 358 of 358 files of 4 MiB intact. With commit `527c887` (2026-12-16): 191 files, median 54 s, 95% within 140 s, slowest 413 s because one router was suspended for 5 minutes; that file was complete 30 s after the router resumed. At most 20.7 MB of memory, 4 threads and 36 open files, none of them growing steadily. Not tried: days. |
-| [ ] | A real swarm: many peers, other people's routers | Downloading works: the I2P project's update torrent (21.6 MB) arrived from strangers in 5 of 5 runs, in 121 to 254 s, from 3 or 4 peers most of the time and at most 13. Uploading to strangers is unproven: we seeded it for 30 minutes and nobody needed it. Not tried: many torrents at once. |
-| [x] | macOS and Windows | All 80 tests and 41 doc examples pass on both (CI run 49700218029 of `fd96e2e`, 2026-12-15). macOS is also where the live measurements were made; on Windows nothing has run on the live network yet. Pushes test Linux only, so start the CI workflow by hand before a release. |
+| [ ] | A real swarm: many peers, other people's routers | Downloading works: the I2P project's update torrent (21.6 MB) arrived from strangers in 5 of 5 runs, in 121 to 254 s, from 3 or 4 peers most of the time and at most 13. Uploading to strangers is unproven: we seeded it for 30 minutes and nobody needed it. Many torrents at once: 19 of them, 14 to 22 MB each, in three rounds (2026-12-16, commit `65cba73`): 57 of 57 complete, a round took 19 to 34 minutes. |
+| [x] | macOS and Windows | All 80 tests and 41 doc examples pass on both (CI run 49700218029 of `fd96e2e`, 2026-12-15). macOS is also where the live measurements were made; on Windows nothing has run on the live network yet. Every push tests both. |
 
 ## Measured
 

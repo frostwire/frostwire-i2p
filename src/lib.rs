@@ -43,11 +43,11 @@
 //!
 //! # Quick start
 //!
-//! Add the crate. It is not on crates.io yet, so name the repository:
+//! Add the crate with `cargo add frostwire-i2p`, or by hand:
 //!
 //! ```toml
 //! [dependencies]
-//! frostwire-i2p = { git = "https://github.com/frostwire/frostwire-i2p" }
+//! frostwire-i2p = "0.1.1"
 //! ```
 //!
 //! The library is called `i2p`. Start a router, wait for its tunnels, use it, stop it:
