@@ -264,6 +264,35 @@ fn test_handshakes_under_way_are_few() {
     assert!(!pair.bob.must_wait(&alice, NOW));
 }
 
+/// Seen on the live network: the answers of a slow peer took 34 s. By then we had forgotten the
+/// handshakes that they belonged to, because we had made so many more, and so on for minutes.
+#[test]
+fn test_a_peer_whose_answers_take_long_gets_a_session() {
+    for delay in [1_000, 34_000, 90_000, 170_000] {
+        let mut pair = Pair::new();
+        let (alice, bob) = pair.keys();
+        let mut answers = std::collections::VecDeque::new();
+        let mut asked = 0;
+        // There is always something to say.
+        while !pair.alice.established(&bob) {
+            assert!(pair.now - NOW <= delay + 1_000, "{delay} ms: {asked} handshakes and no session");
+            if !pair.alice.must_wait(&bob, pair.now) {
+                pair.ask("anybody there?");
+                asked += 1;
+                let answer = pair.bob.encrypt(&alice, &says("yes"), pair.now).unwrap();
+                answers.push_back((pair.now + delay, answer));
+            }
+            pair.now += 100;
+            pair.alice.expire(pair.now);
+            while answers.front().is_some_and(|(at, _)| *at <= pair.now) {
+                let (_, answer) = answers.pop_front().unwrap();
+                assert!(pair.alice.decrypt(&answer, pair.now).is_ok(), "{delay} ms: forgotten");
+            }
+        }
+        pair.ask("good");
+    }
+}
+
 #[test]
 fn test_the_first_session_offered_survives_many_more() {
     let mut pair = Pair::new();

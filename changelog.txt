@@ -1,3 +1,8 @@
+UNRELEASED
+
+  - Fix: a destination whose answers take longer than about 20 s never got a session, because
+    we had forgotten the handshakes they belonged to. Further handshakes now wait longer.
+
 0.1.1 2026-12-16
 
   - An embeddable I2P router: reseeding, NTCP2, ECIES tunnels, NetDB, ratchet

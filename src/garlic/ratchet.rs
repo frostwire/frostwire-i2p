@@ -33,8 +33,9 @@ const MAX_PENDING: usize = 8;
 /// Of these, how many of the first ones are kept when there are more. Most peers take the first
 /// session that they are offered.
 const KEEP_FIRST: usize = 4;
-/// How many handshakes may be under way before more messages have to wait, and for how long one
-/// counts, in milliseconds.
+/// How many handshakes go out at once, and how long the next one waits for an answer, in
+/// milliseconds. Each one after that waits twice as long, so that those we remember cover the time in
+/// which an answer may come.
 const OPENING: (usize, u64) = (2, 3_000);
 /// The most acknowledgements waiting for a message to ride on.
 const MAX_ACKS: usize = 16;
@@ -329,14 +330,15 @@ impl Sessions {
     /// answers would be useless. Ask again after the next message from the peer, or in a second.
     pub fn must_wait(&self, peer: &PeerKey, now: u64) -> bool {
         let Some(peer) = self.peers.get(peer).filter(|peer| peer.sending.is_none()) else { return false };
-        let fresh = |since: u64| now.saturating_sub(since) < OPENING.1;
-        let opening = if peer.invited.is_empty() {
-            peer.asked.iter().filter(|asked| fresh(asked.since)).count()
+        let (count, newest) = if peer.invited.is_empty() {
+            (peer.asked.len(), peer.asked.last().map(|asked| asked.since))
         } else {
             let offers = peer.invited.iter().flat_map(|invited| &invited.offered);
-            offers.filter(|offer| fresh(offer.since)).count()
+            (offers.clone().count(), offers.map(|offer| offer.since).max())
         };
-        opening >= OPENING.0
+        let Some(more) = count.checked_sub(OPENING.0) else { return false };
+        let patience = OPENING.1 << more.min(MAX_PENDING);
+        newest.is_some_and(|newest| now.saturating_sub(newest) < patience)
     }
 
     /// Makes the next session message to this peer ask for an acknowledgement.
