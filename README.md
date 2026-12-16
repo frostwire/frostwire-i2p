@@ -25,7 +25,7 @@ Experimental. Nobody has reviewed it for anonymity: do not rely on it where that
 |---|---|---|
 | Reseeding (signed su3 over HTTPS) | works | yes |
 | NTCP2, outgoing links | works | yes |
-| NTCP2, incoming links (`Config::incoming`) | works if you give it a public address that leads to it; it opens no port at the gateway | no, only with real sockets on loopback |
+| NTCP2, incoming links (`Config::incoming`) | off unless you give it a public address that leads to it; it opens no port at the gateway | no: tested on loopback only, never by a router on the live network |
 | SSU2, IPv6 | missing | |
 | Short ECIES tunnel builds, pools, tests | works | yes |
 | NetDB lookups, exploring, publishing | works | yes |
@@ -48,7 +48,7 @@ Not ready. Each item needs the evidence named here before it is checked.
 | | Item | Evidence so far |
 |---|---|---|
 | [ ] | Transfers finish reliably | 16 MiB between two libtorrent sessions, limit 500 s: 9 of 9 with the newest build, 5 of 9 with the first one at the same time (2026-12-15). Nine are too few to call it reliable, and the slowest took 466 s. |
-| [ ] | Others can connect to us | Works in tests with real sockets, strangers and crossing links included. Nobody on the live network has dialed us yet: that needs a computer with a public address or a forwarded port. |
+| [ ] | Others can connect to us | Tested on loopback only, with real sockets, strangers and crossing links included; never by a router on the live network. It stays open because the computer we test on shares its IPv4 address with others (CGNAT), so no port can be forwarded to it. The setting is off by default, and going out only is the main case: everything measured below ran that way. |
 | [ ] | Runs for hours | 1.5 hours: 40 of 40 files, at most 19 MB of memory, recovered from a network outage of 5 minutes. A run of 4 hours is under way. |
 | [ ] | A real swarm: many peers, other people's routers | None. All transfers so far had one peer, on a router of ours. |
 | [x] | macOS and Windows | All 80 tests and 41 doc examples pass on both (CI run 49700218029 of `fd96e2e`, 2026-12-15). macOS is also where the live measurements were made; on Windows nothing has run on the live network yet. Pushes test Linux only, so start the CI workflow by hand before a release. |

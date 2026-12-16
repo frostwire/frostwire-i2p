@@ -109,6 +109,9 @@ impl Config {
     /// out its own address. Without this setting everything works too, but every link is one that we
     /// dialed. [`Status::links_accepted`] tells whether somebody has come through.
     ///
+    /// This has been tested on loopback only, never by a router on the live network. It is off unless
+    /// you call this.
+    ///
     /// The address is published for anyone to read, with the router's identity.
     ///
     /// ```
