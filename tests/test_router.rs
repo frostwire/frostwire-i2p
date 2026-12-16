@@ -237,7 +237,8 @@ fn test_others_can_dial_a_router_that_listens() {
     assert_eq!(router.status().links_accepted, 0);
     // A port scanner is nobody.
     drop(std::net::TcpStream::connect(home(info.ntcp2().unwrap().socket().unwrap())).unwrap());
-    let stranger = runtime.block_on(serve(50, Arc::default()));
+    let theirs = Runtime::new().unwrap();
+    let stranger = theirs.block_on(serve(50, Arc::default()));
     let (mut reader, _writer) = knock(&runtime, &info, &stranger);
     let status = wait(&router, |status| status.links_accepted == 1 && status.peers == 13);
     assert_eq!(status.known_routers, 13);
@@ -246,6 +247,8 @@ fn test_others_can_dial_a_router_that_listens() {
     assert!(ends(&runtime, &mut reader), "the old link has to go");
     assert!(!ends(&runtime, &mut again));
     assert_eq!(wait(&router, |status| status.links_accepted == 2).peers, 13);
+    // It is gone for good, or the router might dial it again for a tunnel before we look.
+    drop(theirs);
     drop((again, writer));
     wait(&router, |status| status.peers == 12);
     // From now on it tells others that it can be reached.
