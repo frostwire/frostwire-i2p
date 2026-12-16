@@ -37,11 +37,18 @@ const ENOUGH_ROUTERS: usize = 1500;
 const EXPLORE_EVERY: u64 = 10_000;
 /// How long a found lease set is kept beyond its use, in milliseconds.
 const MAX_LEASE_SETS: usize = 2000;
+/// How long somebody who asks for a name waits, in milliseconds. SAM clients ask for one name at a
+/// time, so one that nobody knows holds up the others. The search goes on for the next who asks.
+const NAME_PATIENCE: u64 = 6_000;
+/// The same for a name that was not found lately, and how long that counts.
+const MISSING_PATIENCE: (u64, u64) = (2_000, 600_000);
+/// The most names kept, of those found and of those not found.
+const MAX_NAMES: usize = 2000;
 
 /// Who waits for a lease set.
 pub(super) enum Waiter {
-    /// Somebody who wants the destination behind a hash.
-    Resolve(oneshot::Sender<Result<Destination>>),
+    /// Somebody who wants the destination behind a hash, and until when, in milliseconds.
+    Resolve(oneshot::Sender<Result<Destination>>, u64),
     /// A local destination with data to send there.
     Client(ClientId),
 }
@@ -71,10 +78,23 @@ pub(super) struct Lookups {
     searches: HashMap<Hash, Search>,
     /// Lease sets of others.
     lease_sets: HashMap<Hash, LeaseSet>,
+    /// The destinations behind hashes, and when each was last of use. They never change.
+    names: HashMap<Hash, (Destination, u64)>,
+    /// Names that were not found, and when.
+    missing: HashMap<Hash, u64>,
     /// When we last explored.
     explored: u64,
     /// When an answer last came through the tunnels of each owner.
     heard: HashMap<Option<ClientId>, u64>,
+}
+
+/// Adds an entry, in place of the oldest if there are too many.
+fn remember<T>(names: &mut HashMap<Hash, T>, key: Hash, entry: T, age: impl Fn(&T) -> u64) {
+    if names.len() >= MAX_NAMES && !names.contains_key(&key) {
+        let oldest = names.iter().min_by_key(|(_, entry)| age(entry)).map(|(key, _)| *key);
+        oldest.map(|oldest| names.remove(&oldest));
+    }
+    names.insert(key, entry);
 }
 
 impl Core {
@@ -96,6 +116,37 @@ impl Core {
         self.search(key, LookupKind::LeaseSet, owner, Some(waiter));
     }
 
+    /// Gets the destination behind a hash for somebody.
+    pub(super) fn want_destination(&mut self, key: Hash, reply: oneshot::Sender<Result<Destination>>) {
+        let now = self.now;
+        if let Some((destination, used)) = self.lookups.names.get_mut(&key) {
+            *used = now;
+            drop(reply.send(Ok(destination.clone()))); // The caller may have gone away.
+            return;
+        }
+        let patience =
+            if self.lookups.missing.contains_key(&key) { MISSING_PATIENCE.0 } else { NAME_PATIENCE };
+        self.want_lease_set(key, None, Waiter::Resolve(reply, now + patience));
+    }
+
+    /// Tells those who have waited long enough for a name that it was not found. Their searches go
+    /// on.
+    fn end_waiting(&mut self) {
+        let now = self.now;
+        let mut late = Vec::new();
+        for (key, search) in &mut self.lookups.searches {
+            let over = |waiter: &mut Waiter| matches!(waiter, Waiter::Resolve(_, until) if *until <= now);
+            late.extend(search.waiters.extract_if(.., over).map(|waiter| (*key, search.since, waiter)));
+        }
+        for (key, since, waiter) in late {
+            // If nothing has come back at all, it says nothing about the name.
+            if self.heard_since(None, since) {
+                remember(&mut self.lookups.missing, key, now, |since| *since);
+            }
+            self.tell(waiter, key, Err(Error::Network("not found in the network database".into())));
+        }
+    }
+
     /// Looks for a newer version of a lease set that we hold and go on using.
     pub(super) fn refresh_lease_set(&mut self, key: Hash, owner: ClientId) {
         self.search(key, LookupKind::LeaseSet, Some(owner), None);
@@ -105,7 +156,7 @@ impl Core {
     fn tell(&mut self, waiter: Waiter, key: Hash, outcome: Result<Destination>) {
         match waiter {
             // The caller may have gone away.
-            Waiter::Resolve(reply) => drop(reply.send(outcome)),
+            Waiter::Resolve(reply, _) => drop(reply.send(outcome)),
             Waiter::Client(client) => self.peer_resolved(client, key, outcome.is_ok()),
         }
     }
@@ -261,6 +312,8 @@ impl Core {
             return;
         }
         let destination = set.destination.clone();
+        self.lookups.missing.remove(&key);
+        remember(&mut self.lookups.names, key, (destination.clone(), self.now), |(_, used)| *used);
         if newer {
             if self.lookups.lease_sets.len() >= MAX_LEASE_SETS {
                 let first = self.lookups.lease_sets.iter().min_by_key(|(_, set)| set.expires);
@@ -321,6 +374,8 @@ impl Core {
     pub(super) fn tick_lookups(&mut self) {
         let now = self.now;
         self.lookups.lease_sets.retain(|_, set| u64::from(set.expires) * 1000 > now);
+        self.lookups.missing.retain(|_, since| now.saturating_sub(*since) < MISSING_PATIENCE.1);
+        self.end_waiting();
         self.advance_searches();
         if self.ready()
             && self.netdb.len() < ENOUGH_ROUTERS
@@ -355,7 +410,7 @@ impl Core {
     pub(super) fn fail_lookups(&mut self, error: &Error) {
         for (_, search) in std::mem::take(&mut self.lookups.searches) {
             for waiter in search.waiters {
-                if let Waiter::Resolve(reply) = waiter {
+                if let Waiter::Resolve(reply, _) = waiter {
                     drop(reply.send(Err(Error::Network(error.to_string()))));
                 }
             }

@@ -24,3 +24,8 @@ UNRELEASED
     once to one destination, such as a tracker, then waited for minutes.
   - Until a destination answers, at most two handshakes are under way, and further packets
     wait for the answer and go together.
+  - Fix: looking up a name that nobody knows took a minute. libtorrent asks for one name at
+    a time, so a few peers that were gone kept its trackers waiting until they timed out.
+    It now takes 6 s, or 2 s if the name was not found lately, and the search goes on for
+    whoever asks next.
+  - A destination that was found once stays known after its lease set ran out.

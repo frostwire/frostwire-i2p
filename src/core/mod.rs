@@ -432,7 +432,7 @@ impl Core {
     /// Looks up the destination behind a `.b32.i2p` hash.
     pub fn resolve(&mut self, key: Hash, reply: oneshot::Sender<Result<Destination>>, now: u64) {
         self.now = now;
-        self.want_lease_set(key, None, lookups::Waiter::Resolve(reply));
+        self.want_destination(key, reply);
     }
 
     /// Ends all waiting calls, before the driver stops.

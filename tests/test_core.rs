@@ -324,6 +324,48 @@ fn test_a_name_is_found_soon_after_a_lookup_failed() {
     }
 }
 
+/// Seen on the live network: libtorrent asks for one name at a time, and each peer that was gone
+/// held up all others, the tracker included, for a minute.
+#[test]
+fn test_a_name_that_nobody_knows_does_not_hold_up_others_for_long() {
+    let mut net = Net::new(60, 1, 60);
+    assert!(net.run(60, |net| net.cores[0].1.ready()));
+    let gone = Keys::destination().public().hash();
+    net.deafen(&gone, true);
+    let ask = |net: &mut Net| {
+        let (reply, answer) = oneshot::channel();
+        let start = net.now;
+        net.cores[0].1.resolve(gone, reply, start);
+        assert!(matches!(wait(net, 100, answer), Err(Error::Network(_))));
+        net.now - start
+    };
+    let first = ask(&mut net);
+    assert!(first <= 7_500, "{first} ms");
+    for pause in [0, 120] {
+        net.run(pause, |_| false);
+        let again = ask(&mut net);
+        assert!(again <= 3_500, "{again} ms, {pause} s later");
+    }
+}
+
+/// A hash always stands for the same destination, so one answer is enough.
+#[test]
+fn test_a_name_stays_known_after_its_lease_set_ran_out() {
+    let mut net = Net::new(60, 2, 60);
+    let bob = open(&mut net, 1);
+    assert!(net.run(60, |net| net.cores[0].1.ready()));
+    let ask = |net: &mut Net, seconds: u64| {
+        let (reply, answer) = oneshot::channel();
+        let now = net.now;
+        net.cores[0].1.resolve(bob.keys.public().hash(), reply, now);
+        wait(net, seconds, answer)
+    };
+    assert_eq!(ask(&mut net, 100).unwrap(), *bob.keys.public());
+    net.cores[1].1.close_client(bob.client);
+    net.run(900, |_| false);
+    assert_eq!(ask(&mut net, 1).unwrap(), *bob.keys.public());
+}
+
 #[test]
 fn test_routers_that_refuse_or_ignore_us_are_avoided() {
     let mut net = Net::new(80, 1, 80);
