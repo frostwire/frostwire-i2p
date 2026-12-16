@@ -1,10 +1,11 @@
 // Created by Angel Leon (@gubatron)
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
-//! NTCP2 without the sockets: the Noise XK handshake as the initiator, and the framed data phase.
+//! NTCP2 without the sockets: the Noise XK handshake from both sides, and the framed data phase.
 //!
 //! See <https://i2p.net/en/docs/specs/ntcp2/>. [`Initiator`] makes message 1, reads message 2 and
 //! makes message 3; [`Initiator::finish`] then yields a [`Sealer`] and an [`Opener`].
+//! [`Responder`] is the other side.
 
 use std::hash::Hasher as _;
 
@@ -14,7 +15,7 @@ use zeroize::Zeroize;
 use crate::crypto::{
     AesCbc, Key, KeyPair, Noise, TAG_LEN, hkdf1, hkdf2, random_below, random_fill, seal_in_place,
 };
-use crate::data::{Hash, RouterInfo};
+use crate::data::{Address, Hash, RouterInfo};
 use crate::error::{Error, Result};
 use crate::i2np::Message;
 use crate::wire::{Put, Reader};
@@ -25,8 +26,13 @@ pub const NETWORK_ID: u8 = 2;
 pub const FIXED_LEN: usize = 64;
 /// The most padding we add to message 1.
 const MAX_PADDING1: usize = 64;
-/// The most padding we accept in message 2 (the limit of the hybrid variants, used by newer routers).
-const MAX_PADDING2: usize = 1024;
+/// The most padding we accept in messages 1 and 2 (the limit of the hybrid variants, used by newer
+/// routers).
+const MAX_THEIR_PADDING: usize = 1024;
+/// The sealed static key that message 3 starts with.
+const SEALED_KEY: usize = 32 + TAG_LEN;
+/// The largest second part of message 3. A router info has at most about 3 KB.
+const MAX_INTRODUCTION: usize = 16 * 1024;
 /// The most padding in one data frame of ours.
 const MAX_FRAME_PADDING: usize = 64;
 /// How far apart two clocks may be, in seconds.
@@ -145,7 +151,7 @@ impl Initiator {
         let padding = usize::from(reader.u16()?);
         reader.u32()?;
         let time = reader.u32()?;
-        if padding > MAX_PADDING2 {
+        if padding > MAX_THEIR_PADDING {
             return Err(Error::Invalid("too much NTCP2 padding"));
         }
         self.reply = Some((key, theirs, padding));
@@ -166,6 +172,130 @@ impl Initiator {
         message.put(&self.noise.seal(&key, 0, &self.payload));
         let (ab, ba) = split(&self.noise);
         Ok((message, Sealer(ab), Opener(ba)))
+    }
+}
+
+/// The answering side of a handshake.
+pub struct Responder {
+    /// Transcript and chaining key.
+    noise: Noise,
+    /// Our ephemeral key.
+    ephemeral: KeyPair,
+    /// The dialer's ephemeral key.
+    theirs: [u8; 32],
+    /// AES-CBC state continues from message 1 to message 2.
+    obfuscation: (AesCbc, [u8; 16]),
+    /// Padding of message 1 still to read.
+    padding: usize,
+    /// Length of the second part of message 3.
+    introduction: usize,
+    /// The key of message 2 and of the first part of message 3; none before message 2.
+    key: Option<Key>,
+}
+
+impl Responder {
+    /// Reads message 1 up to its padding. `us` is our hash, `iv` the one we publish, and `now` is
+    /// in seconds since the epoch. Whoever does not know our keys fails here, and must not get an
+    /// answer.
+    pub fn new(
+        ours: &KeyPair,
+        us: &Hash,
+        iv: &[u8; 16],
+        message: &[u8; FIXED_LEN],
+        now: u32,
+    ) -> Result<Self> {
+        let mut theirs = [0; 32];
+        theirs.copy_from_slice(&message[..32]);
+        let mut next_iv = [0; 16];
+        next_iv.copy_from_slice(&message[16..32]);
+        let cipher = AesCbc::new(&us.0);
+        cipher.decrypt(iv, &mut theirs);
+        let mut noise = Noise::new(PROTOCOL, ours.public());
+        noise.mix_hash(&theirs);
+        let key = noise.mix_key(&*ours.dh(&theirs)?);
+        let options = noise.open(&key, 0, &message[32..])?;
+        let mut reader = Reader::new(&options);
+        if reader.u8()? != NETWORK_ID || reader.u8()? != 2 {
+            return Err(Error::Invalid("another network or protocol version"));
+        }
+        let padding = usize::from(reader.u16()?);
+        let introduction = usize::from(reader.u16()?);
+        reader.u16()?;
+        if reader.u32()?.abs_diff(now) > MAX_SKEW {
+            return Err(Error::Invalid("the dialer's clock is off"));
+        }
+        if padding > MAX_THEIR_PADDING || !(TAG_LEN..=MAX_INTRODUCTION).contains(&introduction) {
+            return Err(Error::Invalid("NTCP2 message lengths"));
+        }
+        let (ephemeral, obfuscation) = (KeyPair::generate(), (cipher, next_iv));
+        Ok(Self { noise, ephemeral, theirs, obfuscation, padding, introduction, key: None })
+    }
+
+    /// How many bytes of padding follow message 1.
+    pub const fn padding(&self) -> usize {
+        self.padding
+    }
+
+    /// Takes the padding of message 1 and returns message 2.
+    pub fn reply(&mut self, padding: &[u8], now: u32) -> Result<Vec<u8>> {
+        if padding.len() != self.padding || self.key.is_some() {
+            return Err(Error::Invalid("NTCP2 padding length"));
+        }
+        if !padding.is_empty() {
+            self.noise.mix_hash(padding);
+        }
+        self.noise.mix_hash(self.ephemeral.public());
+        let key = self.noise.mix_key(&*self.ephemeral.dh(&self.theirs)?);
+        let ours = random_below(MAX_PADDING1);
+        let mut options = Vec::with_capacity(16);
+        options.put_u16(0);
+        options.put_len16(ours);
+        options.put_u32(0);
+        options.put_u32(now);
+        options.put_u32(0);
+        let mut message = self.ephemeral.public().to_vec();
+        self.obfuscation.0.encrypt(&self.obfuscation.1, &mut message);
+        message.put(&self.noise.seal(&key, 0, &options));
+        if ours > 0 {
+            let start = message.len();
+            message.resize(start + ours, 0);
+            random_fill(&mut message[start..]);
+            self.noise.mix_hash(&message[start..]);
+        }
+        self.key = Some(key);
+        Ok(message)
+    }
+
+    /// The length of message 3.
+    pub const fn message3_len(&self) -> usize {
+        SEALED_KEY + self.introduction
+    }
+
+    /// Reads message 3; returns who dialed and the two halves of the link.
+    ///
+    /// The router info must publish the static key that the dialer proved to have. Otherwise anyone
+    /// could claim to be any router, as router infos are public.
+    pub fn finish(mut self, message: &[u8]) -> Result<(RouterInfo, Sealer, Opener)> {
+        let key = self.key.take().ok_or(Error::Invalid("message 2 was not sent"))?;
+        if message.len() != self.message3_len() {
+            return Err(Error::Truncated);
+        }
+        let (sealed_key, introduction) = message.split_at(SEALED_KEY);
+        let alice: [u8; 32] =
+            self.noise.open(&key, 1, sealed_key)?.try_into().map_err(|_| Error::Truncated)?;
+        let key = self.noise.mix_key(&*self.ephemeral.dh(&alice)?);
+        let blocks = read_blocks(&self.noise.open(&key, 0, introduction)?)?;
+        let Some(Block::RouterInfo(raw)) = blocks.into_iter().next() else {
+            return Err(Error::Invalid("message 3 without a router info"));
+        };
+        let info = RouterInfo::parse(&raw)?;
+        let ours =
+            |address: &Address| address.style.starts_with("NTCP") && address.static_key() == Some(alice);
+        if info.options().get("netId") != Some("2") || !info.addresses().iter().any(ours) {
+            return Err(Error::Crypto("the router info belongs to somebody else"));
+        }
+        let (ab, ba) = split(&self.noise);
+        Ok((info, Sealer(ba), Opener(ab)))
     }
 }
 
