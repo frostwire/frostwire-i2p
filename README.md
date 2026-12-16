@@ -36,7 +36,7 @@ Experimental. Nobody has reviewed it for anonymity: do not rely on it where that
 | SAM datagrams, 3.2 and later | missing | |
 | Traffic for others (transit), floodfill | missing; we publish the capability `G`, which says so | |
 | Post-quantum handshakes, encrypted lease sets, ECDSA P-521 and RSA identities | missing | |
-| libtorrent against the bridge: sessions, an I2P tracker, a download from one router to another | works, one peer at a time so far | yes |
+| libtorrent against the bridge: sessions, an I2P tracker, a download from one router to another | works | yes, and a download from a swarm of strangers |
 
 Host names that are not `.b32.i2p` come from `hosts.txt` in the data directory, one
 `name=destination` per line. There is no subscription to address books.
@@ -49,8 +49,8 @@ Not ready. Each item needs the evidence named here before it is checked.
 |---|---|---|
 | [ ] | Transfers finish reliably | 16 MiB between two libtorrent sessions, limit 500 s: 9 of 9 with the newest build, 5 of 9 with the first one at the same time (2026-12-15). Nine are too few to call it reliable, and the slowest took 466 s. |
 | [ ] | Others can connect to us | Tested on loopback only, with real sockets, strangers and crossing links included; never by a router on the live network. It stays open because the computer we test on shares its IPv4 address with others (CGNAT), so no port can be forwarded to it. The setting is off by default, and going out only is the main case: everything measured below ran that way. |
-| [ ] | Runs for hours | 1.5 hours: 40 of 40 files, at most 19 MB of memory, recovered from a network outage of 5 minutes. A run of 4 hours is under way. |
-| [ ] | A real swarm: many peers, other people's routers | None. All transfers so far had one peer, on a router of ours. |
+| [ ] | Runs for hours | 4 hours with commit `d8698f4`: 167 of 167 files of 4 MiB intact, median 58 s, slowest 792 s across two network outages. At most 22.5 MB of memory. Back within about 20 s after one router was suspended for 5 minutes. A run of 4 hours with the newest router code is under way. |
+| [ ] | A real swarm: many peers, other people's routers | Downloading works: the I2P project's update torrent (21.6 MB) arrived from strangers in 5 of 5 runs, in 121 to 254 s, from 3 or 4 peers most of the time and at most 13. Uploading to strangers is unproven: we seeded it for 30 minutes and nobody needed it. Not tried: many torrents at once. |
 | [x] | macOS and Windows | All 80 tests and 41 doc examples pass on both (CI run 49700218029 of `fd96e2e`, 2026-12-15). macOS is also where the live measurements were made; on Windows nothing has run on the live network yet. Pushes test Linux only, so start the CI workflow by hand before a release. |
 
 ## Measured
@@ -67,6 +67,7 @@ One machine, one evening, few runs; expect others to differ.
 | An 82,593-byte page | 4.4 to 5.4 s |
 | 1 MiB of random data between two of our own destinations | 7.5 to 45 s, 23 to 137 KiB/s in six runs |
 | libtorrent to libtorrent through two routers, one peer | 16 MiB at a median of 79 KiB/s in 9 runs (37 to 109); 38 KiB/s in 9 runs of the first build at the same time (10 to 51, four of them not finished after 500 s) |
+| A 21.6 MB torrent from a swarm of strangers, from the magnet link to the last byte | 121, 127, 163, 238 and 254 s; at most 440 KB/s |
 | Tunnel tests that came back | 35 of 37 in a run of 210 s, 23 of 23 in one of 114 s |
 | Tunnel builds that succeeded | 14 of 23 and 17 of 31 in the same runs |
 
