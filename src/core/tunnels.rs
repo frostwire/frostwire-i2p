@@ -16,6 +16,9 @@ use crate::tunnel::layer::{Cell, LayerKeys, peel};
 
 /// How long a build may take, in milliseconds.
 const BUILD_TIMEOUT: u64 = 15_000;
+/// How long an owner without any tunnel waits for an answer before it asks others as well, in
+/// milliseconds. Most answers take less than half of that.
+const PATIENCE: u64 = 4_000;
 /// How long before its end a tunnel gets a successor, in milliseconds.
 const REBUILD_AHEAD: u64 = 120_000;
 /// The last moments of a tunnel in which we no longer send into it, in milliseconds.
@@ -196,11 +199,14 @@ impl Core {
                     .values()
                     .filter(|tunnel| tunnel.owner == owner && tunnel.expires > self.now + REBUILD_AHEAD)
                     .count();
+                let stranded = !tunnels.values().any(|tunnel| tunnel.owner == owner);
+                let hopeful = |since: u64| !stranded || self.now.saturating_sub(since) < PATIENCE;
                 let building = self
                     .tunnels
                     .pending
                     .values()
                     .filter(|pending| pending.owner == owner && pending.inbound.is_some() == inbound)
+                    .filter(|pending| hopeful(pending.since))
                     .count();
                 let missing = pool.quantity.saturating_sub(lasting);
                 // Many builds fail, so ask for one more than is missing.

@@ -227,6 +227,25 @@ fn test_names_resolve_and_unknown_ones_fail() {
     assert!(matches!(connect(&mut net, &alice, nobody.public()), Err(Error::Network(_))));
 }
 
+/// Seen on the live network: the first builds of a session got lost, and it did not try others for
+/// 15 s. By then libtorrent had missed its tracker twice, and it waited another minute.
+#[test]
+fn test_a_session_opens_soon_although_its_first_builds_got_lost() {
+    for _ in 0..10 {
+        let mut net = Net::new(60, 1, 60);
+        assert!(net.run(60, |net| net.cores[0].1.ready()));
+        net.run(20, |_| false);
+        let (inbound, _incoming) = mpsc::channel(8);
+        let (ready, mut is_ready) = oneshot::channel();
+        let now = net.now;
+        net.loss = 1000;
+        net.cores[0].1.open_client(Keys::destination(), SETTINGS, inbound, ready, now);
+        net.run(2, |_| false);
+        net.loss = 0;
+        assert!(net.run(10, |_| is_ready.try_recv().is_ok()), "still waiting for lost builds");
+    }
+}
+
 /// Seen on the live network: a client could not find its tracker for eight minutes, because the
 /// floodfills that had missed one question were not asked again.
 #[test]

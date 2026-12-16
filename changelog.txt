@@ -15,3 +15,5 @@ UNRELEASED
   - After a loss, streams speed up again as RFC 9438 (CUBIC) describes.
   - Fix: a name could stay unknown for 10 minutes after one lookup failed, because the
     floodfills that had missed a question were not asked again for that long.
+  - Fix: a session whose first tunnel builds got lost waited 15 s before it tried others.
+    It now tries after 4 s.
