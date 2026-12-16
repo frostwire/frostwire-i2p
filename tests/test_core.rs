@@ -205,6 +205,10 @@ fn test_a_trace_tells_what_streams_and_tunnels_do() {
     assert!(here.iter().any(|tunnel| tunnel[2] == "out" && tunnel[3] == sender[17]), "{sender:?} {here:?}");
     let tested = here.iter().filter(|tunnel| tunnel[4].parse::<u64>().is_ok_and(|delay| delay > 0));
     assert!(tested.count() > 3, "{here:?}");
+    // Every message to it could be read.
+    let messages = lines(&net, 1, "D");
+    assert!(messages.len() == 1 && messages[0][2].parse::<u64>().unwrap() > 10, "{messages:?}");
+    assert_eq!(messages[0][3], "0");
 }
 
 #[test]

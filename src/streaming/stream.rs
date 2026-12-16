@@ -27,6 +27,9 @@ const PROBES: usize = 3;
 const MAX_AGAIN: usize = 8;
 /// Packets in flight at the start, and at most.
 const WINDOW: (f64, f64) = (6.0, 128.0);
+/// How far we send beyond the oldest packet in flight once the peer told us to stop. It has to keep
+/// all that follows a lost packet, and Java I2P drops what exceeds 235,560 bytes.
+const MAX_AHEAD: u32 = 128;
 /// What is left of the window after a loss, and how fast it grows again (RFC 9438, CUBIC).
 const CUBIC: (f64, f64) = (0.7, 0.4);
 /// How long an acknowledgement may wait for company, in milliseconds.
@@ -132,6 +135,8 @@ pub struct Stream {
     rto: u64,
     /// Since when the peer wants us to stop, in milliseconds.
     choked: Option<u64>,
+    /// Whether it ever told us to stop.
+    cramped: bool,
     /// The next sequence number we wait for.
     expected: u32,
     /// Packets that came early.
@@ -204,6 +209,7 @@ impl Stream {
             rtt: None,
             rto: INITIAL_RTO,
             choked: None,
+            cramped: false,
             expected: 0,
             early: BTreeMap::new(),
             ack_at: None,
@@ -293,7 +299,10 @@ impl Stream {
             self.payload_size = usize::from(size.clamp(MIN_PAYLOAD, MAX_PAYLOAD));
         }
         match packet.delay {
-            Some(delay) if delay > CHOKED => self.choked = Some(now),
+            Some(delay) if delay > CHOKED => {
+                self.choked = Some(now);
+                self.cramped = true;
+            }
             _ => self.choked = None,
         }
         if !packet.has(NO_ACK) && self.peer_id != 0 {
@@ -594,6 +603,10 @@ impl Stream {
             self.progress = now; // The timeout counts from here.
         }
         while self.in_flight.len() < self.window as usize {
+            let oldest = self.in_flight.first_key_value().map_or(self.next_seq, |(seq, _)| *seq);
+            if self.cramped && self.next_seq.saturating_sub(oldest) >= MAX_AHEAD {
+                return;
+            }
             let size = self.unsent.len().min(self.payload_size);
             let last = self.closing && size == self.unsent.len() && !self.close_sent;
             if size == 0 && !last {

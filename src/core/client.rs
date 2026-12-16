@@ -239,6 +239,8 @@ pub(super) struct Client {
     since: u64,
     /// When it got its first lease set, in milliseconds.
     reachable_since: Option<u64>,
+    /// How many encrypted messages to it could be read, and how many not.
+    messages: (u64, u64),
 }
 
 impl Client {
@@ -248,8 +250,11 @@ impl Client {
     }
 
     /// A line for each stream: `S`, our client, stream, peer, its numbers ([`Stream::trace`]), the
-    /// outbound tunnel and the lease in use, and how often the lease changed.
+    /// outbound tunnel and the lease in use, and how often the lease changed. Before them `D`, our
+    /// client, and how many encrypted messages to it could be read and how many not: whether
+    /// answers get lost on the way or here.
     pub(super) fn trace(&self, out: &mut Vec<String>) {
+        out.push(format!("D,{},{},{}", self.id, self.messages.0, self.messages.1));
         for (number, connection) in &self.streams {
             let peer = self.peers.get(&connection.peer);
             let tunnel = peer.and_then(|peer| peer.tunnel).unwrap_or(0);
@@ -327,6 +332,7 @@ impl Core {
             ready: Some(ready),
             since: now,
             reachable_since: None,
+            messages: (0, 0),
         };
         self.clients.insert(id, client);
         self.fill_pools();
@@ -693,8 +699,12 @@ impl Core {
     /// Handles an encrypted message to one of our destinations.
     pub(super) fn client_garlic(&mut self, id: ClientId, data: &[u8]) {
         let now = self.now;
-        let received = self.clients.get_mut(&id).map(|client| client.sessions.decrypt(data, now));
-        let Some(Ok(received)) = received else { return };
+        let Some(client) = self.clients.get_mut(&id) else { return };
+        let Ok(received) = client.sessions.decrypt(data, now) else {
+            client.messages.1 += 1;
+            return;
+        };
+        client.messages.0 += 1;
         for Clove { target, message } in received.payload.cloves {
             match (target, message.body) {
                 (Target::Local, Body::Store(store)) => {

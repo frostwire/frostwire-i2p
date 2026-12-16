@@ -4,6 +4,8 @@
 //! The streaming protocol: packets, and streams over a link that loses and reorders them.
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
+use std::collections::BTreeSet;
+
 use i2p::data::{Hash, Keys};
 use i2p::streaming::packet::{CLOSE, NO_ACK, Packet, RESET, SYN};
 use i2p::streaming::stream::Stream;
@@ -111,6 +113,11 @@ struct Wire {
     stalls: Option<(u64, u64)>,
     /// Whether the path from each end swallows everything, until that end asks for another.
     dead: [bool; 2],
+    /// How many packets the first end keeps beyond a missing one. It drops others and says stop,
+    /// as Java I2P does.
+    keeps: Option<usize>,
+    /// What the first end needs next, what it got beyond that, and how many it dropped.
+    needs: (u32, BTreeSet<u32>, u32),
     now: u64,
     /// State of the link's own random numbers, so that every run is the same.
     seed: u64,
@@ -133,6 +140,8 @@ impl Wire {
             delay: 300,
             stalls: None,
             dead: [false; 2],
+            keeps: None,
+            needs: (1, BTreeSet::new(), 0),
             now,
             seed: 88_172_645_463_325_252,
         }
@@ -157,6 +166,22 @@ impl Wire {
             let packet = Packet::decode(&raw, NOW).unwrap();
             if packet.flags & (SYN | CLOSE | RESET) != 0 {
                 packet.verify(&self.ends[to].peer, None).unwrap();
+            }
+            if let Some(keeps) = self.keeps
+                && to == 0
+                && packet.seq >= self.needs.0
+            {
+                let (next, beyond, dropped) = &mut self.needs;
+                let full = packet.seq > *next && beyond.len() >= keeps && !beyond.contains(&packet.seq);
+                self.ends[0].choke(full, self.now);
+                if full {
+                    *dropped += 1;
+                    continue;
+                }
+                beyond.insert(packet.seq);
+                while beyond.remove(next) {
+                    *next += 1;
+                }
             }
             let heard = self.ends[to].receive(packet, self.now);
             self.heard[to].extend(heard.data.concat());
@@ -299,6 +324,23 @@ fn test_speed_survives_what_tunnels_do() {
     // The window allows 170. Taking delays for losses once left 32, 16 and 17.
     assert!(calm.0 > 120 && stalls.0 > 100 && lossy.0 > 95, "{calm:?} {stalls:?} {lossy:?}");
     assert!(calm.1 < 100 && stalls.1 < 120, "{calm:?} {stalls:?}");
+}
+
+/// A receiver has to keep whatever follows a lost packet. Java I2P has room for 130, drops the rest,
+/// and tells us to stop. After that we have to know better.
+#[test]
+fn test_a_lost_packet_does_not_let_us_flood_the_receiver() {
+    let mut wire = Wire::new(1);
+    wire.keeps = Some(130);
+    let down = data(4_000_000);
+    wire.ends[1].write(&down);
+    wire.ends[1].close(wire.now);
+    wire.ends[0].close(wire.now);
+    wire.finish();
+    assert!(wire.heard[0] == down);
+    // Without the limit it dropped 272.
+    let dropped = wire.needs.2;
+    assert!((1..60).contains(&dropped), "{dropped} packets dropped");
 }
 
 #[test]

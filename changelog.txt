@@ -1,3 +1,9 @@
+UNRELEASED
+
+  - Fix: after a lost packet, streams kept sending more than a Java I2P receiver keeps. It
+    dropped the rest, which had to go out again. They now stop in time once it said so.
+  - I2P_TRACE also writes how many messages each destination could read, and how many not.
+
 0.1.2 2026-12-16
 
   - Fix: a destination whose answers take longer than about 20 s never got a session, because
