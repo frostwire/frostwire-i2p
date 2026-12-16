@@ -47,6 +47,8 @@ pub struct Net {
     pub unreachable: HashSet<Hash>,
     /// Out of 1000 messages between routers, how many vanish.
     pub loss: usize,
+    /// How many more lease sets floodfills lose without a word.
+    pub lost_stores: usize,
 }
 
 /// A router info like a real one's.
@@ -86,7 +88,7 @@ impl Net {
             })
             .collect();
         let (flying, dialing, links, unreachable) = Default::default();
-        Self { now, relays, cores, flying, dialing, links, unreachable, loss: 0 }
+        Self { now, relays, cores, flying, dialing, links, unreachable, loss: 0, lost_stores: 0 }
     }
 
     /// Lets time pass in steps of 50 ms until `done` or for at most `seconds`.
@@ -244,6 +246,9 @@ impl Net {
                 for clove in payload.cloves {
                     self.relay(us, clove.message);
                 }
+            }
+            Body::Store(Store { entry: Entry::LeaseSet(_), .. }) if self.lost_stores > 0 => {
+                self.lost_stores -= 1;
             }
             Body::Store(store) => self.store(us, &store),
             Body::Lookup(lookup) => {

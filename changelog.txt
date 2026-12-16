@@ -17,3 +17,5 @@ UNRELEASED
     floodfills that had missed a question were not asked again for that long.
   - Fix: a session whose first tunnel builds got lost waited 15 s before it tried others.
     It now tries after 4 s.
+  - Fix: a session waited 10 s before it published its lease set to others when the first
+    two floodfills did not confirm it. It now waits 4 s.

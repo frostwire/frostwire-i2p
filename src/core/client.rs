@@ -37,8 +37,9 @@ const REFRESH_PAUSE: u64 = 20_000;
 const MAX_WAITING: usize = 64;
 /// The most peers we remember per destination.
 const MAX_PEERS: usize = 4096;
-/// How long we wait for a floodfill to confirm that it stored our lease set, in milliseconds.
-const STORE_TIMEOUT: u64 = 10_000;
+/// How long we wait for a floodfill to confirm that it stored our lease set before we ask others, in
+/// milliseconds. A later answer still counts.
+const STORE_TIMEOUT: u64 = 4_000;
 /// How many floodfills get our lease set at once.
 const STORE_COPIES: usize = 2;
 /// How long changes of the lease set are collected before it is published, in milliseconds.

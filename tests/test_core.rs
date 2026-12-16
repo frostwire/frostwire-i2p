@@ -246,6 +246,22 @@ fn test_a_session_opens_soon_although_its_first_builds_got_lost() {
     }
 }
 
+/// Seen on the live network: a session took 13 s to open because the first two floodfills did not
+/// confirm its lease set.
+#[test]
+fn test_a_session_opens_soon_although_two_floodfills_keep_silent() {
+    for _ in 0..10 {
+        let mut net = Net::new(60, 1, 60);
+        assert!(net.run(60, |net| net.cores[0].1.ready()));
+        net.run(20, |_| false);
+        net.lost_stores = 2;
+        let start = net.now;
+        open(&mut net, 0);
+        assert_eq!(net.lost_stores, 0);
+        assert!(net.now - start < 11_000, "{} ms", net.now - start);
+    }
+}
+
 /// Seen on the live network: a client could not find its tracker for eight minutes, because the
 /// floodfills that had missed one question were not asked again.
 #[test]
