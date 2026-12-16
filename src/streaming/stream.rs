@@ -27,6 +27,8 @@ const PROBES: usize = 3;
 const MAX_AGAIN: usize = 8;
 /// Packets in flight at the start, and at most.
 const WINDOW: (f64, f64) = (6.0, 128.0);
+/// What is left of the window after a loss, and how fast it grows again (RFC 9438, CUBIC).
+const CUBIC: (f64, f64) = (0.7, 0.4);
 /// How long an acknowledgement may wait for company, in milliseconds.
 const ACK_DELAY: u64 = 250;
 /// Packets received after which an acknowledgement does not wait.
@@ -116,6 +118,8 @@ pub struct Stream {
     shrunk: u32,
     /// Window and threshold before they last shrank, in case that was a mistake.
     before: (f64, f64),
+    /// When the window last shrank, in milliseconds.
+    shrunk_at: u64,
     /// The shortest round trip, in milliseconds.
     shortest: u64,
     /// What became of the last timeout.
@@ -193,6 +197,7 @@ impl Stream {
             threshold: WINDOW.1,
             shrunk: 0,
             before: WINDOW,
+            shrunk_at: now,
             shortest: u64::MAX,
             recovery: Recovery::None,
             progress: now,
@@ -356,12 +361,7 @@ impl Stream {
                 // Nothing is answered that fast: this is about the original.
                 _ => mistaken |= took < self.shortest,
             }
-            if self.window < self.threshold {
-                self.window += 1.0;
-            } else {
-                self.window += 1.0 / self.window;
-            }
-            self.window = self.window.min(WINDOW.1);
+            self.grow(now);
         }
         if !acked.is_empty() {
             self.progress = now;
@@ -413,13 +413,46 @@ impl Stream {
         }
     }
 
+    /// Widens the window for one acknowledged packet.
+    ///
+    /// After a loss it returns to its old size along the curve of RFC 9438, which depends on the
+    /// time and not on the round trip. One packet per round trip takes half a minute here.
+    #[expect(clippy::cast_precision_loss, reason = "times are far below 2^52 ms")]
+    fn grow(&mut self, now: u64) {
+        let step = if self.window < self.threshold {
+            1.0
+        } else {
+            let (peak, scale) = (self.before.0, CUBIC.1);
+            let since = now.saturating_sub(self.shrunk_at) as f64 / 1000.0;
+            let way = since - ((peak - self.threshold).max(0.0) / scale).cbrt();
+            let target = scale.mul_add(way.powi(3), peak).min(self.window * 1.5);
+            (target - self.window).max(1.0) / self.window
+        };
+        self.window = (self.window + step).min(WINDOW.1);
+    }
+
     /// Reduces the window once per round trip.
-    fn shrink(&mut self, seq: u32, factor: f64) {
+    fn shrink(&mut self, seq: u32, factor: f64, now: u64) {
         if seq >= self.shrunk {
             self.shrunk = self.next_seq;
+            self.shrunk_at = now;
             self.before = (self.window, self.threshold);
             self.threshold = (self.window * factor).max(2.0);
             self.window = self.threshold;
+        }
+    }
+
+    /// Whether packets went out again and nothing has been acknowledged since.
+    pub const fn is_waiting(&self) -> bool {
+        matches!(self.recovery, Recovery::Probing(_))
+    }
+
+    /// There is a new way to the peer. If nothing got through lately, there is no reason to wait
+    /// as long as the last attempts suggest.
+    pub fn path_changed(&mut self) {
+        if self.is_waiting() {
+            self.rto = INITIAL_RTO;
+            self.update_rto();
         }
     }
 
@@ -486,7 +519,7 @@ impl Stream {
             if !matches!(self.recovery, Recovery::Probing(_)) {
                 self.recovery = Recovery::Probing(now);
                 self.shrunk = 0;
-                self.shrink(oldest, 0.5);
+                self.shrink(oldest, 0.5, now);
             }
             self.stuck = true;
             let probes: Vec<u32> = self.in_flight.keys().copied().take(PROBES).collect();
@@ -511,7 +544,7 @@ impl Stream {
             self.send_again(*seq, now, out);
         }
         if let Some(seq) = missing.last() {
-            self.shrink(*seq, 0.6);
+            self.shrink(*seq, CUBIC.0, now);
         }
         self.refill(now, out);
         if tries == 0 {

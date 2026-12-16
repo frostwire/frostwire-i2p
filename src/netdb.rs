@@ -142,6 +142,11 @@ impl NetDb {
         profile.failed_at = now;
     }
 
+    /// Gives every router another chance. If all of them failed, it was our own connection.
+    pub fn forgive(&mut self) {
+        self.profiles.values_mut().for_each(|profile| profile.failures = 0);
+    }
+
     /// Whether a router should be left alone for now.
     fn resting(&self, hash: &Hash, now: u64) -> bool {
         self.profiles.get(hash).is_some_and(|profile| profile.resting(now))

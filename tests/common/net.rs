@@ -106,6 +106,11 @@ impl Net {
         self.cores[core].1.link_down(router, self.now);
     }
 
+    /// Every tunnel stops working, and nobody is told.
+    pub fn break_tunnels(&mut self) {
+        self.relays.values_mut().for_each(|relay| relay.tunnels.clear());
+    }
+
     /// The routers a core has links to.
     pub fn linked(&self, core: usize) -> Vec<Hash> {
         self.links.iter().filter(|(number, _)| *number == core).map(|(_, router)| *router).collect()

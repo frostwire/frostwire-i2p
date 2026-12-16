@@ -8,3 +8,8 @@ UNRELEASED
     one that named them, and waits for them before it asks farther ones.
   - Fix: streams took delayed packets for lost ones and slowed down for them, and
     one whose acknowledgements stopped arriving stood still.
+  - Fix: when both ends of a stream lost their tunnels, it stood still until the old leases
+    ran out. It now avoids leases that went silent and asks for a newer lease set.
+  - Fix: routers were blamed for what our own broken tunnels swallowed, which could leave
+    nobody to build new ones with.
+  - After a loss, streams speed up again as RFC 9438 (CUBIC) describes.

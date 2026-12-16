@@ -54,8 +54,8 @@ struct Search {
     owner: Option<ClientId>,
     /// Floodfills asked, ever.
     asked: HashSet<Hash>,
-    /// Floodfills that have not answered, and when they were asked.
-    waiting: HashMap<Hash, u64>,
+    /// Floodfills that have not answered, when they were asked, and through whose tunnels.
+    waiting: HashMap<Hash, (u64, Option<ClientId>)>,
     /// Routers that answers named and we did not know, and when we first heard of them.
     named: HashMap<Hash, u64>,
     /// When it started, in milliseconds since the epoch.
@@ -73,6 +73,8 @@ pub(super) struct Lookups {
     lease_sets: HashMap<Hash, LeaseSet>,
     /// When we last explored.
     explored: u64,
+    /// When an answer last came through the tunnels of each owner.
+    heard: HashMap<Option<ClientId>, u64>,
 }
 
 impl Core {
@@ -92,6 +94,11 @@ impl Core {
             return self.tell(waiter, key, Ok(destination));
         }
         self.search(key, LookupKind::LeaseSet, owner, Some(waiter));
+    }
+
+    /// Looks for a newer version of a lease set that we hold and go on using.
+    pub(super) fn refresh_lease_set(&mut self, key: Hash, owner: ClientId) {
+        self.search(key, LookupKind::LeaseSet, Some(owner), None);
     }
 
     /// Tells a waiter how its search ended.
@@ -154,10 +161,12 @@ impl Core {
     fn ask_for(&mut self, key: Hash, floodfill: Hash) -> bool {
         let Some(search) = self.lookups.searches.get(&key) else { return false };
         let (kind, owner, asked) = (search.kind, search.owner, search.asked.clone());
+        // A client whose own tunnels are not ready borrows the router's.
+        let owner = owner.filter(|owner| self.tunnels.has_pair(Some(*owner)));
         let sent = self.ask(floodfill, key, kind, owner, &asked);
         if sent && let Some(search) = self.lookups.searches.get_mut(&key) {
             search.asked.insert(floodfill);
-            search.waiting.insert(floodfill, self.now);
+            search.waiting.insert(floodfill, (self.now, owner));
         }
         sent
     }
@@ -166,13 +175,13 @@ impl Core {
     fn advance_search(&mut self, key: Hash) {
         let now = self.now;
         let Some(search) = self.lookups.searches.get_mut(&key) else { return };
-        let late: Vec<Hash> = search
+        let late: Vec<(Hash, u64, Option<ClientId>)> = search
             .waiting
             .iter()
-            .filter(|(_, since)| now.saturating_sub(**since) > ASK_TIMEOUT)
-            .map(|(floodfill, _)| *floodfill)
+            .filter(|(_, (since, _))| now.saturating_sub(*since) > ASK_TIMEOUT)
+            .map(|(floodfill, (since, owner))| (*floodfill, *since, *owner))
             .collect();
-        for floodfill in &late {
+        for (floodfill, ..) in &late {
             search.waiting.remove(floodfill);
         }
         let parallel = if search.kind == LookupKind::LeaseSet { PARALLEL } else { 1 };
@@ -181,8 +190,12 @@ impl Core {
         let asked = search.asked.clone();
         let over = now.saturating_sub(search.since) > SEARCH_TIMEOUT;
         let idle = search.waiting.is_empty();
-        for floodfill in late {
-            self.netdb.failed(&floodfill, now);
+        for (floodfill, since, owner) in late {
+            // If nothing has come back since, it is our tunnels that are broken. Blaming the
+            // floodfills would leave nobody to ask once there are new ones.
+            if self.heard_since(owner, since) {
+                self.netdb.failed(&floodfill, now);
+            }
         }
         let target = routing_key(&key, now);
         let Some(search) = self.lookups.searches.get(&key) else { return };
@@ -208,8 +221,6 @@ impl Core {
         owner: Option<ClientId>,
         asked: &HashSet<Hash>,
     ) -> bool {
-        // A client whose own tunnels are not ready borrows the router's.
-        let owner = owner.filter(|owner| self.tunnels.has_pair(Some(*owner)));
         let Some((gateway, tunnel)) = self.way_in(owner) else { return false };
         let encrypt = Some(self.expect(TagUse::Lookup));
         let excluded = asked.iter().copied().take(16).collect();
@@ -258,6 +269,7 @@ impl Core {
                 }
             }
             self.lookups.lease_sets.insert(key, set);
+            self.peer_moved(&key);
         }
         self.finish_search(key, &Ok(destination));
     }
@@ -322,6 +334,21 @@ impl Core {
     /// Forgets a lease set that does not work, so that the next use looks for a newer one.
     pub(super) fn forget_lease_set(&mut self, key: &Hash) {
         self.lookups.lease_sets.remove(key);
+    }
+
+    /// An answer came through the tunnels of `owner`.
+    pub(super) fn answer_heard(&mut self, owner: Option<ClientId>) {
+        self.lookups.heard.insert(owner, self.now);
+    }
+
+    /// Whether the tunnels of `owner` have brought an answer since then.
+    pub(super) fn heard_since(&self, owner: Option<ClientId>, since: u64) -> bool {
+        self.lookups.heard.get(&owner).is_some_and(|heard| *heard > since)
+    }
+
+    /// Drops what belongs to a closed client.
+    pub(super) fn forget_owner(&mut self, owner: ClientId) {
+        self.lookups.heard.remove(&Some(owner));
     }
 
     /// Ends all searches.

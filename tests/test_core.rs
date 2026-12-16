@@ -152,6 +152,29 @@ fn test_a_stream_survives_losses_and_the_end_of_its_tunnels() {
     }
 }
 
+/// Seen on the live network: both ends wrote into tunnels that were long gone, because the lease
+/// sets with the new ones travelled the same way.
+#[test]
+fn test_a_stream_survives_when_both_ends_lose_all_tunnels_at_once() {
+    let mut net = Net::new(60, 2, 60);
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let mut stream = connect(&mut net, &alice, bob.keys.public()).unwrap();
+    let mut other = bob.incoming.try_recv().unwrap();
+    net.break_tunnels();
+    write(&mut net, 0, &stream, &[1; 5000]);
+    write(&mut net, 1, &other, &[2; 5000]);
+    // Two failed tests of 20 s each, then new tunnels and lease sets: 92 s. The old leases would
+    // last 600 s, and routers blamed for our own broken tunnels even longer.
+    let start = net.now;
+    let (mut up, mut down) = (Vec::new(), Vec::new());
+    while up.len() < 5000 || down.len() < 5000 {
+        up.extend(read(&mut net, &mut other, 1).0);
+        down.extend(read(&mut net, &mut stream, 1).0);
+        assert!(net.now - start < 120_000, "{} and {} bytes", up.len(), down.len());
+    }
+    assert!(up == [1; 5000] && down == [2; 5000]);
+}
+
 /// Speed is judged by these numbers, so they have to be right.
 #[test]
 fn test_a_trace_tells_what_streams_and_tunnels_do() {

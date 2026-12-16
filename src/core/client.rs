@@ -29,6 +29,10 @@ pub const SEND_BUFFER: usize = 256 * 1024;
 const RECEIVE_BUFFER: usize = 512 * 1024;
 /// The most streams of one destination.
 const MAX_STREAMS: usize = 1024;
+/// Silent leases to remember for each peer; a lease set holds up to 16.
+const MAX_SILENT: usize = 16;
+/// How long to wait before looking again for a newer lease set, in milliseconds.
+const REFRESH_PAUSE: u64 = 20_000;
 /// The most packets that wait for a peer's lease set.
 const MAX_WAITING: usize = 64;
 /// The most peers we remember per destination.
@@ -152,12 +156,50 @@ struct Peer {
     lease: Option<Lease>,
     /// The outbound tunnel in use.
     tunnel: Option<u32>,
+    /// Tunnels of its leases that went silent on us, and when, in milliseconds. Latest last.
+    silent: VecDeque<(u32, u64)>,
+    /// When we last looked for a newer lease set although we had one, in milliseconds.
+    refreshed: u64,
     /// How often the path to it changed.
     switches: u64,
     /// The version of our lease set it got last, how often, and when.
     given: (u32, u32, u64),
     /// When it was last used, in milliseconds.
     used: u64,
+}
+
+impl Peer {
+    /// Leaves a path that seems broken.
+    fn reroute(&mut self, now: u64) {
+        self.tunnel = None;
+        if let Some(lease) = self.lease.take() {
+            self.silent.retain(|(tunnel, _)| *tunnel != lease.tunnel);
+            self.silent.push_back((lease.tunnel, now));
+            if self.silent.len() > MAX_SILENT {
+                self.silent.pop_front();
+            }
+        }
+    }
+
+    /// Whether to look for a newer lease set of a silent peer: if its tunnels died, the set that
+    /// says so cannot reach us through them.
+    fn refresh_due(&mut self, now: u64) -> bool {
+        let due = now.saturating_sub(self.refreshed) >= REFRESH_PAUSE;
+        if due {
+            self.refreshed = now;
+        }
+        due
+    }
+
+    /// Picks one of the leases that never went silent, or else the one that did so longest ago.
+    fn pick(&self, leases: &[&Lease]) -> Option<Lease> {
+        let silent = |lease: &Lease| {
+            self.silent.iter().find(|(tunnel, _)| *tunnel == lease.tunnel).map_or(0, |(_, at)| *at)
+        };
+        let best = leases.iter().map(|lease| silent(lease)).min()?;
+        let best: Vec<_> = leases.iter().filter(|lease| silent(lease) == best).collect();
+        best.get(random_below(best.len().max(1))).map(|lease| ***lease)
+    }
 }
 
 /// A local destination.
@@ -309,6 +351,7 @@ impl Core {
         });
         self.clients.remove(&id);
         self.drop_tunnels(id);
+        self.forget_owner(id);
     }
 
     /// Opens a stream to another destination.
@@ -409,6 +452,12 @@ impl Core {
 
     // ---- Our lease set ----
 
+    /// A newer lease set of a peer arrived: streams that wait for a sign of life try again now.
+    pub(super) fn peer_moved(&mut self, peer: &Hash) {
+        let streams = self.clients.values_mut().flat_map(|client| client.streams.values_mut());
+        streams.filter(|connection| connection.peer == *peer).for_each(|c| c.stream.path_changed());
+    }
+
     /// The inbound tunnels of a destination changed.
     pub(super) fn leases_changed(&mut self, id: ClientId) {
         let now = self.now;
@@ -508,12 +557,20 @@ impl Core {
         let packets = connection.stream.poll(now);
         let peer = connection.peer;
         let over = connection.stream.is_over(now);
-        if std::mem::take(&mut connection.stream.stuck)
-            && let Some(peer) = client.peers.get_mut(&peer)
+        let stuck = std::mem::take(&mut connection.stream.stuck);
+        let silent = connection.stream.is_waiting();
+        if (stuck || silent)
+            && let Some(state) = client.peers.get_mut(&peer)
         {
             // Maybe it is the path: try other tunnels on both ends.
-            peer.lease = None;
-            peer.tunnel = None;
+            if stuck {
+                state.reroute(now);
+            }
+            if silent && state.refresh_due(now) {
+                self.refresh_lease_set(peer, client.id);
+                self.suspect_tunnels(Some(client.id));
+                self.suspect_tunnels(None); // New ones are built through these.
+            }
         }
         if !packets.is_empty() {
             self.send_packets(client, peer, packets);
@@ -557,7 +614,7 @@ impl Core {
         let current = peer.lease.filter(|lease| good(lease) && set.leases.contains(lease));
         let lease = current.or_else(|| {
             let good: Vec<_> = set.leases.iter().filter(|lease| good(lease)).collect();
-            good.get(random_below(good.len().max(1))).map(|lease| **lease)
+            peer.pick(&good)
         });
         let Some(lease) = lease else {
             return self.forget_lease_set(&to); // The next packet looks for a newer one.

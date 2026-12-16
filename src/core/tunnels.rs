@@ -47,6 +47,9 @@ pub(super) struct PoolSettings {
 /// The pool for our own lookups.
 const EXPLORATORY: PoolSettings = PoolSettings { quantity: 2, length: 2 };
 
+/// How long to wait before all routers get another chance once more, in milliseconds.
+const START_OVER_PAUSE: u64 = 15_000;
+
 /// Who owns a tunnel: a local destination, or the router itself.
 type Owner = Option<ClientId>;
 
@@ -128,6 +131,8 @@ pub(super) struct Tunnels {
     tests: HashMap<u32, Test>,
     /// Totals.
     stats: TunnelStats,
+    /// When all routers last got another chance, in milliseconds.
+    started_over: u64,
 }
 
 impl Tunnels {
@@ -206,6 +211,16 @@ impl Core {
                     }
                 }
             }
+        }
+        self.start_over();
+    }
+
+    /// Without tunnels, and with nobody left to build some with, starts over with all routers.
+    fn start_over(&mut self) {
+        let hopeless = !self.ready() && self.tunnels.pending.is_empty() && self.links.values().all(|l| l.up);
+        if hopeless && self.now.saturating_sub(self.tunnels.started_over) >= START_OVER_PAUSE {
+            self.tunnels.started_over = self.now;
+            self.netdb.forgive();
         }
     }
 
@@ -343,6 +358,11 @@ impl Core {
         for id in lost {
             if let Some(pending) = self.tunnels.pending.remove(&id) {
                 self.tunnels.stats.lost += 1;
+                // Builds travel through the router's own tunnels. Those may be what is broken.
+                if self.ready() && !self.heard_since(None, pending.since) {
+                    self.suspect_tunnels(None);
+                    continue;
+                }
                 // Nobody knows which of them it was.
                 for hop in &pending.hops {
                     self.netdb.failed(hop, now);
@@ -362,6 +382,19 @@ impl Core {
             }
         }
         self.start_tests();
+    }
+
+    /// Nothing comes back through an owner's tunnels: test them now, not when their turn comes.
+    pub(super) fn suspect_tunnels(&mut self, owner: Owner) {
+        let due = self.now.saturating_sub(TEST_EVERY);
+        let testing: Vec<u32> =
+            self.tunnels.tests.values().flat_map(|test| [test.tunnels.0, test.tunnels.1]).collect();
+        let Tunnels { inbound, outbound, .. } = &mut self.tunnels;
+        for (id, tunnel) in inbound.iter_mut().chain(outbound.iter_mut()) {
+            if tunnel.owner == owner && !testing.contains(id) {
+                tunnel.tested = tunnel.tested.min(due);
+            }
+        }
     }
 
     /// Sends a message to ourselves through each tunnel that is due.

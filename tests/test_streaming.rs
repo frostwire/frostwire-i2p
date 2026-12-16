@@ -297,7 +297,7 @@ fn test_speed_survives_what_tunnels_do() {
     let stalls = rate(|wire| wire.stalls = Some((20_000, 2_500)));
     let lossy = rate(|wire| wire.loss = 1);
     // The window allows 170. Taking delays for losses once left 32, 16 and 17.
-    assert!(calm.0 > 120 && stalls.0 > 100 && lossy.0 > 60, "{calm:?} {stalls:?} {lossy:?}");
+    assert!(calm.0 > 120 && stalls.0 > 100 && lossy.0 > 95, "{calm:?} {stalls:?} {lossy:?}");
     assert!(calm.1 < 100 && stalls.1 < 120, "{calm:?} {stalls:?}");
 }
 

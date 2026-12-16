@@ -298,6 +298,9 @@ impl Core {
         let tag: Option<[u8; 8]> = data.first_chunk().copied();
         if let Some((key, _, _)) = tag.and_then(|tag| self.tags.remove(&tag)) {
             if let Ok(payload) = open_tagged(&key, data) {
+                if let Via::Tunnel(owner) = via {
+                    self.answer_heard(owner);
+                }
                 self.tagged(payload);
             }
         } else if let Via::Tunnel(Some(client)) = via {
