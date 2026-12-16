@@ -1,0 +1,4 @@
+# The same bytes on every system: tests split text files at "\n".
+* text=auto eol=lf
+*.su3 binary
+fuzz/corpus/** binary

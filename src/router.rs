@@ -258,8 +258,8 @@ impl Router {
     /// ```
     /// use i2p::{Config, Router};
     ///
-    /// // A data directory that cannot be created is an error right away.
-    /// assert!(Router::start(Config::new("/dev/null/i2p")).is_err());
+    /// // A data directory that cannot be created is an error right away. This one is inside a file.
+    /// assert!(Router::start(Config::new("Cargo.toml/i2p")).is_err());
     /// ```
     pub fn start(config: Config) -> Result<Self> {
         Self::start_via(config, |at| at)
