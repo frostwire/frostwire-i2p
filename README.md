@@ -51,7 +51,7 @@ Not ready. Each item needs the evidence named here before it is checked.
 | [ ] | Others can connect to us | Works in tests with real sockets, strangers and crossing links included. Nobody on the live network has dialed us yet: that needs a computer with a public address or a forwarded port. |
 | [ ] | Runs for hours | 1.5 hours: 40 of 40 files, at most 19 MB of memory, recovered from a network outage of 5 minutes. A run of 4 hours is under way. |
 | [ ] | A real swarm: many peers, other people's routers | None. All transfers so far had one peer, on a router of ours. |
-| [ ] | macOS and Windows | macOS: developed and measured on it. Windows: never built. CI runs Linux only; its job for the other two waits for a manual start. |
+| [x] | macOS and Windows | All 80 tests and 41 doc examples pass on both (CI run 49700218029 of `fd96e2e`, 2026-12-15). macOS is also where the live measurements were made; on Windows nothing has run on the live network yet. Pushes test Linux only, so start the CI workflow by hand before a release. |
 
 ## Measured
 
