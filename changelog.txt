@@ -1,4 +1,4 @@
-UNRELEASED
+0.1.3 2026-12-16
 
   - Fix: downloads from Java I2P peers were slow. We reported a packet that was merely late
     as missing again and again, so Java sent it twice and slowed down each time.
