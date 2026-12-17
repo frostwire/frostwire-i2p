@@ -377,6 +377,47 @@ fn test_a_late_packet_is_not_called_missing_three_times() {
     assert!(wire.ends[0].poll(wire.now + 1).is_empty());
 }
 
+/// After a burst of losses nothing new comes, so nothing to acknowledge. Java I2P still waits for
+/// the third report; without it each packet takes a timeout of up to 45 s.
+#[test]
+fn test_a_gap_that_stays_is_reported_until_it_closes() {
+    let mut wire = Wire::new(0);
+    wire.ends[1].write(&data(400_000));
+    while wire.heard[0].len() < 150_000 {
+        wire.step();
+    }
+    let mut packets: Vec<_> = wire
+        .flying
+        .iter()
+        .filter(|(_, to, _)| *to == 0)
+        .map(|(.., raw)| Packet::decode(raw, NOW).unwrap())
+        .collect();
+    packets.sort_by_key(|packet| packet.seq);
+    packets.dedup_by_key(|packet| packet.seq);
+    let lost = packets.remove(1);
+    for packet in packets {
+        wire.ends[0].receive(packet, wire.now);
+    }
+    let mut reports = |seconds: u64| {
+        let mut count = 0;
+        for _ in 0..seconds * 20 {
+            wire.now += 50;
+            let sent = wire.ends[0].poll(wire.now);
+            let answers = sent.iter().map(|raw| Packet::decode(raw, NOW).unwrap());
+            count += answers.filter(|answer| answer.nacks.contains(&lost.seq)).count();
+        }
+        count
+    };
+    // Three soon, and then ever fewer.
+    let (soon, later) = (reports(5), reports(120));
+    assert!((3..8).contains(&soon) && (3..20).contains(&later), "{soon} and {later}");
+    wire.ends[0].receive(lost.clone(), wire.now);
+    wire.now += 500;
+    assert!(wire.ends[0].poll(wire.now).iter().all(|raw| Packet::decode(raw, NOW).unwrap().nacks.is_empty()));
+    wire.now += 30_000;
+    assert!(wire.ends[0].poll(wire.now).is_empty());
+}
+
 #[test]
 fn test_a_dead_way_back_is_left_by_whoever_uses_it() {
     let mut wire = Wire::new(0);

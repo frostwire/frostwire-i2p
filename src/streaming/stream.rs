@@ -34,6 +34,9 @@ const MAX_AHEAD: u32 = 128;
 const CUBIC: (f64, f64) = (0.7, 0.4);
 /// How long an acknowledgement may wait for company, in milliseconds.
 const ACK_DELAY: u64 = 250;
+/// How long nothing has to arrive before we call a packet missing again, in milliseconds, unless half
+/// a round trip is longer. Every time after the third it is twice as long, up to 16 times.
+const REMIND_AFTER: u64 = 1_000;
 /// Packets received after which an acknowledgement does not wait.
 const ACK_EVERY: u32 = 4;
 /// How far beyond the next expected packet we keep early ones.
@@ -137,6 +140,8 @@ pub struct Stream {
     choked: Option<u64>,
     /// Whether it ever told us to stop.
     cramped: bool,
+    /// How often we called a packet missing since the last one arrived.
+    reminders: u32,
     /// The next sequence number we wait for.
     expected: u32,
     /// Packets that came early.
@@ -210,6 +215,7 @@ impl Stream {
             rto: INITIAL_RTO,
             choked: None,
             cramped: false,
+            reminders: 0,
             expected: 0,
             early: BTreeMap::new(),
             ack_at: None,
@@ -316,6 +322,7 @@ impl Stream {
             return heard; // Only an acknowledgement.
         }
         self.unacked += 1;
+        self.reminders = 0;
         let repeated = packet.seq < self.expected || self.early.contains_key(&packet.seq);
         if repeated {
             self.tally.repeated += 1;
@@ -509,7 +516,12 @@ impl Stream {
         }
         self.send_new(now, &mut out);
         let silent = self.open && now.saturating_sub(self.last.0) > KEEPALIVE;
-        if out.is_empty() && self.peer_id != 0 && (silent || self.ack_at.is_some_and(|at| at <= now)) {
+        let remind = self.reminds(now);
+        self.reminders += u32::from(remind);
+        if out.is_empty()
+            && self.peer_id != 0
+            && (silent || remind || self.ack_at.is_some_and(|at| at <= now))
+        {
             // Whatever carries data carries the acknowledgement too; this one stands alone.
             let packet = self.packet(0, 0, Vec::new());
             out.push(packet.encode(None));
@@ -522,6 +534,17 @@ impl Stream {
             }
         }
         out
+    }
+
+    /// Whether it is time to call a packet missing again. Java I2P waits for the third time, and after
+    /// a burst of losses nothing else arrives that we would answer.
+    fn reminds(&self, now: u64) -> bool {
+        if self.early.is_empty() {
+            return false;
+        }
+        let pause = self.rtt.map_or(0, |(mean, _)| whole(mean / 2.0)).max(REMIND_AFTER);
+        let pause = pause << self.reminders.saturating_sub(2).min(4);
+        now.saturating_sub(self.last.0.max(self.last.1)) >= pause
     }
 
     /// Sends lost packets again.
