@@ -1,5 +1,7 @@
 UNRELEASED
 
+  - Fix: downloads from Java I2P peers were slow. We reported a packet that was merely late
+    as missing again and again, so Java sent it twice and slowed down each time.
   - Fix: after a lost packet, streams kept sending more than a Java I2P receiver keeps. It
     dropped the rest, which had to go out again. They now stop in time once it said so.
   - I2P_TRACE also writes how many messages each destination could read, and how many not.

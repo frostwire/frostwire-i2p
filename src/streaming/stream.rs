@@ -59,8 +59,8 @@ struct Sent {
     at: u64,
     /// How often it was sent.
     tries: u32,
-    /// Acknowledgements that said it is missing.
-    nacked: u32,
+    /// Whether an acknowledgement said it is missing.
+    missing: bool,
 }
 
 /// How a stream deals with a silence that was longer than its timeout.
@@ -186,7 +186,7 @@ struct Tally {
 impl Stream {
     /// A stream to or from `peer`.
     fn new(keys: Keys, peer: Destination, inbound: bool, now: u64) -> Self {
-        let syn = Sent { payload: Vec::new(), flags: SYN, at: 0, tries: 0, nacked: 0 };
+        let syn = Sent { payload: Vec::new(), flags: SYN, at: 0, tries: 0, missing: false };
         Self {
             id: random_id(),
             peer_id: 0,
@@ -316,14 +316,19 @@ impl Stream {
             return heard; // Only an acknowledgement.
         }
         self.unacked += 1;
-        if packet.seq < self.expected || self.early.contains_key(&packet.seq) {
+        let repeated = packet.seq < self.expected || self.early.contains_key(&packet.seq);
+        if repeated {
             self.tally.repeated += 1;
             if now.saturating_sub(self.rerouted) >= REROUTE_PAUSE {
                 self.rerouted = now;
                 self.stuck = true;
             }
         }
-        let hurry = packet.seq != self.expected || self.unacked >= ACK_EVERY || packet.has(CLOSE);
+        // Java I2P takes a packet for lost when three acknowledgements call it missing. Tunnels make
+        // packets late, so these are never hurried; the one that says it came is.
+        let next = packet.seq == self.expected;
+        let hurry =
+            repeated || packet.has(CLOSE) || next && (self.unacked >= ACK_EVERY || !self.early.is_empty());
         let due = if hurry { now } else { now + ACK_DELAY };
         self.ack_at = Some(self.ack_at.map_or(due, |at| at.min(due)));
         if packet.seq >= self.expected && packet.seq < self.expected.saturating_add(MAX_EARLY) {
@@ -380,7 +385,7 @@ impl Stream {
         }
         for seq in nacks {
             if let Some(sent) = self.in_flight.get_mut(seq) {
-                sent.nacked += 1;
+                sent.missing = true;
             }
         }
         bytes
@@ -539,13 +544,13 @@ impl Stream {
             self.rto = (self.rto * 2).min(RTO_RANGE.1);
             return;
         }
-        // Tunnels reorder packets: one that others overtook is lost only if it had the time to
-        // arrive and be acknowledged.
-        let patience = self.rtt.map_or(self.rto, |(mean, deviation)| whole(3.0_f64.mul_add(deviation, mean)));
+        // Tunnels reorder packets: one that others overtook is lost only if it had ample time to
+        // arrive and be acknowledged. Peers report seldom, so counting reports would take long.
+        let patience = self.rtt.map_or(self.rto, |(mean, deviation)| whole(6.0_f64.mul_add(deviation, mean)));
         let missing: Vec<u32> = self
             .in_flight
             .iter()
-            .filter(|(_, sent)| sent.nacked >= 3 && now.saturating_sub(sent.at) >= patience)
+            .filter(|(_, sent)| sent.missing && now.saturating_sub(sent.at) >= patience)
             .map(|(seq, _)| *seq)
             .take(MAX_AGAIN)
             .collect();
@@ -586,7 +591,7 @@ impl Stream {
         self.retransmitted += u64::from(sent.tries > 0);
         sent.tries += 1;
         sent.at = now;
-        sent.nacked = 0;
+        sent.missing = false;
         let (flags, payload) = (sent.flags, sent.payload.clone());
         let packet = self.packet(seq, flags, payload);
         out.push(self.encode(&packet));
@@ -620,7 +625,7 @@ impl Stream {
             self.next_seq = self.next_seq.saturating_add(1);
             let packet = self.packet(seq, flags, payload.clone());
             out.push(self.encode(&packet));
-            self.in_flight.insert(seq, Sent { payload, flags, at: now, tries: 1, nacked: 0 });
+            self.in_flight.insert(seq, Sent { payload, flags, at: now, tries: 1, missing: false });
         }
     }
 

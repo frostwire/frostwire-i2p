@@ -330,17 +330,51 @@ fn test_speed_survives_what_tunnels_do() {
 /// and tells us to stop. After that we have to know better.
 #[test]
 fn test_a_lost_packet_does_not_let_us_flood_the_receiver() {
-    let mut wire = Wire::new(1);
-    wire.keeps = Some(130);
     let down = data(4_000_000);
-    wire.ends[1].write(&down);
-    wire.ends[1].close(wire.now);
-    wire.ends[0].close(wire.now);
-    wire.finish();
-    assert!(wire.heard[0] == down);
-    // Without the limit it dropped 272.
-    let dropped = wire.needs.2;
-    assert!((1..60).contains(&dropped), "{dropped} packets dropped");
+    let mut dropped = 0;
+    for part in [1, 3, 5, 7, 9] {
+        let mut wire = Wire::new(1);
+        wire.seed /= part;
+        wire.keeps = Some(130);
+        wire.ends[1].write(&down);
+        wire.ends[1].close(wire.now);
+        wire.ends[0].close(wire.now);
+        wire.finish();
+        assert!(wire.heard[0] == down);
+        dropped += wire.needs.2;
+    }
+    // Of 12,000 packets. It was 981 before we knew better.
+    assert!((1..300).contains(&dropped), "{dropped} packets dropped");
+}
+
+/// Java I2P takes a packet for lost, and halves its speed, once three acknowledgements call it
+/// missing. Tunnels make some packets half a second late, which is no loss.
+#[test]
+fn test_a_late_packet_is_not_called_missing_three_times() {
+    let mut wire = Wire::new(0);
+    wire.ends[1].write(&data(400_000));
+    while wire.heard[0].len() < 150_000 {
+        wire.step();
+    }
+    // From here on the packets arrive 20 ms apart, and the second one after the others.
+    let mut packets: Vec<_> = wire.flying.iter().filter(|(_, to, _)| *to == 0).collect();
+    packets.sort_by_key(|(at, ..)| *at);
+    let mut packets: Vec<_> = packets.iter().map(|(.., raw)| Packet::decode(raw, NOW).unwrap()).collect();
+    packets.sort_by_key(|packet| packet.seq);
+    packets.dedup_by_key(|packet| packet.seq);
+    assert!(packets.len() >= 25, "{}", packets.len());
+    let late = packets.remove(1);
+    let (seq, mut called_missing) = (late.seq, 0);
+    for packet in packets.into_iter().take(24).chain([late]) {
+        wire.now += 20;
+        wire.ends[0].receive(packet, wire.now);
+        let sent = wire.ends[0].poll(wire.now);
+        let answers = sent.iter().map(|raw| Packet::decode(raw, NOW).unwrap());
+        called_missing += answers.filter(|answer| answer.nacks.contains(&seq)).count();
+    }
+    assert!((1..3).contains(&called_missing), "{called_missing} times");
+    // Once it is there, we say so at once.
+    assert!(wire.ends[0].poll(wire.now + 1).is_empty());
 }
 
 #[test]
