@@ -1,4 +1,4 @@
-Unreleased
+0.1.4 2026-12-18
 
   - The router now carries traffic for others, as the Java router does and as the I2P
     project asks of routers that are embedded in other programs: it is a hop of other
