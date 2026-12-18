@@ -20,7 +20,7 @@ const PACE: Duration = Duration::from_secs(10);
 /// One line for people.
 fn describe(s: &Status) -> String {
     format!(
-        "{:>6} s {:?} ready={} links={} ssu2={} accepted={} routers={} tunnels={}/{} built={}/{} tests={}/{} destinations={} streams={} received={} sent={} public={} transit={} ({} accepted, {} refused, {} bytes) {}",
+        "{:>6} s {:?} ready={} links={} ssu2={} accepted={} routers={} tunnels={}/{} built={}/{} tests={}/{} destinations={} streams={} received={} sent={} public={} udp={} transit={} ({} accepted, {} refused, {} bytes) {}",
         s.uptime.as_secs(),
         s.state,
         s.tunnels_ready,
@@ -39,6 +39,7 @@ fn describe(s: &Status) -> String {
         s.bytes_received,
         s.bytes_sent,
         s.public_address.map_or_else(|| "none".to_owned(), |at| at.to_string()),
+        s.udp_reachability.map_or_else(|| "untested".to_owned(), |reach| format!("{reach:?}")),
         s.transit_tunnels,
         s.transit_accepted,
         s.transit_refused,
