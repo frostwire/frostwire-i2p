@@ -46,6 +46,8 @@ const MAX_INCOMING: usize = 60;
 const LINK_IDLE: u64 = 240_000;
 /// How often we publish our own router info, in milliseconds.
 const PUBLISH_EVERY: u64 = 30 * 60_000;
+/// Coalesce changes to addresses and relay tags rather than flooding every change.
+const PUBLISH_CHANGED: u64 = 60_000;
 
 /// What the driver must do.
 #[derive(Debug)]
@@ -146,6 +148,8 @@ pub struct Core {
     actions: Vec<Action>,
     /// When we last published our router info.
     published: u64,
+    /// The addresses or capabilities changed since publication.
+    info_changed: bool,
     /// When the last housekeeping was.
     housekeeping: u64,
     /// The router whose message is being handled, if it came over a link.
@@ -170,6 +174,7 @@ impl Core {
             next_client: 1,
             actions: Vec::new(),
             published: 0,
+            info_changed: false,
             housekeeping: 0,
             sender: None,
         }
@@ -197,8 +202,8 @@ impl Core {
 
     /// Replaces our own router info. It is published soon if it says something new about us.
     pub fn set_info(&mut self, info: RouterInfo) {
-        if info.caps() != self.info.caps() {
-            self.published = 0;
+        if info.caps() != self.info.caps() || info.addresses() != self.info.addresses() {
+            self.info_changed = true;
         }
         self.info = info;
     }
@@ -489,12 +494,14 @@ impl Core {
 
     /// Publishes our router info, through a tunnel so that the floodfill learns nothing else.
     fn publish(&mut self) {
-        if self.now.saturating_sub(self.published) < PUBLISH_EVERY || !self.ready() {
+        let interval = if self.info_changed { PUBLISH_CHANGED } else { PUBLISH_EVERY };
+        if self.now.saturating_sub(self.published) < interval || !self.ready() {
             return;
         }
         let near = self.netdb.closest_floodfills(&self.us(), 2, &HashSet::new(), self.now);
         let Ok(store) = Store::router(&self.info, None) else { return };
         self.published = self.now;
+        self.info_changed = false;
         for floodfill in near {
             let message = self.message(Body::Store(store.clone()));
             self.send_to_floodfill(None, floodfill, message);

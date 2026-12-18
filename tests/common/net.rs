@@ -22,7 +22,7 @@ pub struct Relay {
     pub keys: Keys,
     pub info: RouterInfo,
     tunnels: HashMap<u32, (Joined, Assembler)>,
-    stored: HashMap<Hash, Entry>,
+    pub stored: HashMap<Hash, Entry>,
     /// Routers it has named in answers, whose router infos it therefore has.
     named: HashSet<Hash>,
     /// Answers builds with this code.

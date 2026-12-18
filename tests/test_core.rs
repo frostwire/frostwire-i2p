@@ -93,6 +93,44 @@ fn read(net: &mut Net, stream: &mut StreamHandle, seconds: u64) -> (Vec<u8>, boo
 }
 
 #[test]
+fn test_changed_introducers_reach_floodfills_even_when_caps_stay_the_same() {
+    use i2p::core::Core;
+    use i2p::data::{Address, Mapping, RouterInfo};
+    use i2p::i2np::unpack_router;
+    use i2p::netdb::NetDb;
+    let mut net = Net::new(60, 0, 0);
+    let keys = Keys::router();
+    let describe = |tag: &str, now| {
+        let options = Mapping::of(&[("caps", "MU"), ("netId", "2"), ("router.version", "0.9.71")]);
+        let address = Address {
+            cost: 11,
+            style: "SSU2".to_owned(),
+            options: Mapping::of(&[("itag0", tag), ("caps", "4"), ("v", "2")]),
+        };
+        RouterInfo::create(&keys, now, &[address], &options).unwrap()
+    };
+    let info = describe("123", net.now);
+    let hash = info.hash();
+    let mut db = NetDb::new(hash);
+    for relay in net.relays.values() {
+        db.add(relay.info.clone(), net.now);
+    }
+    net.cores.push((hash, Core::new(keys.clone(), info, db, net.now)));
+    let stored = |net: &Net, expected: &str| {
+        net.relays.values().any(|relay| {
+            let Some(Entry::Router(raw)) = relay.stored.get(&hash) else { return false };
+            let info = unpack_router(raw).unwrap();
+            info.addresses()[0].options.get("itag0") == Some(expected)
+        })
+    };
+    assert!(net.run(60, |net| stored(net, "123")));
+    net.cores[0].1.set_info(describe("456", net.now));
+    assert!(!net.run(15, |net| stored(net, "456")));
+    net.cores[0].1.set_info(describe("789", net.now));
+    assert!(net.run(75, |net| stored(net, "789")));
+}
+
+#[test]
 fn test_a_router_builds_tunnels_tests_them_and_learns_the_network() {
     let mut net = Net::new(80, 1, 40);
     assert!(net.run(20, |net| net.cores[0].1.ready()), "no tunnels");

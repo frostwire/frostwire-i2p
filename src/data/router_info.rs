@@ -17,7 +17,7 @@ const MAX_ADDRESSES: u8 = 32;
 
 /// One transport address of a router.
 #[doc(hidden)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Address {
     /// Lower is preferred.
     pub cost: u8,
