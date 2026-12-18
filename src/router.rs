@@ -4,7 +4,7 @@
 //! The embeddable router: its settings, its status, and the threads that drive it.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,15 +24,26 @@ use crate::i2np::{Message, seconds};
 use crate::netdb::NetDb;
 use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
+use crate::upnp::{self, Gateway};
 
 /// The protocol version we claim, because we behave like it.
 const ROUTER_VERSION: &str = "0.9.71";
-/// What we are: a slow router (L) that takes no part in others' tunnels (G).
-const CAPS: &str = "LG";
-/// The same behind a firewall (U).
-const CAPS_FIREWALLED: &str = "LUG";
-/// The same after somebody has reached us (R).
-const CAPS_REACHABLE: &str = "LRG";
+/// The share of bandwidth for others unless set, in KiB/s: bandwidth class M.
+const DEFAULT_SHARE: u32 = 64;
+/// The ports we choose from for links, as the Java router does.
+const PORTS: (u16, u16) = (9111, 30777);
+/// The file in the data directory that keeps the port we chose.
+const PORT_FILE: &str = "router.port";
+/// How long the gateway keeps a port open for us, in seconds; we ask again well before.
+const MAPPING_LEASE: u32 = 3600;
+/// How often we ask the gateway again.
+const MAPPING_RENEW: Duration = Duration::from_mins(20);
+/// How long the gateway may take to close the port when we stop.
+const UNMAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// An address in a range that is never routed (TEST-NET-2). A UDP socket "connected" to it tells
+/// which of our addresses faces the internet, and nothing is sent.
+const ROUTE_PROBE: SocketAddr =
+    SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 9));
 /// Dialers whose handshake may be under way at the same time, in all and from one address.
 const MAX_GREETING: (usize, usize) = (64, 4);
 /// How long two routers may have taken to dial each other at once.
@@ -75,19 +86,46 @@ pub struct Config {
     pub sam: Option<SocketAddr>,
     /// Whether to ask reseed hosts for routers when too few are known.
     pub reseed: bool,
-    /// Where to accept links from other routers, and the public address that leads there. `None`
-    /// is for routers behind a firewall.
+    /// Where to accept links from other routers, and the public address that leads there, if you
+    /// know them. `None` leaves it to [`Config::listen`], [`Config::port`] and [`Config::upnp`].
     pub incoming: Option<(SocketAddr, SocketAddr)>,
+    /// Whether to accept links from other routers. On unless [`Config::listen`] turns it off.
+    pub listen: bool,
+    /// The port for those links. 0 picks one between 9111 and 30777 once, and keeps it in the data
+    /// directory.
+    pub port: u16,
+    /// Whether to find out the public address on our own: on a network interface, or by asking the
+    /// gateway to forward the port with UPnP.
+    pub upnp: bool,
+    /// KiB/s that tunnels of other routers may use through this one. Below 12 the router takes part
+    /// in none.
+    pub share: u32,
+    /// Where UPnP searches go; the SSDP multicast address unless a test says otherwise.
+    #[doc(hidden)]
+    pub ssdp: SocketAddr,
 }
 
 impl Config {
-    /// Default settings: no SAM bridge, reseeding when needed.
+    /// Default settings: no SAM bridge, reseeding when needed, links from others accepted on a port
+    /// of our choice that UPnP opens at the gateway, and 64 KiB/s for other routers' tunnels.
     ///
     /// ```
-    /// assert!(i2p::Config::new("i2p-data").reseed);
+    /// let config = i2p::Config::new("i2p-data");
+    /// assert!(config.reseed && config.listen && config.upnp);
+    /// assert_eq!((config.port, config.share), (0, 64));
     /// ```
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        Self { data_dir: data_dir.into(), sam: None, reseed: true, incoming: None }
+        Self {
+            data_dir: data_dir.into(),
+            sam: None,
+            reseed: true,
+            incoming: None,
+            listen: true,
+            port: 0,
+            upnp: true,
+            share: DEFAULT_SHARE,
+            ssdp: upnp::SSDP,
+        }
     }
 
     /// Turns on the SAM bridge at an address. Port 0 picks a free one; see [`Router::sam_address`].
@@ -122,6 +160,68 @@ impl Config {
     #[must_use]
     pub const fn incoming(mut self, listen: SocketAddr, public: SocketAddr) -> Self {
         self.incoming = Some((listen, public));
+        self
+    }
+
+    /// Turns accepting links from other routers on or off. Off, the router dials every link itself
+    /// and tells the network that it cannot be dialed.
+    ///
+    /// The router starts to listen once it has met other routers, on [`Config::port`], and with
+    /// [`Config::upnp`] finds out the public address that leads there. Others can then reach it
+    /// without waiting for it to call, which the network needs from routers that carry traffic.
+    ///
+    /// ```
+    /// assert!(!i2p::Config::new("i2p-data").listen(false).listen);
+    /// ```
+    #[must_use]
+    pub const fn listen(mut self, on: bool) -> Self {
+        self.listen = on;
+        self
+    }
+
+    /// Sets the port for links from other routers. Forward it at your firewall if UPnP cannot.
+    ///
+    /// ```
+    /// assert_eq!(i2p::Config::new("i2p-data").port(9111).port, 9111);
+    /// ```
+    #[must_use]
+    pub const fn port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// Turns finding the public address on or off. On, a computer with a public address of its own
+    /// publishes that; behind a home gateway the router asks it with UPnP to forward the port, and
+    /// to stop again when the router stops. Without either, nobody can dial us: the router still
+    /// works, and others reach it over links it opened.
+    ///
+    /// ```
+    /// assert!(!i2p::Config::new("i2p-data").upnp(false).upnp);
+    /// ```
+    #[must_use]
+    pub const fn upnp(mut self, on: bool) -> Self {
+        self.upnp = on;
+        self
+    }
+
+    /// Sets the KiB/s that other routers' tunnels may use through this one, each way. The network
+    /// lives on such shares, and your own traffic hides among theirs. Below 12 the router takes
+    /// part in no tunnel of others, and says so.
+    ///
+    /// ```
+    /// assert_eq!(i2p::Config::new("i2p-data").share(128).share, 128);
+    /// ```
+    #[must_use]
+    pub const fn share(mut self, kib_per_second: u32) -> Self {
+        self.share = kib_per_second;
+        self
+    }
+
+    /// Sends UPnP searches somewhere else, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn ssdp(mut self, at: SocketAddr) -> Self {
+        self.ssdp = at;
         self
     }
 
@@ -172,8 +272,18 @@ pub struct Status {
     pub tunnels_ready: bool,
     /// Open links to other routers.
     pub peers: usize,
-    /// Links that other routers opened since the start; see [`Config::incoming`].
+    /// Links that other routers opened since the start; see [`Config::listen`].
     pub links_accepted: u64,
+    /// The address others dial to reach us, once known; see [`Config::upnp`].
+    pub public_address: Option<SocketAddr>,
+    /// Tunnels of other routers that this one is a hop of now; see [`Config::share`].
+    pub transit_tunnels: usize,
+    /// Requests to be a hop that the router accepted since the start.
+    pub transit_accepted: u64,
+    /// Those that it refused: too busy, or not ready.
+    pub transit_refused: u64,
+    /// Bytes of other routers' traffic passed on since the start.
+    pub transit_bytes: u64,
     /// Routers in the NetDB.
     pub known_routers: usize,
     /// Floodfills among them.
@@ -383,6 +493,29 @@ impl Router {
         self.shut_down();
     }
 
+    /// Stops the router after the tunnels of others that pass through it have ended, or after
+    /// `patience`, whichever comes first. It takes no new ones meanwhile. Tunnels last ten minutes,
+    /// so this can take that long; the routers that use them lose nothing.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use i2p::{Config, Router};
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("i2p-doc-graceful-{}", std::process::id()));
+    /// let router = Router::start(Config::new(&dir).reseed(false))?;
+    /// router.stop_gracefully(Duration::from_mins(11)); // Returns at once: nobody passes through.
+    /// # std::fs::remove_dir_all(dir)?;
+    /// # Ok::<(), i2p::Error>(())
+    /// ```
+    pub fn stop_gracefully(mut self, patience: Duration) {
+        self.handle.drain();
+        let deadline = Instant::now() + patience;
+        while self.status().transit_tunnels > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        self.shut_down();
+    }
+
     /// Does the work of [`Router::stop`], once.
     fn shut_down(&mut self) {
         let Some(runtime) = self.runtime.take() else { return };
@@ -429,6 +562,10 @@ enum Event {
     Accepted(Box<(RouterInfo, LinkReader, LinkWriter)>),
     /// Reseeding ended.
     Reseeded(Result<Vec<RouterInfo>>),
+    /// Others can dial us at this address; through this gateway, if it forwards the port.
+    Reachable(SocketAddr, Option<Gateway>),
+    /// The gateway would not forward the port, or no longer does; nobody can dial us now.
+    Unmapped(String),
 }
 
 /// The driver's side of a link.
@@ -478,6 +615,14 @@ struct Driver {
     reseeded: Option<Instant>,
     /// When the NetDB was last saved.
     saved: Instant,
+    /// Where others dial us, once known.
+    public: Option<SocketAddr>,
+    /// The task that answers dialers.
+    listener: Option<AbortHandle>,
+    /// The task that finds the public address and keeps the port open at the gateway.
+    reaching: Option<AbortHandle>,
+    /// The gateway that forwards our port, and the port.
+    mapping: Option<(Gateway, u16)>,
 }
 
 impl Driver {
@@ -488,10 +633,11 @@ impl Driver {
         let mut iv = [0; 16];
         iv.copy_from_slice(&hkdf1(&transport.secret(), b"NTCP2 published IV", "")[..16]);
         let public = config.incoming.map(|(_, public)| public);
-        let info = describe(&keys, &transport, public, &iv, false)?;
+        let info = describe(&keys, &transport, public, &iv, false, config.share)?;
         let mut netdb = NetDb::new(info.hash());
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
-        let core = Core::new(keys.clone(), info.clone(), netdb, now_ms());
+        let mut core = Core::new(keys.clone(), info.clone(), netdb, now_ms());
+        core.set_share(config.share);
         Ok(Self {
             route,
             config,
@@ -508,14 +654,18 @@ impl Driver {
             started: Instant::now(),
             reseeded: None,
             saved: Instant::now(),
+            public,
+            listener: None,
+            reaching: None,
+            mapping: None,
         })
     }
 
     /// Runs until told to stop.
     async fn run(mut self, mut commands: mpsc::Receiver<Command>, listener: Option<TcpListener>) {
         let (events, mut incoming) = mpsc::channel(EVENT_QUEUE);
-        let listening =
-            listener.map(|listener| tokio::spawn(listen(listener, self.door.clone(), events.clone())));
+        self.listener = listener
+            .map(|listener| tokio::spawn(listen(listener, self.door.clone(), events.clone())).abort_handle());
         let mut slow = tokio::time::interval(Duration::from_secs(1));
         loop {
             let pace = Duration::from_millis(if self.core.busy() { 50 } else { 1000 });
@@ -532,8 +682,11 @@ impl Driver {
             self.core.tick(now_ms());
             self.act(&events);
         }
-        if let Some(listening) = listening {
-            listening.abort();
+        for task in [self.listener.take(), self.reaching.take()].into_iter().flatten() {
+            task.abort();
+        }
+        if let Some((gateway, port)) = self.mapping.take() {
+            let _ = tokio::time::timeout(UNMAP_TIMEOUT, upnp::delete_mapping(&gateway, port)).await;
         }
         self.core.stop();
         self.act(&events);
@@ -578,6 +731,20 @@ impl Driver {
             }
             Event::Reseeded(Err(error)) => {
                 self.shared.update(|status| status.last_error = Some(format!("reseeding failed: {error}")));
+            }
+            Event::Reachable(at, gateway) => {
+                self.mapping = gateway.map(|gateway| (gateway, at.port()));
+                if self.public != Some(at) {
+                    self.public = Some(at);
+                    self.renew();
+                }
+            }
+            Event::Unmapped(error) => {
+                self.shared.update(|status| status.last_error = Some(error));
+                if self.mapping.take().is_some() {
+                    self.public = None;
+                    self.renew();
+                }
             }
         }
     }
@@ -672,8 +839,8 @@ impl Driver {
     /// Signs a new router info.
     fn renew(&mut self) {
         self.renewed = Instant::now();
-        let public = self.config.incoming.map(|(_, public)| public);
-        if let Ok(info) = describe(&self.keys, &self.door.keys, public, &self.door.iv, self.accepted > 0) {
+        let (public, reached, share) = (self.public, self.accepted > 0, self.config.share);
+        if let Ok(info) = describe(&self.keys, &self.door.keys, public, &self.door.iv, reached, share) {
             self.core.set_info(info.clone());
             self.info = info;
         }
@@ -683,7 +850,10 @@ impl Driver {
     fn housekeeping(&mut self, events: &mpsc::Sender<Event>) {
         let counters = self.core.counters();
         let ready = self.core.ready();
-        let (uptime, accepted) = (self.started.elapsed(), self.accepted);
+        let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.public);
+        if counters.links > 0 {
+            self.start_listening(events);
+        }
         self.shared.update(|status| {
             if status.state == State::Starting && counters.links > 0 {
                 status.state = State::Started;
@@ -691,6 +861,11 @@ impl Driver {
             status.tunnels_ready = ready;
             status.peers = counters.links;
             status.links_accepted = accepted;
+            status.public_address = public;
+            status.transit_tunnels = counters.transit.tunnels;
+            status.transit_accepted = counters.transit.accepted;
+            status.transit_refused = counters.transit.refused;
+            status.transit_bytes = counters.transit.bytes;
             status.known_routers = counters.routers;
             status.floodfills = counters.floodfills;
             status.inbound_tunnels = counters.tunnels.inbound;
@@ -719,6 +894,27 @@ impl Driver {
         }
         if self.saved.elapsed() > SAVE_EVERY {
             self.save();
+        }
+    }
+
+    /// Once the router has met others: listens for links on our port, and starts finding the
+    /// public address that leads there. Nothing to do with [`Config::incoming`], which listens
+    /// from the start, or without [`Config::listen`].
+    fn start_listening(&mut self, events: &mpsc::Sender<Event>) {
+        if self.listener.is_some() || !self.config.listen || self.config.incoming.is_some() {
+            return;
+        }
+        let Some(listener) = bind_port(&self.config) else {
+            self.shared.update(|status| status.last_error = Some("no port to accept links on".into()));
+            self.config.listen = false;
+            return;
+        };
+        let Ok(port) = listener.local_addr().map(|at| at.port()) else { return };
+        let task = tokio::spawn(listen(listener, self.door.clone(), events.clone()));
+        self.listener = Some(task.abort_handle());
+        if self.config.upnp {
+            let (ssdp, events) = (self.config.ssdp, events.clone());
+            self.reaching = Some(tokio::spawn(reach(port, ssdp, events)).abort_handle());
         }
     }
 
@@ -785,6 +981,84 @@ async fn run_link(
     }
 }
 
+/// Binds the port for links from others: the one configured, else the one kept in the data
+/// directory, else a new one, which is kept there.
+fn bind_port(config: &Config) -> Option<TcpListener> {
+    let bind = |port: u16| {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).ok()?;
+        listener.set_nonblocking(true).ok()?;
+        TcpListener::from_std(listener).ok()
+    };
+    if config.port != 0 {
+        return bind(config.port);
+    }
+    let file = config.data_dir.join(PORT_FILE);
+    let kept = std::fs::read_to_string(&file).ok().and_then(|text| text.trim().parse::<u16>().ok());
+    if let Some(listener) = kept.filter(|port| *port != 0).and_then(bind) {
+        return Some(listener);
+    }
+    // Taken by another program, or never chosen: choose again, a few times.
+    for _ in 0..8 {
+        let span = usize::from(PORTS.1 - PORTS.0) + 1;
+        let port = PORTS.0 + u16::try_from(crate::crypto::random_below(span)).unwrap_or(0);
+        if let Some(listener) = bind(port) {
+            let _ = std::fs::write(&file, format!("{port}\n"));
+            return Some(listener);
+        }
+    }
+    None
+}
+
+/// Finds the address that others can dial to reach `port`, and tells the driver: our own if it is
+/// public, else the gateway's, whose port it keeps open for as long as the router runs. Each
+/// renewal asks the gateway's address again, which a provider may change.
+async fn reach(port: u16, ssdp: SocketAddr, events: mpsc::Sender<Event>) {
+    if let Some(ip) = route_address().filter(|ip| crate::data::is_public(*ip)) {
+        let _ = events.send(Event::Reachable(SocketAddr::new(ip, port), None)).await;
+        return;
+    }
+    // No gateway that speaks UPnP: others reach us over links that we open.
+    let Some(gateway) = upnp::find_gateway(ssdp).await else { return };
+    let mut lease = MAPPING_LEASE;
+    loop {
+        let external = match upnp::external_address(&gateway).await {
+            Ok(ip) => ip,
+            Err(error) => {
+                let _ = events.send(Event::Unmapped(format!("UPnP: {error}"))).await;
+                return;
+            }
+        };
+        // A gateway behind another one (a provider's NAT, say) has no public address to give.
+        if !crate::data::is_public(IpAddr::V4(external)) {
+            let _ = events.send(Event::Unmapped("UPnP: the gateway has no public address".into())).await;
+            return;
+        }
+        match upnp::add_mapping(&gateway, port, lease).await {
+            Ok(()) => {
+                let at = SocketAddr::new(IpAddr::V4(external), port);
+                let _ = events.send(Event::Reachable(at, Some(gateway.clone()))).await;
+            }
+            Err(error) if lease != 0 && upnp::only_permanent(&error) => {
+                lease = 0;
+                continue;
+            }
+            Err(error) => {
+                let _ = events.send(Event::Unmapped(format!("UPnP: {error}"))).await;
+                return;
+            }
+        }
+        // A mapping without end needs no renewal, but the address may still change.
+        tokio::time::sleep(MAPPING_RENEW).await;
+    }
+}
+
+/// Our address on the way to the internet. Finding it sends nothing.
+fn route_address() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(ROUTE_PROBE).ok()?;
+    socket.local_addr().ok().map(|at| at.ip())
+}
+
 /// Answers routers that dial us, a few at a time.
 async fn listen(listener: TcpListener, door: Arc<Door>, events: mpsc::Sender<Event>) {
     let mut greeting: JoinSet<IpAddr> = JoinSet::new();
@@ -833,20 +1107,39 @@ fn can_be_dialed(at: SocketAddr) -> bool {
     at.is_ipv4() && at.port() != 0 && crate::data::is_public(at.ip())
 }
 
-/// Signs a router info that says what we are: where to dial us, and whether that has worked.
+/// What we tell the network about us: the bandwidth class of our share; `U` if nobody can dial
+/// us, `R` once somebody has; and `G` if we take part in no tunnel of others.
+pub(crate) fn caps(share: u32, public: bool, reached: bool) -> String {
+    let class = match share {
+        0..12 => 'K',
+        12..=48 => 'L',
+        49..=64 => 'M',
+        65..=128 => 'N',
+        129..=256 => 'O',
+        257..=2000 => 'P',
+        _ => 'X',
+    };
+    let reach = match (public, reached) {
+        (false, _) => "U",
+        (true, true) => "R",
+        (true, false) => "",
+    };
+    let rejecting = if u64::from(share) * 1024 < crate::core::MIN_SHARE { "G" } else { "" };
+    format!("{class}{reach}{rejecting}")
+}
+
+/// Signs a router info that says what we are: where to dial us, whether that has worked, and what
+/// we share.
 fn describe(
     keys: &Keys,
     transport: &KeyPair,
     public: Option<SocketAddr>,
     iv: &[u8; 16],
     reached: bool,
+    share: u32,
 ) -> Result<RouterInfo> {
-    let caps = match public {
-        None => CAPS_FIREWALLED,
-        Some(_) if reached => CAPS_REACHABLE,
-        Some(_) => CAPS,
-    };
-    let options = Mapping::of(&[("caps", caps), ("netId", "2"), ("router.version", ROUTER_VERSION)]);
+    let caps = caps(share, public.is_some(), reached);
+    let options = Mapping::of(&[("caps", &*caps), ("netId", "2"), ("router.version", ROUTER_VERSION)]);
     let key = base64_encode(transport.public());
     let address = if let Some(at) = public {
         let (host, port, iv) = (at.ip().to_string(), at.port().to_string(), base64_encode(iv));

@@ -1,3 +1,16 @@
+Unreleased
+
+  - The router now carries traffic for others, as the Java router does and as the I2P
+    project asks of routers that are embedded in other programs: it is a hop of other
+    routers' tunnels (middle, inbound gateway, outbound endpoint) within Config::share,
+    64 KiB/s each way unless set, and publishes the matching bandwidth class. 0 turns it off.
+  - Other routers can dial us by default. Once in contact, the router listens on a port it
+    keeps in the data directory, publishes its own address if that is public, and otherwise
+    asks the home gateway with UPnP to forward the port, closing it again when it stops.
+    Config::listen, Config::port and Config::upnp change this.
+  - Router::stop_gracefully waits for the tunnels of others to end before stopping.
+  - Status tells the public address and the traffic carried for others.
+
 0.1.3 2026-12-16
 
   - Fix: downloads from Java I2P peers were slow. We reported a packet that was merely late

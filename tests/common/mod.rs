@@ -5,6 +5,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 pub mod bob;
+pub mod igd;
 pub mod net;
 
 use i2p::crypto::{KeyPair, Noise, chacha20_xor, open, seal};

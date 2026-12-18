@@ -14,9 +14,10 @@
 //! 4. [Watching the router](#watching-the-router)
 //! 5. [Stopping](#stopping)
 //! 6. [Carrying traffic through SAM](#carrying-traffic-through-sam)
-//! 7. [Settings](#settings)
-//! 8. [Troubleshooting](#troubleshooting)
-//! 9. [Limits](#limits)
+//! 7. [Traffic for others](#traffic-for-others)
+//! 8. [Settings](#settings)
+//! 9. [Troubleshooting](#troubleshooting)
+//! 10. [Limits](#limits)
 //!
 //! # What I2P is
 //!
@@ -222,21 +223,57 @@
 //! cargo run --release --example router -- i2p-data 127.0.0.1:7656
 //! ```
 //!
-//! # Settings
+//! # Traffic for others
 //!
-//! [`Config`] has four:
+//! I2P lives on its users: every tunnel runs through other people's routers. This router does its
+//! part, as the Java router does unless told otherwise. Once it has tunnels of its own, it agrees to
+//! be a hop of other routers' tunnels, within the bandwidth that [`Config::share`] grants: 64 KiB/s
+//! each way unless you choose. Your own traffic then hides among theirs. The traffic is encrypted
+//! for others; this router can read none of it.
+//!
+//! To be useful, a router must also be reachable. Once it has met others, it listens on a port of its
+//! own ([`Config::listen`], [`Config::port`]) and finds out where others can dial it
+//! ([`Config::upnp`]): at its own address if that is public, or at the home gateway's, which it asks
+//! with UPnP to forward the port, and to stop again when the router stops. Behind a gateway without
+//! UPnP, or behind a provider's NAT, nobody can dial it, and it says so; forward the port by hand
+//! and give it to [`Config::incoming`] in that case.
+//!
+//! [`Status::public_address`] says where others dial, [`Status::transit_tunnels`] and
+//! [`Status::transit_bytes`] what the router carries. Tunnels last ten minutes, and those that run
+//! through a router break when it stops. [`Router::stop_gracefully`] lets them end first:
+//!
+//! ```
+//! use std::time::Duration;
+//! use i2p::{Config, Router};
+//!
+//! # let dir = std::env::temp_dir().join(format!("i2p-guide-share-{}", std::process::id()));
+//! // A fast line can give more; 0 takes part in no tunnel of others, and tells the network so.
+//! let router = Router::start(Config::new(&dir).reseed(false).share(256))?;
+//! let status = router.status();
+//! println!("carrying {} tunnels, {} bytes so far", status.transit_tunnels, status.transit_bytes);
+//! router.stop_gracefully(Duration::from_mins(11));
+//! # std::fs::remove_dir_all(dir)?;
+//! # Ok::<(), i2p::Error>(())
+//! ```
+//!
+//! # Settings
 //!
 //! | Setting | Default | Meaning |
 //! |---|---|---|
 //! | [`Config::data_dir`] | none, you choose | Where the files below live. Give each running router its own. |
 //! | [`Config::sam`] | off | Address of the SAM bridge. Loopback only: SAM has no passwords, so every program on the computer may use it. |
-//! | [`Config::incoming`] | off | Where to accept links from other routers, and the public address that leads there. The router opens no port at your gateway. |
 //! | [`Config::reseed`] | on | Whether to fetch routers over HTTPS when fewer than 40 are known. |
+//! | [`Config::share`] | 64 KiB/s | Bandwidth for other routers' tunnels. Below 12, none. |
+//! | [`Config::listen`] | on | Whether others may dial us. |
+//! | [`Config::port`] | chosen once | The port for that, between 9111 and 30777 unless you choose. |
+//! | [`Config::upnp`] | on | Whether to find out the public address, and open the port at the gateway with UPnP. |
+//! | [`Config::incoming`] | off | Where to listen and the public address that leads there, when you know both; replaces the three above. |
 //!
 //! | File in the data directory | Content |
 //! |---|---|
 //! | `router.keys` | The router's private keys, readable by its owner only (on Unix). Without it the router gets a new identity. |
 //! | `netdb.dat` | Known routers. Saves the next start from reseeding. |
+//! | `router.port` | The port chosen for links from others, kept so that the address others know stays right. |
 //! | `hosts.txt` | Yours to write: one `name.i2p=destination` per line, for names that do not end in `.b32.i2p`. |
 //!
 //! # Troubleshooting
@@ -250,23 +287,25 @@
 //! | `SESSION STATUS RESULT=DUPLICATED_ID` | Another connection holds a session with this `ID`. |
 //! | `NAMING REPLY RESULT=KEY_NOT_FOUND` | The destination is offline, or the name is not in `hosts.txt`. |
 //! | `STREAM STATUS RESULT=CANT_REACH_PEER` or `TIMEOUT` | The other side is offline or slow. Try again. |
+//! | `public_address` stays `None` | The gateway does not speak UPnP, has it turned off, or has no public address of its own (a provider's NAT). `last_error` starts with `UPnP` if a gateway answered but could not help. The router works all the same; forward the port by hand to let others dial it. |
+//! | `transit_tunnels` stays 0 | Normal for the first minutes, and with a share below 12 KiB/s. Others pick routers they have known for a while. |
 //! | `last_error` is `the router crashed` | A bug. The state is [`State::Stopped`]; start a new router, and please report it. |
 //!
 //! # Limits
 //!
 //! What the router does not do today:
 //!
-//! - It talks to other routers over NTCP2 (TCP) and IPv4 only: no SSU2, no IPv6. It accepts links from
-//!   outside only with [`Config::incoming`], for which you must know your public address.
-//! - It carries no traffic for others and keeps no part of the NetDB for them. It says so to the
-//!   network with the capability `G`.
+//! - It talks to other routers over NTCP2 (TCP) and IPv4 only: no SSU2, no IPv6. Without SSU2 it
+//!   cannot test whether others reach it, so it says so only after somebody has; and behind a gateway
+//!   without UPnP nobody can dial it at all.
+//! - It carries traffic for others, but keeps no part of the NetDB for them: it is never a floodfill.
 //! - SAM has streams only: no datagrams, and nothing from version 3.2 on.
 //! - There are no encrypted lease sets (the long `.b32.i2p` names), no post-quantum handshakes, and no
 //!   subscriptions to address books.
 //! - Destinations of our own always use Ed25519 signatures.
 //!
-//! Fixed bounds keep memory in check, among them 120 links to other routers, 1024 streams for each
-//! destination and 1024 connections to the SAM bridge.
+//! Fixed bounds keep memory in check, among them 120 links to other routers, 1000 tunnels of others,
+//! 1024 streams for each destination and 1024 connections to the SAM bridge.
 //!
 //! # The rest of the API
 //!
@@ -300,6 +339,8 @@ pub mod streaming;
 pub mod transport;
 #[doc(hidden)]
 pub mod tunnel;
+#[doc(hidden)]
+pub mod upnp;
 #[doc(hidden)]
 pub mod wire;
 

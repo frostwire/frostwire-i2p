@@ -95,4 +95,16 @@ fn main() {
     }
     request.extend_from_slice(&[0, 0]);
     save("build_record", "gateway", &request);
+    let answer = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/rootDesc.xml\r\n\r\n";
+    save("upnp", "search", &pick(0, answer.as_bytes()));
+    save(
+        "upnp",
+        "chunked",
+        &pick(1, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n"),
+    );
+    let description = "<URLBase>http://192.168.1.1:49000/</URLBase><service><serviceType>\
+                       urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn\
+                       </controlURL></service><errorCode>725</errorCode>";
+    save("upnp", "description", &pick(2, description.as_bytes()));
+    save("upnp", "url", &pick(3, b"http://192.168.1.1:5000/rootDesc.xml"));
 }

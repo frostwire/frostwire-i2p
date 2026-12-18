@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::bob::{Fault, respond};
+use common::igd::{Asked, gateway, refusing_gateway};
 use i2p::crypto::{KeyPair, random};
 use i2p::data::{Address, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
@@ -135,7 +136,8 @@ fn test_a_router_links_to_others_talks_and_says_goodbye() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let seen = Arc::new(Seen::default());
     let (dir, _served) = surrounded("links", &runtime, &seen);
-    let router = Router::start_via(Config::new(&dir).reseed(false), home).unwrap();
+    // It listens once it has links, but without UPnP nobody learns where.
+    let router = Router::start_via(Config::new(&dir).reseed(false).upnp(false), home).unwrap();
     let status =
         wait(&router, |s| s.peers > 0 && s.builds_sent > 0 && s.bytes_sent > 0 && s.bytes_received > 0);
     assert_eq!((status.state, status.known_routers, status.floodfills), (State::Started, 12, 6));
@@ -146,7 +148,7 @@ fn test_a_router_links_to_others_talks_and_says_goodbye() {
         assert!(Instant::now() < end, "no message came");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(seen.dialers.lock().unwrap().iter().all(|info| info.caps() == "LUG" && info.ntcp2().is_none()));
+    assert!(seen.dialers.lock().unwrap().iter().all(|info| info.caps() == "MU" && info.ntcp2().is_none()));
     assert!(router.trace().is_empty(), "a trace lists tunnels that work, and streams");
     router.stop();
     let end = Instant::now() + Duration::from_secs(10);
@@ -225,7 +227,7 @@ fn open_router(
     let router = Router::start_via(Config::new(&dir).reseed(false).incoming(free, public), home).unwrap();
     until(|| !seen.dialers.lock().unwrap().is_empty(), "it dials nobody");
     let info = seen.dialers.lock().unwrap()[0].clone();
-    assert_eq!((info.caps(), info.ntcp2().unwrap().socket()), ("LG", Some(public)));
+    assert_eq!((info.caps(), info.ntcp2().unwrap().socket()), ("M", Some(public)));
     (router, info, served, dir)
 }
 
@@ -253,7 +255,7 @@ fn test_others_can_dial_a_router_that_listens() {
     wait(&router, |status| status.peers == 12);
     // From now on it tells others that it can be reached.
     seen.unfriendly.store(true, Ordering::Relaxed);
-    let reachable = |info: &RouterInfo| info.caps() == "LRG";
+    let reachable = |info: &RouterInfo| info.caps() == "MR";
     until(|| seen.dialers.lock().unwrap().iter().any(reachable), "it keeps that for itself");
     router.stop();
     std::fs::remove_dir_all(dir).unwrap();
@@ -272,6 +274,76 @@ fn test_two_routers_that_dial_each_other_keep_the_same_link() {
         assert_eq!(router.status().peers, 12);
     }
     router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_router_opens_its_port_at_the_gateway_and_closes_it_when_it_stops() {
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let asked = Arc::new(Asked::default());
+    let ssdp = runtime.block_on(gateway("11.22.33.44", asked.clone()));
+    let (dir, _served) = surrounded("upnp", &runtime, &seen);
+    // The port chosen at an earlier start, kept in the data directory.
+    let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+    std::fs::write(dir.join("router.port"), format!("{port}\n")).unwrap();
+    let router = Router::start_via(Config::new(&dir).reseed(false).ssdp(ssdp), home).unwrap();
+    let status = wait(&router, |status| status.public_address.is_some());
+    assert_eq!(status.public_address, Some(SocketAddr::new("11.22.33.44".parse().unwrap(), port)));
+    // It listens there, on every interface.
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    router.stop();
+    let calls = asked.calls.lock().unwrap().clone();
+    assert_eq!(calls.last().map(String::as_str), Some("DeletePortMapping"), "{calls:?}");
+    assert!(calls.contains(&"AddPortMapping 0".to_owned()), "{calls:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_gateway_without_a_public_address_leaves_the_router_firewalled() {
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let asked = Arc::new(Asked::default());
+    let ssdp = runtime.block_on(gateway("100.64.1.2", asked.clone()));
+    let (dir, _served) = surrounded("cgnat", &runtime, &seen);
+    let router = Router::start_via(Config::new(&dir).reseed(false).ssdp(ssdp), home).unwrap();
+    let status = wait(&router, |status| status.last_error.is_some());
+    assert_eq!(status.public_address, None);
+    assert_eq!(status.last_error.as_deref(), Some("UPnP: the gateway has no public address"));
+    // A port was chosen, and kept for the next start.
+    let port: u16 = std::fs::read_to_string(dir.join("router.port")).unwrap().trim().parse().unwrap();
+    assert!((9111..=30777).contains(&port));
+    assert!(!asked.calls.lock().unwrap().iter().any(|call| call.starts_with("AddPortMapping")));
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_gateway_that_forwards_nothing_is_reported_and_the_port_is_ours() {
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let asked = Arc::new(Asked::default());
+    let ssdp = runtime.block_on(refusing_gateway("11.22.33.44", asked.clone()));
+    let (dir, _served) = surrounded("refusing", &runtime, &seen);
+    let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+    let router = Router::start_via(Config::new(&dir).reseed(false).port(port).ssdp(ssdp), home).unwrap();
+    let status = wait(&router, |status| status.last_error.is_some());
+    assert!(status.last_error.unwrap().contains("718"));
+    assert_eq!(status.public_address, None);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    assert!(!dir.join("router.port").exists(), "a port that was given is not kept");
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_router_that_shares_nothing_says_so() {
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let (dir, _served) = surrounded("selfish", &runtime, &seen);
+    let config = Config::new(&dir).reseed(false).listen(false).share(0);
+    let router = Router::start_via(config, home).unwrap();
+    until(|| !seen.dialers.lock().unwrap().is_empty(), "it dials nobody");
+    assert_eq!(seen.dialers.lock().unwrap()[0].caps(), "KUG");
+    let status = wait(&router, |status| status.peers > 0);
+    assert_eq!((status.transit_tunnels, status.transit_accepted, status.transit_bytes), (0, 0, 0));
+    router.stop_gracefully(Duration::from_secs(5));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

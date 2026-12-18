@@ -31,7 +31,7 @@ Experimental. Nobody has reviewed it for anonymity: do not rely on it where that
 |---|---|---|
 | Reseeding (signed su3 over HTTPS) | works | yes |
 | NTCP2, outgoing links | works | yes |
-| NTCP2, incoming links (`Config::incoming`) | off unless you give it a public address that leads to it; it opens no port at the gateway | no: tested on loopback only, never by a router on the live network |
+| NTCP2, incoming links | on: listens once in contact, publishes its own address if public, else asks the gateway with UPnP to forward the port; `Config::incoming` for a known address | no: tested on loopback and against a UPnP gateway written from the specification, never by a router on the live network |
 | SSU2, IPv6 | missing | |
 | Short ECIES tunnel builds, pools, tests | works | yes |
 | NetDB lookups, exploring, publishing | works | yes |
@@ -40,7 +40,8 @@ Experimental. Nobody has reviewed it for anonymity: do not rely on it where that
 | SAM 3.0 and 3.1: `SESSION CREATE` (STREAM), `STREAM CONNECT`, `STREAM ACCEPT`, `NAMING LOOKUP`, `DEST GENERATE` | works | yes, except `DEST GENERATE` |
 | SAM `STREAM FORWARD` | works | yes |
 | SAM datagrams, 3.2 and later | missing | |
-| Traffic for others (transit), floodfill | missing; we publish the capability `G`, which says so | |
+| Traffic for others (transit): middle hop, inbound gateway, outbound endpoint, within `Config::share` (64 KiB/s unless set) | works against our own tunnel builder and hops written from the specification | not yet |
+| Floodfill | missing | |
 | Post-quantum handshakes, encrypted lease sets, ECDSA P-521 and RSA identities | missing | |
 | libtorrent against the bridge: sessions, an I2P tracker, a download from one router to another | works | yes, and a download from a swarm of strangers |
 
@@ -54,7 +55,8 @@ Not ready. Each item needs the evidence named here before it is checked.
 | | Item | Evidence so far |
 |---|---|---|
 | [ ] | Transfers finish reliably | 16 MiB between two libtorrent sessions, limit 500 s: 9 of 9 with the newest build, 5 of 9 with the first one at the same time (2026-12-15). Nine are too few to call it reliable, and the slowest took 466 s. |
-| [ ] | Others can connect to us | Tested on loopback only, with real sockets, strangers and crossing links included; never by a router on the live network. It stays open because the computer we test on shares its IPv4 address with others (CGNAT), so no port can be forwarded to it. The setting is off by default, and going out only is the main case: everything measured below ran that way. |
+| [ ] | Others can connect to us | Tested on loopback only, with real sockets, strangers and crossing links included, and against a UPnP gateway on loopback; never by a router on the live network. It stays open because the computer we test on shares its IPv4 address with others (CGNAT), so no port can be forwarded to it. On by default since 2026-12-18; everything measured below ran going out only. |
+| [ ] | We carry traffic for others | Every role, refusals, replays, the share and expiry are tested in memory, and our hop answers what our builder reads. Not yet seen on the live network: Java routers pick routers they have known for a while. |
 | [x] | Runs for hours | Twice 4 hours, 358 of 358 files of 4 MiB intact. With commit `527c887` (2026-12-16): 191 files, median 54 s, 95% within 140 s, slowest 413 s because one router was suspended for 5 minutes; that file was complete 30 s after the router resumed. At most 20.7 MB of memory, 4 threads and 36 open files, none of them growing steadily. Not tried: days. |
 | [ ] | A real swarm: many peers, other people's routers | Downloading works: the I2P project's update torrent (21.6 MB) arrived from strangers in 5 of 5 runs, in 121 to 254 s, from 3 or 4 peers most of the time and at most 13. Uploading to strangers is unproven: in nine hours of seeding it (2026-12-16) only our own test clients are known to have taken anything. Many torrents at once: 19 of them, 14 to 22 MB each, in three rounds over 8 hours (2026-12-16, commit `65cba73`): 57 of 57 complete, a round took 19 to 34 minutes, with at most 45 MB of memory, 5 threads and 231 open files. Commit `0e96a26`: 19 of 19 in 21 minutes. |
 | [x] | macOS and Windows | All 80 tests and 41 doc examples pass on both (CI run 49700218029 of `fd96e2e`, 2026-12-15). macOS is also where the live measurements were made; on Windows nothing has run on the live network yet. Every push tests both. |

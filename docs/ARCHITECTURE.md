@@ -3,9 +3,10 @@
 | Module | Role |
 |---|---|
 | `router` | Public API. Owns the tokio runtime, the sockets and the clock. |
-| `core` | The brain: a state machine without sockets, clocks or tasks. Takes messages, link events and time; returns `Action`s (dial, send, close). `tunnels` keeps the pools, `lookups` searches the NetDB, `client` runs local destinations. |
+| `core` | The brain: a state machine without sockets, clocks or tasks. Takes messages, link events and time; returns `Action`s (dial, send, close). `tunnels` keeps the pools, `lookups` searches the NetDB, `client` runs local destinations, `transit` the tunnels of others that we are a hop of. |
 | `transport` | NTCP2: `ntcp2` is the handshake and frames without I/O, `link` the socket. |
-| `tunnel` | Build records, AES layers, fragmentation. |
+| `tunnel` | Build records for creators (`build`) and hops (`hop`), AES layers, fragmentation. |
+| `upnp` | Asking the home gateway for its address and a forwarded port; parsers without I/O, then the calls. |
 | `garlic` | Payload format, one-way messages to routers, tagged answers; `ratchet` holds sessions. |
 | `streaming` | Packets, and the state of one stream. |
 | `sam`, `handle` | The bridge, and the channel through which tasks reach the core. |
@@ -29,6 +30,15 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
 - **Hops** have distinct /16 networks, a version that knows short builds, and no capability that
   says overloaded. Routers that served us are preferred; failures make a router rest for longer and
   longer.
+- **Links we did not choose stay out of our tunnels.** Links that others dialed, and links that
+  their tunnels made us open, are never the last hop of our inbound tunnels: a stranger could ask
+  us to be a hop just to sit next to us.
+- **Traffic for others** is accepted only while our own tunnels work, within the share and the
+  link budget, and every refusal says "bandwidth" (30). A replayed request gets no answer. Cells
+  beyond the share are dropped. An outbound endpoint passes messages on as they came, unread.
+- **Reachability** starts after the first link, so that a router that never meets anyone opens no
+  port. Our own public address wins; otherwise UPnP, whose description must come from the address
+  that answered the search, and whose port mapping is removed when the router stops.
 - **Inbound tunnels accept messages for us only.** A message that asks to be passed on is dropped:
   it could be used to find out who we are.
 - **Backpressure.** A writer holds one permit per byte until it is acknowledged. A reader that falls
