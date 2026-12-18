@@ -183,7 +183,7 @@ impl NetDb {
         info.version() >= MIN_VERSION
             && !info.caps().contains(['G', 'E', 'H', 'U', 'K', 'L'])
             && info.identity().x25519().is_some()
-            && info.ntcp2().is_some()
+            && info.dialable()
             && !self.resting(&info.hash(), now)
     }
 

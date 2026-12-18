@@ -289,16 +289,37 @@ fn put_block(out: &mut Vec<u8>, kind: u8, parts: &[&[u8]]) {
 }
 
 impl Block {
-    /// How many bytes [`Block::write`] appends.
-    pub fn len(&self) -> usize {
-        let mut out = Vec::new();
-        self.write(&mut out);
-        out.len()
-    }
-
-    /// Whether the block has no data at all; none does, a block has at least its header.
-    pub const fn is_empty(&self) -> bool {
-        false
+    /// Its size when written, its 3-byte header included. A router info counts as unzipped, which
+    /// is the most it takes.
+    pub fn size(&self) -> usize {
+        let body = match self {
+            Self::DateTime(_) | Self::RelayTag(_) | Self::FirstPacketNumber(_) => 4,
+            Self::RouterInfo { data, .. } | Self::RelayResponse { data, .. } => data.len().saturating_add(2),
+            Self::I2np(data)
+            | Self::FirstFragment { data, .. }
+            | Self::PathChallenge(data)
+            | Self::PathResponse(data) => data.len(),
+            Self::FollowOn { data, .. } => data.len().saturating_add(5),
+            Self::Termination { .. } => 9,
+            Self::RelayRequest(data) => data.len().saturating_add(1),
+            Self::RelayIntro { data, .. } => data.len().saturating_add(33),
+            Self::PeerTest { hash, data, .. } => {
+                data.len().saturating_add(if hash.is_some() { 35 } else { 3 })
+            }
+            Self::Ack { ranges, .. } => ranges.len().saturating_mul(2).saturating_add(5),
+            Self::Address(at) => {
+                if at.is_ipv4() {
+                    6
+                } else {
+                    18
+                }
+            }
+            Self::RelayTagRequest => 0,
+            Self::NewToken { .. } => 12,
+            Self::Congestion(_) => 1,
+            Self::Padding(len) => *len,
+        };
+        body.saturating_add(3)
     }
 
     /// Appends the block.

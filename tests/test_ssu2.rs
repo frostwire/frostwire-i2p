@@ -99,7 +99,7 @@ fn handshake_ids(alice: &Side, bob: &Side, extra: &[Block]) -> (Done, Vec<Block>
     assert!(got.contains(&Block::Address(alice_at())) && got.contains(&Block::RelayTag(42)));
 
     // Session Confirmed, in as many packets as it takes.
-    let (packets, alice_keys) = alice_side.confirm(&alice.info, extra).unwrap();
+    let (packets, alice_keys) = alice_side.confirm(&alice.info, extra, handshake::MAX_PACKET).unwrap();
     let mut complete = false;
     for mut packet in packets.into_iter().rev() {
         assert!(packet.len() <= handshake::MAX_PACKET);
@@ -166,7 +166,7 @@ fn test_a_router_info_without_the_static_key_used_is_refused() {
     let mut created = bob_side.create(alice_at(), NOW, &[]).unwrap();
     connection_id(&mut created, &bob.intro).unwrap();
     alice_side.read_created(&mut created).unwrap();
-    let (packets, _) = alice_side.confirm(&impostor.info, &[]).unwrap();
+    let (packets, _) = alice_side.confirm(&impostor.info, &[], 1280).unwrap();
     for mut packet in packets {
         connection_id(&mut packet, &bob.intro).unwrap();
         bob_side.add_fragment(&mut packet).unwrap();
@@ -273,6 +273,8 @@ struct Link {
     got: (Vec<Event>, Vec<Event>),
     /// Packets sent each way.
     sent: (usize, usize),
+    /// Whether the packets that one side sends at once arrive in reverse order.
+    reverse: bool,
 }
 
 const START: u64 = NOW as u64 * 1000;
@@ -292,6 +294,7 @@ impl Link {
             now: START,
             got: (vec![], vec![]),
             sent: (0, 0),
+            reverse: false,
         }
     }
 
@@ -308,7 +311,11 @@ impl Link {
                 } else {
                     (&mut self.bob, &mut self.alice, self.intros.0, &mut self.got.0)
                 };
-                for (_, packet) in from.poll(self.now) {
+                let mut batch = from.poll(self.now);
+                if self.reverse {
+                    batch.reverse();
+                }
+                for (_, packet) in batch {
                     moved = true;
                     if from_alice {
                         self.sent.0 += 1;
@@ -478,4 +485,253 @@ fn test_an_unanswered_challenge_goes_out_once_a_second_then_stops() {
     }
     assert_eq!(challenges, 5, "one a second for five seconds");
     assert_eq!(link.bob.peer, alice_at());
+}
+
+#[test]
+fn test_block_sizes_are_known_without_writing() {
+    let blocks = [
+        Block::DateTime(NOW),
+        Block::I2np(vec![1; 20]),
+        Block::FirstFragment { id: 9, data: vec![2; 30] },
+        Block::FollowOn { id: 9, number: 3, last: true, data: vec![4; 10] },
+        Block::RelayRequest(vec![5; 70]),
+        Block::RelayResponse { code: 64, data: vec![6; 60] },
+        Block::RelayIntro { alice: i2p::data::Hash([8; 32]), data: vec![7; 70] },
+        Block::PeerTest { number: 2, code: 0, hash: Some(i2p::data::Hash([9; 32])), data: vec![1; 30] },
+        Block::PeerTest { number: 1, code: 0, hash: None, data: vec![1; 30] },
+        Block::Ack { through: 100, count: 3, ranges: vec![(1, 2), (0, 255)] },
+        Block::Address("[2001:db8::1]:7".parse().unwrap()),
+        Block::Address(alice_at()),
+        Block::RelayTagRequest,
+        Block::RelayTag(77),
+        Block::NewToken { expires: NOW + 60, token: 5 },
+        Block::PathChallenge(vec![1, 2, 3]),
+        Block::PathResponse(vec![1, 2, 3]),
+        Block::FirstPacketNumber(12),
+        Block::Congestion(1),
+        Block::Termination { received: 33, reason: 3 },
+        Block::Padding(9),
+    ];
+    for block in &blocks {
+        assert_eq!(block.size(), blocks::write(std::slice::from_ref(block)).len(), "{block:?}");
+    }
+    // A router info is zipped when that helps: its size is the most it takes.
+    let info = Block::RouterInfo { data: vec![b'a'; 2000], flood: false };
+    assert!(info.size() > blocks::write(std::slice::from_ref(&info)).len());
+}
+
+#[test]
+fn test_handshake_messages_that_break_the_rules_are_refused() {
+    let (alice, bob) = (Side::new(None), Side::new(Some("198.51.100.1")));
+    // A Token Request of another network.
+    let mut header = Header::long(header::TOKEN_REQUEST, 1, 2, 3, 0);
+    header.flags[1] = 3;
+    let payload = handshake::with_padding(blocks::write(&[Block::DateTime(NOW)]), 64);
+    let mut packet = handshake::seal_long(&header, &bob.intro, &payload).unwrap();
+    connection_id(&mut packet, &bob.intro).unwrap();
+    assert!(open_long(&mut packet, &bob.intro).is_err());
+    // A Token Request where Bob expects a Session Request; one of the usual size is too short.
+    let (mut request, ..) = Initiator::token_request(&bob.peer(), NOW).unwrap();
+    connection_id(&mut request, &bob.intro).unwrap();
+    assert!(unmask_request(&mut request, &bob.intro).is_err());
+    let header = Header::long(header::TOKEN_REQUEST, 1, 2, 3, 0);
+    let mut request = handshake::seal_long(&header, &bob.intro, &[0; 100]).unwrap();
+    connection_id(&mut request, &bob.intro).unwrap();
+    unmask_request(&mut request, &bob.intro).unwrap();
+    assert!(Responder::accept(&bob.keys, &bob.intro, &request).is_err());
+
+    let mut alice_side = Initiator::new(&alice.keys, &alice.intro, &bob.peer(), 0, None, NOW, &[]).unwrap();
+    let mut packet = alice_side.request.clone();
+    connection_id(&mut packet, &bob.intro).unwrap();
+    unmask_request(&mut packet, &bob.intro).unwrap();
+    let (mut bob_side, _) = Responder::accept(&bob.keys, &bob.intro, &packet).unwrap();
+    // Session Confirmed before Session Created is nothing Bob can read.
+    assert!(bob_side.add_fragment(&mut packet.clone()).is_err());
+    let mut created = bob_side.create(alice_at(), NOW, &[]).unwrap();
+    connection_id(&mut created, &bob.intro).unwrap();
+    alice_side.read_created(&mut created.clone()).unwrap();
+    // Once is enough.
+    assert!(alice_side.read_created(&mut created).is_err());
+    let (packets, _) = alice_side.confirm(&alice.info, &[], 1280).unwrap();
+    let mut first = packets[0].clone();
+    connection_id(&mut first, &bob.intro).unwrap();
+    // A Session Request where Session Confirmed belongs.
+    assert!(bob_side.add_fragment(&mut packet.clone()).is_err());
+    assert!(bob_side.add_fragment(&mut first).unwrap());
+    bob_side.confirm().unwrap();
+}
+
+#[test]
+fn test_a_router_info_too_big_for_fifteen_packets_is_refused() {
+    let (alice, bob) = (Side::new(None), Side::new(Some("198.51.100.1")));
+    let mut alice_side = Initiator::new(&alice.keys, &alice.intro, &bob.peer(), 0, None, NOW, &[]).unwrap();
+    let mut packet = alice_side.request.clone();
+    connection_id(&mut packet, &bob.intro).unwrap();
+    unmask_request(&mut packet, &bob.intro).unwrap();
+    let (mut bob_side, _) = Responder::accept(&bob.keys, &bob.intro, &packet).unwrap();
+    let mut created = bob_side.create(alice_at(), NOW, &[]).unwrap();
+    connection_id(&mut created, &bob.intro).unwrap();
+    alice_side.read_created(&mut created).unwrap();
+    // Random bytes do not zip: 8 addresses of 16 options of about 200 characters each.
+    let keys: Vec<String> = (0..16).map(|n| format!("x{n}")).collect();
+    let addresses: Vec<Address> = (0..8)
+        .map(|_| {
+            let values: Vec<String> = (0..16).map(|_| base64_encode(&random::<150>())).collect();
+            let options: Vec<(&str, &str)> =
+                keys.iter().map(String::as_str).zip(values.iter().map(String::as_str)).collect();
+            Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) }
+        })
+        .collect();
+    let options = Mapping::of(&[("caps", "LR"), ("netId", "2")]);
+    let huge = RouterInfo::create(&Keys::router(), u64::from(NOW) * 1000, &addresses, &options).unwrap();
+    assert!(huge.as_bytes().len() > 15 * 1280);
+    assert!(alice_side.confirm(&huge, &[], 1280).is_err());
+}
+
+#[test]
+fn test_the_last_fragment_of_session_confirmed_is_never_tiny() {
+    // Router infos whose Session Confirmed would end in a fragment of fewer than 24 bytes, found
+    // by trying sizes; those must be padded.
+    let bob = Side::new(Some("198.51.100.1"));
+    let room = 1280 - header::SHORT;
+    let mut tried = 0;
+    for filler in 600..1100 {
+        let alice = Side::new(None);
+        let (s, i) = (base64_encode(alice.keys.public()), base64_encode(&alice.intro));
+        let address = Address {
+            cost: 10,
+            style: "SSU2".into(),
+            options: Mapping::of(&[("s", s.as_str()), ("i", i.as_str()), ("v", "2")]),
+        };
+        // `filler` random bytes in options of at most 150 bytes, which do not zip.
+        let values: Vec<String> = (0..=filler / 150)
+            .map(|n| (filler - 150 * n).min(150))
+            .map(|len| base64_encode(&(0..len).map(|_| random::<1>()[0]).collect::<Vec<u8>>()))
+            .collect();
+        let keys: Vec<String> = (0..values.len()).map(|n| format!("x{n}")).collect();
+        let options: Vec<(&str, &str)> =
+            keys.iter().map(String::as_str).zip(values.iter().map(String::as_str)).collect();
+        let other = Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) };
+        let options = Mapping::of(&[("caps", "LR"), ("netId", "2")]);
+        let info =
+            RouterInfo::create(&Keys::router(), u64::from(NOW) * 1000, &[address, other], &options).unwrap();
+        // What Session Confirmed would hold before any padding: keys, tags, the block.
+        let payload =
+            blocks::write(&[Block::RouterInfo { data: info.as_bytes().to_vec(), flood: false }]).len();
+        let total = payload + 64;
+        if total <= room || total.is_multiple_of(room) || total % room >= 24 {
+            continue;
+        }
+        tried += 1;
+        let mut alice_side =
+            Initiator::new(&alice.keys, &alice.intro, &bob.peer(), 0, None, NOW, &[]).unwrap();
+        let mut packet = alice_side.request.clone();
+        connection_id(&mut packet, &bob.intro).unwrap();
+        unmask_request(&mut packet, &bob.intro).unwrap();
+        let (mut bob_side, _) = Responder::accept(&bob.keys, &bob.intro, &packet).unwrap();
+        let mut created = bob_side.create(alice_at(), NOW, &[]).unwrap();
+        connection_id(&mut created, &bob.intro).unwrap();
+        alice_side.read_created(&mut created).unwrap();
+        let (packets, _) = alice_side.confirm(&info, &[], 1280).unwrap();
+        let last = packets.last().unwrap().len() - header::SHORT;
+        assert!(last >= 24, "{filler}: {last}");
+        let mut complete = false;
+        for mut packet in packets {
+            connection_id(&mut packet, &bob.intro).unwrap();
+            complete = bob_side.add_fragment(&mut packet).unwrap();
+        }
+        assert!(complete);
+        assert_eq!(bob_side.confirm().unwrap().0.hash(), info.hash());
+        if tried == 3 {
+            return;
+        }
+    }
+    panic!("only {tried} sizes left a small last fragment");
+}
+
+#[test]
+fn test_small_helpers_hold_their_promises() {
+    assert_eq!(handshake::date_time(&[Block::Padding(1), Block::DateTime(5)]), Some(5));
+    assert_eq!(handshake::date_time(&[Block::Padding(1)]), None);
+    // No room for padding: the payload stays as it is.
+    assert_eq!(handshake::with_padding(vec![1; 20], 10), vec![1; 20]);
+    for _ in 0..100 {
+        let padded = handshake::with_padding(vec![], 100);
+        assert!(padded.len() >= 8 && padded.len() <= 100, "{padded:?}");
+        let padded = handshake::with_padding(vec![], 0);
+        assert!(padded.len() >= 8, "too short is worse than too long: {padded:?}");
+        let full = handshake::with_padding(vec![1; 20], 22);
+        assert_eq!(full, vec![1; 20], "no room for a block");
+        assert!(handshake::with_padding(vec![1; 20], 60).len() <= 60);
+    }
+    assert!(blocks::read(&[3, 0, 4, 1, 2, 3, 4]).is_err(), "an I2NP block shorter than its header");
+    assert!(blocks::read(&[4, 0, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9]).is_err(), "a first fragment of no data");
+    let key = random::<32>();
+    assert!(header::mask_long(&mut [0; 87], &key, true).is_err(), "too short for a key");
+    assert!(header::mask_long(&mut [0; 88], &key, true).is_ok());
+}
+
+#[test]
+fn test_packets_that_arrive_out_of_order_are_all_taken_and_acknowledged() {
+    let mut link = Link::new();
+    link.reverse = true;
+    for i in 0..40 {
+        link.alice.send(&data(2500, i), link.now);
+    }
+    link.run(20_000, |n| u8::from(n % 7 != 0));
+    let got = Link::messages(&link.got.1);
+    assert_eq!(got.len(), 40);
+    assert_eq!(link.alice.backlog(), 0, "all acknowledged, ranges and all");
+}
+
+#[test]
+fn test_an_outage_both_ways_heals_once_packets_flow_again() {
+    let mut link = Link::new();
+    for i in 0..700u32 {
+        link.alice.send(&data(20, (i % 250) as u8), link.now);
+    }
+    // After the first packets, twenty in a row are lost, acknowledgements included.
+    link.run(120_000, |n| u8::from(n <= 3 || n > 23));
+    assert_eq!(Link::messages(&link.got.1).len(), 700);
+    assert_eq!(link.alice.backlog(), 0);
+    assert!(!link.alice.is_dead(link.now));
+}
+
+#[test]
+fn test_more_messages_than_are_remembered_still_arrive_once() {
+    let mut link = Link::new();
+    for round in 0..3u32 {
+        for i in 0..1000u32 {
+            let body = Body::Data((round * 1000 + i).to_be_bytes().to_vec());
+            link.alice.send(&Message::new(START + 600_000, body), link.now);
+        }
+        link.run(5_000, |_| 1);
+    }
+    let got = Link::messages(&link.got.1);
+    assert_eq!(got.len(), 3000);
+    let unique: std::collections::HashSet<_> = got.iter().collect();
+    assert_eq!(unique.len(), 3000);
+}
+
+#[test]
+fn test_the_queue_has_limits() {
+    let mut link = Link::new();
+    // Too big for any message.
+    link.alice.send(&data(70_000, 1), link.now);
+    assert_eq!(link.alice.backlog(), 0);
+    // 512 KiB waits at most; the rest is dropped as a congested link would.
+    for i in 0..30 {
+        link.alice.send(&data(40_000, i), link.now);
+    }
+    assert!(link.alice.backlog() < 30 && link.alice.backlog() >= 12, "{}", link.alice.backlog());
+}
+
+#[test]
+fn test_lost_control_blocks_are_sent_again() {
+    let mut link = Link::new();
+    link.alice.send_control(Block::RelayTagRequest);
+    link.alice.send_control(Block::PeerTest { number: 1, code: 0, hash: None, data: vec![9; 40] });
+    link.run(5_000, |n| u8::from(n != 1));
+    let blocks: Vec<&Event> = link.got.1.iter().filter(|event| matches!(event, Event::Block(_))).collect();
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
 }

@@ -52,6 +52,11 @@ struct Served {
 
 /// Starts a router that answers links.
 async fn serve(number: usize, seen: Arc<Seen>) -> Served {
+    serve_with(number, seen, vec![]).await
+}
+
+/// [`serve`], publishing `extra` addresses too.
+async fn serve_with(number: usize, seen: Arc<Seen>, extra: Vec<Address>) -> Served {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let (keys, transport, iv) = (Keys::router(), KeyPair::generate(), random::<16>());
@@ -60,7 +65,7 @@ async fn serve(number: usize, seen: Arc<Seen>) -> Served {
     let address = Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) };
     let caps = if number.is_multiple_of(2) { "XfR" } else { "PR" };
     let options = Mapping::of(&[("caps", caps), ("netId", "2"), ("router.version", "0.9.71")]);
-    let info = RouterInfo::create(&keys, now_ms(), &[address], &options).unwrap();
+    let info = RouterInfo::create(&keys, now_ms(), &[vec![address], extra].concat(), &options).unwrap();
     let peer = Peer { hash: info.hash(), static_key: *transport.public(), iv };
     let ours = info.clone();
     let served = Served { transport: transport.clone(), info };
@@ -97,6 +102,53 @@ async fn serve(number: usize, seen: Arc<Seen>) -> Served {
 }
 
 /// The directory of a router that knows 12 others, which are running.
+/// A router that speaks only SSU2, on a UDP socket on loopback, and echoes what it gets.
+async fn serve_udp(number: usize, seen: Arc<Seen>) -> RouterInfo {
+    use i2p::transport::ssu2::endpoint::{Endpoint, Output};
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port().to_string();
+    let (keys, transport, intro) = (Keys::router(), KeyPair::generate(), random::<32>());
+    let (host, key) = (format!("11.{number}.8.8"), base64_encode(transport.public()));
+    let options =
+        [("host", &*host), ("port", &*port), ("s", &*key), ("i", &*base64_encode(&intro)), ("v", "2")];
+    let address = Address { cost: 10, style: "SSU2".into(), options: Mapping::of(&options) };
+    let caps = if number.is_multiple_of(2) { "XfR" } else { "PR" };
+    let options = Mapping::of(&[("caps", caps), ("netId", "2"), ("router.version", "0.9.71")]);
+    let info = RouterInfo::create(&keys, now_ms(), &[address], &options).unwrap();
+    let mut endpoint = Endpoint::new(transport, intro, info.clone());
+    tokio::spawn(async move {
+        let mut sessions = std::collections::HashMap::new();
+        let mut buffer = vec![0; 2048];
+        loop {
+            tokio::select! {
+                received = socket.recv_from(&mut buffer) => {
+                    let Ok((len, from)) = received else { return };
+                    endpoint.receive(from, &buffer[..len], now_ms());
+                }
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            for output in endpoint.poll(now_ms()) {
+                match output {
+                    Output::Send(to, packet) => drop(socket.send_to(&packet, to).await),
+                    Output::Accepted { id, info } => {
+                        sessions.insert(info.hash(), id);
+                        seen.dialers.lock().unwrap().push(*info);
+                    }
+                    Output::Message(router, message) => {
+                        seen.messages.fetch_add(1, Ordering::Relaxed);
+                        if let Some(id) = sessions.get(&router) {
+                            endpoint.send(*id, &message, now_ms());
+                        }
+                    }
+                    Output::Down { .. } => drop(seen.goodbyes.fetch_add(1, Ordering::Relaxed)),
+                    _ => {}
+                }
+            }
+        }
+    });
+    info
+}
+
 fn surrounded(name: &str, runtime: &Runtime, seen: &Arc<Seen>) -> (PathBuf, Vec<Served>) {
     let (dir, mut netdb) = (data_dir(name), NetDb::default());
     let served: Vec<_> = (0..12).map(|number| runtime.block_on(serve(number, seen.clone()))).collect();
@@ -157,6 +209,66 @@ fn test_a_router_links_to_others_talks_and_says_goodbye() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(NetDb::default().load(&dir.join("netdb.dat"), now_ms()), 12);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_router_links_over_ssu2_to_routers_that_have_only_that() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let seen = Arc::new(Seen::default());
+    let (dir, mut netdb) = (data_dir("ssu2"), NetDb::default());
+    for number in 0..12 {
+        assert!(netdb.add(runtime.block_on(serve_udp(number, seen.clone())), now_ms()));
+    }
+    netdb.save(&dir.join("netdb.dat")).unwrap();
+    let router = Router::start_via(Config::new(&dir).reseed(false).upnp(false), home).unwrap();
+    let status = wait(&router, |s| s.ssu2_links > 0 && s.peers > 0 && s.bytes_received > 0);
+    assert_eq!(status.state, State::Started);
+    let end = Instant::now() + Duration::from_secs(30);
+    while seen.messages.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < end, "no message came");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // We cannot be dialed, and say so; the SSU2 address carries the keys only.
+    let dialers = seen.dialers.lock().unwrap().clone();
+    let ssu2 = dialers[0].addresses().iter().find(|a| a.style == "SSU2").unwrap().clone();
+    assert!(ssu2.socket().is_none() && ssu2.is_ssu2() && ssu2.options.get("caps") == Some("4"));
+    assert!(dialers.iter().all(|info| info.caps() == "MU" && info.ssu2().is_none()));
+    router.stop();
+    let end = Instant::now() + Duration::from_secs(10);
+    while seen.goodbyes.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < end, "nobody heard a goodbye");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_router_whose_ssu2_address_is_dead_is_reached_over_ntcp2() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let seen = Arc::new(Seen::default());
+    let (dir, mut netdb) = (data_dir("dead-udp"), NetDb::default());
+    for number in 0..6 {
+        // Each also publishes an SSU2 address where nobody listens.
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let (host, key, intro) =
+            (format!("11.{number}.7.7"), base64_encode(&random::<32>()), base64_encode(&random::<32>()));
+        let options = [("host", &*host), ("port", &*dead), ("s", &*key), ("i", &*intro), ("v", "2")];
+        let ssu2 = Address { cost: 5, style: "SSU2".into(), options: Mapping::of(&options) };
+        let one = runtime.block_on(serve_with(number, seen.clone(), vec![ssu2]));
+        assert!(one.info.ntcp2().is_some() && one.info.ssu2().is_some());
+        assert!(netdb.add(one.info, now_ms()));
+    }
+    netdb.save(&dir.join("netdb.dat")).unwrap();
+    let router = Router::start_via(Config::new(&dir).reseed(false).upnp(false), home).unwrap();
+    // Dials over SSU2 fail after 15 s; the router then takes NTCP2 to the same routers.
+    let end = Instant::now() + Duration::from_secs(90);
+    while router.status().peers < 6 {
+        assert!(Instant::now() < end, "{:?}", router.status());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(router.status().ssu2_links, 0);
+    router.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -262,6 +374,60 @@ fn test_others_can_dial_a_router_that_listens() {
 }
 
 #[test]
+fn test_others_can_dial_a_router_that_listens_over_ssu2() {
+    use i2p::transport::ssu2::endpoint::{Endpoint, Output};
+    use i2p::transport::ssu2::handshake::Peer as Ssu2Peer;
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let (router, info, _served, dir) = open_router("open-udp", &runtime, &seen);
+    wait(&router, |status| status.peers == 12);
+    // UDP is published where TCP is.
+    let address = info.ssu2().unwrap().clone();
+    assert_eq!(address.socket(), info.ntcp2().unwrap().socket());
+    let up = runtime.block_on(async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port().to_string();
+        let (keys, transport, intro) = (Keys::router(), KeyPair::generate(), random::<32>());
+        let key = base64_encode(transport.public());
+        let options = [
+            ("host", "11.60.8.8"),
+            ("port", &*port),
+            ("s", &*key),
+            ("i", &*base64_encode(&intro)),
+            ("v", "2"),
+        ];
+        let ours = Address { cost: 10, style: "SSU2".into(), options: Mapping::of(&options) };
+        let options = Mapping::of(&[("caps", "PR"), ("netId", "2"), ("router.version", "0.9.71")]);
+        let stranger = RouterInfo::create(&keys, now_ms(), &[ours], &options).unwrap();
+        let mut endpoint = Endpoint::new(transport, intro, stranger);
+        let peer = Ssu2Peer::of(&address).unwrap();
+        let id = endpoint.dial(info.hash(), peer, home(address.socket().unwrap()), None, now_ms());
+        let mut buffer = vec![0; 2048];
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            for output in endpoint.poll(now_ms()) {
+                match output {
+                    Output::Send(to, packet) => drop(socket.send_to(&packet, to).await),
+                    Output::Up { id: up, .. } => return up == id,
+                    Output::Down { .. } => return false,
+                    _ => {}
+                }
+            }
+            if let Ok(Ok((len, from))) =
+                tokio::time::timeout(Duration::from_millis(50), socket.recv_from(&mut buffer)).await
+            {
+                endpoint.receive(from, &buffer[..len], now_ms());
+            }
+        }
+        false
+    });
+    assert!(up, "the handshake never ended");
+    let status = wait(&router, |status| status.links_accepted == 1 && status.ssu2_links == 1);
+    assert_eq!((status.peers, status.known_routers), (13, 13));
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn test_two_routers_that_dial_each_other_keep_the_same_link() {
     let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
     let (router, info, served, dir) = open_router("crossing", &runtime, &seen);
@@ -289,12 +455,23 @@ fn test_a_router_opens_its_port_at_the_gateway_and_closes_it_when_it_stops() {
     let router = Router::start_via(Config::new(&dir).reseed(false).ssdp(ssdp), home).unwrap();
     let status = wait(&router, |status| status.public_address.is_some());
     assert_eq!(status.public_address, Some(SocketAddr::new("11.22.33.44".parse().unwrap(), port)));
-    // It listens there, on every interface.
+    // It listens there, on every interface, for TCP and UDP both.
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    assert!(std::net::UdpSocket::bind(("0.0.0.0", port)).is_err(), "the UDP port is ours");
+    // Others learn both addresses, once they hear from us again.
+    seen.unfriendly.store(true, Ordering::Relaxed);
+    let published = |info: &RouterInfo| {
+        let at = Some(SocketAddr::new("11.22.33.44".parse().unwrap(), port));
+        info.ntcp2().and_then(Address::socket) == at && info.ssu2().and_then(Address::socket) == at
+    };
+    until(|| seen.dialers.lock().unwrap().iter().any(published), "both addresses published");
     router.stop();
     let calls = asked.calls.lock().unwrap().clone();
-    assert_eq!(calls.last().map(String::as_str), Some("DeletePortMapping"), "{calls:?}");
-    assert!(calls.contains(&"AddPortMapping 0".to_owned()), "{calls:?}");
+    let tail = &calls[calls.len() - 2..];
+    assert_eq!(tail, ["DeletePortMapping TCP", "DeletePortMapping UDP"], "{calls:?}");
+    for wanted in ["AddPortMapping TCP 0", "AddPortMapping UDP 0"] {
+        assert!(calls.contains(&wanted.to_owned()), "{calls:?}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

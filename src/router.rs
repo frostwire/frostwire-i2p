@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -24,7 +24,9 @@ use crate::i2np::{Message, seconds};
 use crate::netdb::NetDb;
 use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
-use crate::upnp::{self, Gateway};
+use crate::transport::ssu2;
+use crate::transport::ssu2::endpoint::{Endpoint, Output};
+use crate::upnp::{self, Gateway, Protocol};
 
 /// The protocol version we claim, because we behave like it.
 const ROUTER_VERSION: &str = "0.9.71";
@@ -69,6 +71,10 @@ const KEEPALIVE: Duration = Duration::from_secs(100);
 /// A link that brings nothing for this long is dead.
 const LINK_DEAD: Duration = Duration::from_mins(15);
 /// How long stopping may take before remaining tasks are cut off.
+/// How long to prefer the other transport to a router after a dial failed.
+const FAILED_FOR: Duration = Duration::from_mins(10);
+/// Datagrams read in one go before the driver looks at anything else.
+const DATAGRAMS_AT_ONCE: usize = 64;
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Settings of a [`Router`].
@@ -274,6 +280,8 @@ pub struct Status {
     pub peers: usize,
     /// Links that other routers opened since the start; see [`Config::listen`].
     pub links_accepted: u64,
+    /// Open links over SSU2, I2P's transport over UDP. The rest are NTCP2, over TCP.
+    pub ssu2_links: usize,
     /// The address others dial to reach us, once known; see [`Config::upnp`].
     pub public_address: Option<SocketAddr>,
     /// Tunnels of other routers that this one is a hop of now; see [`Config::share`].
@@ -562,8 +570,9 @@ enum Event {
     Accepted(Box<(RouterInfo, LinkReader, LinkWriter)>),
     /// Reseeding ended.
     Reseeded(Result<Vec<RouterInfo>>),
-    /// Others can dial us at this address; through this gateway, if it forwards the port.
-    Reachable(SocketAddr, Option<Gateway>),
+    /// Others can dial us at this address; through this gateway, if it forwards the port; and
+    /// over UDP too, if the gateway forwards that port as well.
+    Reachable(SocketAddr, Option<Gateway>, bool),
     /// The gateway would not forward the port, or no longer does; nobody can dial us now.
     Unmapped(String),
 }
@@ -572,12 +581,59 @@ enum Event {
 struct LinkTask {
     /// Tells this link from an earlier one to the same router.
     generation: u64,
-    /// Messages to send; none until the link is open.
-    queue: Option<mpsc::Sender<Message>>,
-    /// Ends the task.
-    abort: AbortHandle,
+    /// The transport.
+    way: Way,
     /// When we dialed; none if the other router did.
     dialed: Option<Instant>,
+}
+
+/// How a link goes.
+enum Way {
+    /// NTCP2: a task of its own.
+    Tcp {
+        /// Messages to send; none until the link is open.
+        queue: Option<mpsc::Sender<Message>>,
+        /// Ends the task.
+        abort: AbortHandle,
+    },
+    /// SSU2: a session of the endpoint.
+    Udp {
+        /// The session.
+        id: u64,
+        /// Whether the handshake is over.
+        up: bool,
+    },
+}
+
+impl LinkTask {
+    /// Whether the link is open, not just being dialed.
+    const fn is_open(&self) -> bool {
+        match &self.way {
+            Way::Tcp { queue, .. } => queue.is_some(),
+            Way::Udp { up, .. } => *up,
+        }
+    }
+}
+
+/// The transports, for remembering which one failed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Transport {
+    /// Over TCP.
+    Ntcp2,
+    /// Over UDP.
+    Ssu2,
+}
+
+/// SSU2: the socket and every session on it.
+struct Udp {
+    /// The socket; bound before the driver runs, and made a Tokio socket when it starts.
+    socket: Option<Arc<UdpSocket>>,
+    /// The socket until then.
+    unstarted: Option<std::net::UdpSocket>,
+    /// Its port.
+    port: u16,
+    /// The sessions.
+    endpoint: Endpoint,
 }
 
 /// Where a dialed address really leads.
@@ -621,8 +677,14 @@ struct Driver {
     listener: Option<AbortHandle>,
     /// The task that finds the public address and keeps the port open at the gateway.
     reaching: Option<AbortHandle>,
-    /// The gateway that forwards our port, and the port.
-    mapping: Option<(Gateway, u16)>,
+    /// The gateway that forwards our port, the port, and whether it forwards UDP too.
+    mapping: Option<(Gateway, u16, bool)>,
+    /// SSU2, unless no UDP port could be had.
+    udp: Option<Udp>,
+    /// Whether others can reach our UDP port.
+    udp_public: bool,
+    /// When a dial over a transport to a router last failed.
+    failed: HashMap<(Hash, Transport), Instant>,
 }
 
 impl Driver {
@@ -633,7 +695,23 @@ impl Driver {
         let mut iv = [0; 16];
         iv.copy_from_slice(&hkdf1(&transport.secret(), b"NTCP2 published IV", "")[..16]);
         let public = config.incoming.map(|(_, public)| public);
-        let info = describe(&keys, &transport, public, &iv, false, config.share)?;
+        let ssu2_keys = KeyPair::from_secret(&hkdf1(&transport.secret(), b"SSU2 static key", ""));
+        let mut intro = [0; 32];
+        intro.copy_from_slice(&hkdf1(&transport.secret(), b"SSU2 intro key", "")[..]);
+        let unstarted = bind_udp(&config);
+        let udp_port = unstarted.as_ref().and_then(|socket| socket.local_addr().ok()).map(|at| at.port());
+        let ssu2 = udp_port.map(|_| Ssu2Address {
+            key: *ssu2_keys.public(),
+            intro,
+            public: config.incoming.map(|(_, public)| public),
+        });
+        let info = describe(&keys, &transport, public, &iv, false, config.share, ssu2.as_ref())?;
+        let udp = unstarted.zip(udp_port).map(|(unstarted, port)| Udp {
+            socket: None,
+            unstarted: Some(unstarted),
+            port,
+            endpoint: Endpoint::new(ssu2_keys, intro, info.clone()),
+        });
         let mut netdb = NetDb::new(info.hash());
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
         let mut core = Core::new(keys.clone(), info.clone(), netdb, now_ms());
@@ -658,6 +736,9 @@ impl Driver {
             listener: None,
             reaching: None,
             mapping: None,
+            udp_public: public.is_some(),
+            udp,
+            failed: HashMap::new(),
         })
     }
 
@@ -667,29 +748,56 @@ impl Driver {
         self.listener = listener
             .map(|listener| tokio::spawn(listen(listener, self.door.clone(), events.clone())).abort_handle());
         let mut slow = tokio::time::interval(Duration::from_secs(1));
+        let socket = self.start_udp();
+        let mut datagram = vec![0; 2048];
         loop {
-            let pace = Duration::from_millis(if self.core.busy() { 50 } else { 1000 });
+            let mut pace = Duration::from_millis(if self.core.busy() { 50 } else { 1000 });
+            if let Some(udp) = &self.udp {
+                let now = now_ms();
+                pace = pace.min(Duration::from_millis(udp.endpoint.wakeup(now).saturating_sub(now)));
+            }
             tokio::select! {
                 command = commands.recv() => match command {
                     None | Some(Command::Stop) => break,
                     Some(command) => command.run(&mut self.core, now_ms()),
                 },
                 Some(event) = incoming.recv() => self.handle(event, &events),
+                received = receive(socket.as_deref(), &mut datagram) => {
+                    if let Ok((len, from)) = received {
+                        self.datagram(from, datagram.get(..len).unwrap_or_default());
+                        // More may be waiting; reading them now saves trips through the loop.
+                        for _ in 1..DATAGRAMS_AT_ONCE {
+                            let Some(Ok((len, from))) = socket.as_deref().map(|s| s.try_recv_from(&mut datagram)) else { break };
+                            self.datagram(from, datagram.get(..len).unwrap_or_default());
+                        }
+                    }
+                }
                 _ = slow.tick() => self.housekeeping(&events),
                 () = tokio::time::sleep(pace) => {}
                 Some(_) = self.tasks.join_next() => {}
             }
             self.core.tick(now_ms());
             self.act(&events);
+            self.udp_out();
         }
         for task in [self.listener.take(), self.reaching.take()].into_iter().flatten() {
             task.abort();
         }
-        if let Some((gateway, port)) = self.mapping.take() {
-            let _ = tokio::time::timeout(UNMAP_TIMEOUT, upnp::delete_mapping(&gateway, port)).await;
+        if let Some((gateway, port, udp)) = self.mapping.take() {
+            let _ = tokio::time::timeout(UNMAP_TIMEOUT, upnp::delete_mapping(&gateway, Protocol::Tcp, port))
+                .await;
+            if udp {
+                let _ =
+                    tokio::time::timeout(UNMAP_TIMEOUT, upnp::delete_mapping(&gateway, Protocol::Udp, port))
+                        .await;
+            }
         }
         self.core.stop();
         self.act(&events);
+        if let Some(udp) = &mut self.udp {
+            udp.endpoint.close_all(now_ms());
+        }
+        self.udp_out();
         self.save();
         // Links get a moment to say goodbye.
         self.links.clear();
@@ -705,15 +813,23 @@ impl Driver {
         let now = now_ms();
         match event {
             Event::Up(router, generation, queue) => {
-                if let Some(link) = self.links.get_mut(&router).filter(|link| link.generation == generation) {
-                    link.queue = Some(queue);
+                if let Some(link) = self.links.get_mut(&router).filter(|link| link.generation == generation)
+                    && let Way::Tcp { queue: waiting, .. } = &mut link.way
+                {
+                    *waiting = Some(queue);
                     self.core.link_up(router, now);
                 }
             }
             Event::Down(router, generation) => {
-                if self.links.get(&router).is_some_and(|link| link.generation == generation) {
-                    self.links.remove(&router);
-                    self.core.link_down(router, now);
+                if let Some(link) = self.links.remove(&router) {
+                    if link.generation == generation {
+                        if link.dialed.is_some() && !link.is_open() {
+                            self.failed.insert((router, Transport::Ntcp2), Instant::now());
+                        }
+                        self.core.link_down(router, now);
+                    } else {
+                        self.links.insert(router, link);
+                    }
                 }
             }
             Event::Message(from, message) => self.core.receive(from, message, now),
@@ -732,10 +848,11 @@ impl Driver {
             Event::Reseeded(Err(error)) => {
                 self.shared.update(|status| status.last_error = Some(format!("reseeding failed: {error}")));
             }
-            Event::Reachable(at, gateway) => {
-                self.mapping = gateway.map(|gateway| (gateway, at.port()));
-                if self.public != Some(at) {
+            Event::Reachable(at, gateway, udp) => {
+                self.mapping = gateway.map(|gateway| (gateway, at.port(), udp));
+                if self.public != Some(at) || self.udp_public != udp {
                     self.public = Some(at);
+                    self.udp_public = udp;
                     self.renew();
                 }
             }
@@ -743,6 +860,7 @@ impl Driver {
                 self.shared.update(|status| status.last_error = Some(error));
                 if self.mapping.take().is_some() {
                     self.public = None;
+                    self.udp_public = false;
                     self.renew();
                 }
             }
@@ -754,29 +872,66 @@ impl Driver {
         for action in self.core.take_actions() {
             match action {
                 Action::Dial(info) => self.dial(&info, events),
-                Action::Send(router, message) => {
-                    if let Some(queue) = self.links.get(&router).and_then(|link| link.queue.as_ref()) {
-                        // A full queue drops the message, as any congested network would.
-                        let _ = queue.try_send(message);
+                Action::Send(router, message) => match self.links.get(&router).map(|link| &link.way) {
+                    // A full queue drops the message, as any congested network would.
+                    Some(Way::Tcp { queue: Some(queue), .. }) => drop(queue.try_send(message)),
+                    Some(Way::Udp { id, up: true }) => {
+                        if let Some(udp) = &mut self.udp {
+                            udp.endpoint.send(*id, &message, now_ms());
+                        }
                     }
-                }
+                    _ => {}
+                },
                 Action::Close(router) => {
-                    // Without its queue the writer says goodbye and ends; a dial is cut short.
-                    if let Some(link) = self.links.remove(&router)
-                        && link.queue.is_none()
-                    {
-                        link.abort.abort();
+                    if let Some(link) = self.links.remove(&router) {
+                        self.end(link);
                     }
                 }
             }
         }
     }
 
-    /// Starts the task of a new link.
+    /// Ends a link: a dial is cut short; the writer of an open link says goodbye, as does SSU2.
+    fn end(&mut self, link: LinkTask) {
+        match link.way {
+            Way::Tcp { queue: None, abort } => abort.abort(),
+            // Without its queue the writer says goodbye and ends.
+            Way::Tcp { .. } => {}
+            Way::Udp { id, .. } => {
+                if let Some(udp) = &mut self.udp {
+                    udp.endpoint.close(id, now_ms());
+                }
+            }
+        }
+    }
+
+    /// Dials a router over SSU2 or NTCP2: the one it has, or either if it has both, but not the
+    /// one that failed to it lately.
     fn dial(&mut self, info: &RouterInfo, events: &mpsc::Sender<Event>) {
+        let router = info.hash();
+        let failed =
+            |transport| self.failed.get(&(router, transport)).is_some_and(|at| at.elapsed() < FAILED_FOR);
+        let by_udp = match (info.ntcp2().is_some(), self.udp.is_some() && info.ssu2().is_some()) {
+            (_, false) => false,
+            (false, true) => true,
+            (true, true) if failed(Transport::Ssu2) => false,
+            (true, true) if failed(Transport::Ntcp2) => true,
+            (true, true) => crate::crypto::random_below(2) == 0,
+        };
+        if by_udp
+            && let Some(address) = info.ssu2()
+            && let (Some(at), Some(peer)) = (address.socket(), ssu2::handshake::Peer::of(address))
+            && let Some(udp) = &mut self.udp
+        {
+            self.generation += 1;
+            let id = udp.endpoint.dial(router, peer, (self.route)(at), address.mtu(), now_ms());
+            let way = Way::Udp { id, up: false };
+            self.links
+                .insert(router, LinkTask { generation: self.generation, way, dialed: Some(Instant::now()) });
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
-        let router = info.hash();
         let target = info.ntcp2().and_then(|address| {
             let peer = Peer { hash: router, static_key: address.static_key()?, iv: address.iv()? };
             Some(((self.route)(address.socket()?), peer))
@@ -793,15 +948,12 @@ impl Driver {
             // The driver may have stopped listening.
             let _ = events.send(Event::Down(router, generation)).await;
         });
-        self.links.insert(router, LinkTask { generation, queue: None, abort, dialed: Some(Instant::now()) });
+        let way = Way::Tcp { queue: None, abort };
+        self.links.insert(router, LinkTask { generation, way, dialed: Some(Instant::now()) });
     }
 
-    /// Takes in a router that dialed us.
-    fn accept(
-        &mut self,
-        (info, reader, writer): (RouterInfo, LinkReader, LinkWriter),
-        events: &mpsc::Sender<Event>,
-    ) {
+    /// Whether to take a router that dialed us. Makes room for it if so.
+    fn admit(&mut self, info: RouterInfo) -> bool {
         let (router, now) = (info.hash(), now_ms());
         self.accepted += 1;
         if self.accepted == 1 {
@@ -812,17 +964,27 @@ impl Driver {
             // If both dialed at once, both must keep the same link: the one of the smaller hash.
             let crossed = link.dialed.is_some_and(|at| at.elapsed() < CROSSING);
             if crossed && self.info.hash() < router {
-                return;
+                return false;
             }
             // Otherwise the other router no longer has the old link, or it would not dial.
-            if !crossed && link.queue.is_some() {
+            if !crossed && link.is_open() {
                 self.core.link_down(router, now);
             }
-            if let Some(link) = self.links.remove(&router).filter(|link| link.queue.is_none()) {
-                link.abort.abort();
+            if let Some(link) = self.links.remove(&router) {
+                self.end(link);
             }
         }
-        if !self.core.link_offered(router, now) {
+        self.core.link_offered(router, now)
+    }
+
+    /// Takes in a router that dialed us over NTCP2.
+    fn accept(
+        &mut self,
+        (info, reader, writer): (RouterInfo, LinkReader, LinkWriter),
+        events: &mpsc::Sender<Event>,
+    ) {
+        let router = info.hash();
+        if !self.admit(info) {
             return;
         }
         self.generation += 1;
@@ -833,15 +995,127 @@ impl Driver {
             // The driver may have stopped listening.
             let _ = events.send(Event::Down(router, generation)).await;
         });
-        self.links.insert(router, LinkTask { generation, queue: None, abort, dialed: None });
+        self.links
+            .insert(router, LinkTask { generation, way: Way::Tcp { queue: None, abort }, dialed: None });
+    }
+
+    /// Makes the UDP socket a Tokio one, now that the runtime runs. Returns it.
+    fn start_udp(&mut self) -> Option<Arc<UdpSocket>> {
+        let udp = self.udp.as_mut()?;
+        let socket = udp.unstarted.take().and_then(|socket| UdpSocket::from_std(socket).ok()).map(Arc::new);
+        udp.socket.clone_from(&socket);
+        if socket.is_none() {
+            self.udp = None;
+        }
+        socket
+    }
+
+    /// Takes a datagram.
+    fn datagram(&mut self, from: SocketAddr, datagram: &[u8]) {
+        self.shared.received.fetch_add(u64::try_from(datagram.len()).unwrap_or(0), Ordering::Relaxed);
+        if let Some(udp) = &mut self.udp {
+            udp.endpoint.receive(from, datagram, now_ms());
+        }
+    }
+
+    /// Sends what SSU2 has to send, and passes on what happened.
+    fn udp_out(&mut self) {
+        // Refusing a router that dialed closes its session, whose goodbye the next round sends.
+        for _ in 0..3 {
+            let Some(udp) = &mut self.udp else { return };
+            let outputs = udp.endpoint.poll(now_ms());
+            if outputs.is_empty() {
+                return;
+            }
+            let socket = udp.socket.clone();
+            self.udp_outputs(outputs, socket.as_deref());
+        }
+    }
+
+    /// Passes on what SSU2 reported.
+    fn udp_outputs(&mut self, outputs: Vec<Output>, socket: Option<&UdpSocket>) {
+        let now = now_ms();
+        for output in outputs {
+            match output {
+                Output::Send(at, packet) => {
+                    // A full socket buffer loses the datagram, which SSU2 sends again.
+                    if let Some(socket) = socket
+                        && socket.try_send_to(&packet, at).is_ok()
+                    {
+                        self.shared
+                            .sent
+                            .fetch_add(u64::try_from(packet.len()).unwrap_or(0), Ordering::Relaxed);
+                    }
+                }
+                Output::Up { id, router } => {
+                    if let Some(link) = self.links.get_mut(&router)
+                        && let Way::Udp { id: ours, up } = &mut link.way
+                        && *ours == id
+                    {
+                        *up = true;
+                        self.core.link_up(router, now);
+                    }
+                }
+                Output::Down { id, router } => {
+                    if self
+                        .links
+                        .get(&router)
+                        .is_some_and(|link| matches!(link.way, Way::Udp { id: ours, .. } if ours == id))
+                        && let Some(link) = self.links.remove(&router)
+                    {
+                        if link.dialed.is_some() && !link.is_open() {
+                            self.failed.insert((router, Transport::Ssu2), Instant::now());
+                        }
+                        self.core.link_down(router, now);
+                    }
+                }
+                Output::Accepted { id, info } => {
+                    let router = info.hash();
+                    if self.admit(*info) {
+                        self.generation += 1;
+                        let way = Way::Udp { id, up: true };
+                        self.links
+                            .insert(router, LinkTask { generation: self.generation, way, dialed: None });
+                        self.core.link_up(router, now);
+                    } else if let Some(udp) = &mut self.udp {
+                        udp.endpoint.close(id, now);
+                    }
+                }
+                Output::Message(router, message) => self.core.receive(router, message, now),
+                Output::Info(raw) => {
+                    if let Ok(info) = RouterInfo::parse(&raw) {
+                        self.core.netdb.add(info, now);
+                    }
+                }
+                Output::Observed(_) | Output::Block(..) => {}
+            }
+        }
+    }
+
+    /// Where others reach our UDP port, if they can: the port that [`Config::incoming`] gives, or
+    /// ours at the public address.
+    fn udp_public(&self) -> Option<SocketAddr> {
+        let udp = self.udp.as_ref()?;
+        let public = self.public.filter(|_| self.udp_public)?;
+        Some(if self.config.incoming.is_some() { public } else { SocketAddr::new(public.ip(), udp.port) })
     }
 
     /// Signs a new router info.
     fn renew(&mut self) {
         self.renewed = Instant::now();
         let (public, reached, share) = (self.public, self.accepted > 0, self.config.share);
-        if let Ok(info) = describe(&self.keys, &self.door.keys, public, &self.door.iv, reached, share) {
+        let ssu2 = self.udp.as_ref().map(|udp| Ssu2Address {
+            key: *udp.endpoint.static_key(),
+            intro: *udp.endpoint.intro_key(),
+            public: self.udp_public(),
+        });
+        if let Ok(info) =
+            describe(&self.keys, &self.door.keys, public, &self.door.iv, reached, share, ssu2.as_ref())
+        {
             self.core.set_info(info.clone());
+            if let Some(udp) = &mut self.udp {
+                udp.endpoint.set_info(info.clone());
+            }
             self.info = info;
         }
     }
@@ -851,6 +1125,8 @@ impl Driver {
         let counters = self.core.counters();
         let ready = self.core.ready();
         let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.public);
+        let ssu2_links = self.udp.as_ref().map_or(0, |udp| udp.endpoint.sessions());
+        self.failed.retain(|_, at| at.elapsed() < FAILED_FOR);
         if counters.links > 0 {
             self.start_listening(events);
         }
@@ -861,6 +1137,7 @@ impl Driver {
             status.tunnels_ready = ready;
             status.peers = counters.links;
             status.links_accepted = accepted;
+            status.ssu2_links = ssu2_links;
             status.public_address = public;
             status.transit_tunnels = counters.transit.tunnels;
             status.transit_accepted = counters.transit.accepted;
@@ -914,7 +1191,9 @@ impl Driver {
         self.listener = Some(task.abort_handle());
         if self.config.upnp {
             let (ssdp, events) = (self.config.ssdp, events.clone());
-            self.reaching = Some(tokio::spawn(reach(port, ssdp, events)).abort_handle());
+            // UDP is forwarded only if it is on the same port, which is how routers publish it.
+            let udp = self.udp.as_ref().is_some_and(|udp| udp.port == port);
+            self.reaching = Some(tokio::spawn(reach(port, udp, ssdp, events)).abort_handle());
         }
     }
 
@@ -1009,12 +1288,59 @@ fn bind_port(config: &Config) -> Option<TcpListener> {
     None
 }
 
+/// Binds the UDP port for SSU2: the one for links from others if we take them, so that both
+/// transports share a port, else any.
+fn bind_udp(config: &Config) -> Option<std::net::UdpSocket> {
+    let bind = |port: u16| {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        Some(socket)
+    };
+    if let Some((listen, _)) = config.incoming {
+        let socket = std::net::UdpSocket::bind(listen).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        return Some(socket);
+    }
+    if !config.listen {
+        return bind(0);
+    }
+    if config.port != 0 {
+        return bind(config.port).or_else(|| bind(0));
+    }
+    let file = config.data_dir.join(PORT_FILE);
+    let kept = std::fs::read_to_string(&file).ok().and_then(|text| text.trim().parse::<u16>().ok());
+    if let Some(socket) = kept.filter(|port| *port != 0).and_then(bind) {
+        return Some(socket);
+    }
+    for _ in 0..8 {
+        let span = usize::from(PORTS.1 - PORTS.0) + 1;
+        let port = PORTS.0 + u16::try_from(crate::crypto::random_below(span)).unwrap_or(0);
+        // Both transports use the port: it must be free for TCP too.
+        if std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() {
+            continue;
+        }
+        if let Some(socket) = bind(port) {
+            let _ = std::fs::write(&file, format!("{port}\n"));
+            return Some(socket);
+        }
+    }
+    bind(0)
+}
+
+/// The next datagram, or never without a socket.
+async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_from(buffer).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Finds the address that others can dial to reach `port`, and tells the driver: our own if it is
 /// public, else the gateway's, whose port it keeps open for as long as the router runs. Each
 /// renewal asks the gateway's address again, which a provider may change.
-async fn reach(port: u16, ssdp: SocketAddr, events: mpsc::Sender<Event>) {
+async fn reach(port: u16, udp: bool, ssdp: SocketAddr, events: mpsc::Sender<Event>) {
     if let Some(ip) = route_address().filter(|ip| crate::data::is_public(*ip)) {
-        let _ = events.send(Event::Reachable(SocketAddr::new(ip, port), None)).await;
+        let _ = events.send(Event::Reachable(SocketAddr::new(ip, port), None, udp)).await;
         return;
     }
     // No gateway that speaks UPnP: others reach us over links that we open.
@@ -1033,10 +1359,12 @@ async fn reach(port: u16, ssdp: SocketAddr, events: mpsc::Sender<Event>) {
             let _ = events.send(Event::Unmapped("UPnP: the gateway has no public address".into())).await;
             return;
         }
-        match upnp::add_mapping(&gateway, port, lease).await {
+        match upnp::add_mapping(&gateway, Protocol::Tcp, port, lease).await {
             Ok(()) => {
+                // SSU2 is a bonus: without the UDP port, NTCP2 still works.
+                let udp = udp && upnp::add_mapping(&gateway, Protocol::Udp, port, lease).await.is_ok();
                 let at = SocketAddr::new(IpAddr::V4(external), port);
-                let _ = events.send(Event::Reachable(at, Some(gateway.clone()))).await;
+                let _ = events.send(Event::Reachable(at, Some(gateway.clone()), udp)).await;
             }
             Err(error) if lease != 0 && upnp::only_permanent(&error) => {
                 lease = 0;
@@ -1128,6 +1456,16 @@ pub(crate) fn caps(share: u32, public: bool, reached: bool) -> String {
     format!("{class}{reach}{rejecting}")
 }
 
+/// What we publish for SSU2.
+struct Ssu2Address {
+    /// The static key.
+    key: [u8; 32],
+    /// The intro key.
+    intro: [u8; 32],
+    /// Where others reach our UDP port, if they can.
+    public: Option<SocketAddr>,
+}
+
 /// Signs a router info that says what we are: where to dial us, whether that has worked, and what
 /// we share.
 fn describe(
@@ -1137,6 +1475,7 @@ fn describe(
     iv: &[u8; 16],
     reached: bool,
     share: u32,
+    ssu2: Option<&Ssu2Address>,
 ) -> Result<RouterInfo> {
     let caps = caps(share, public.is_some(), reached);
     let options = Mapping::of(&[("caps", &*caps), ("netId", "2"), ("router.version", ROUTER_VERSION)]);
@@ -1150,7 +1489,19 @@ fn describe(
         let options = Mapping::of(&[("caps", "4"), ("s", &key), ("v", "2")]);
         Address { cost: 14, style: "NTCP2".to_owned(), options }
     };
-    RouterInfo::create(keys, now_ms(), &[address], &options)
+    let mut addresses = vec![address];
+    if let Some(ssu2) = ssu2 {
+        let (key, intro) = (base64_encode(&ssu2.key), base64_encode(&ssu2.intro));
+        addresses.push(if let Some(at) = ssu2.public {
+            let (host, port) = (at.ip().to_string(), at.port().to_string());
+            let options = [("host", &*host), ("i", &*intro), ("port", &*port), ("s", &*key), ("v", "2")];
+            Address { cost: 8, style: "SSU2".to_owned(), options: Mapping::of(&options) }
+        } else {
+            let options = Mapping::of(&[("caps", "4"), ("i", &intro), ("s", &key), ("v", "2")]);
+            Address { cost: 14, style: "SSU2".to_owned(), options }
+        });
+    }
+    RouterInfo::create(keys, now_ms(), &addresses, &options)
 }
 
 /// Loads the router's keys, or makes new ones the first time.

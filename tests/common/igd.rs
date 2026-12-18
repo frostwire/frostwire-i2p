@@ -92,7 +92,9 @@ async fn serve(external: &'static str, asked: Arc<Asked>, refusing: bool) -> Soc
                 let action = action.and_then(|rest| rest.split('"').next()).unwrap_or("GET").to_owned();
                 let lease =
                     element(&text, "NewLeaseDuration").map_or_else(String::new, |lease| format!(" {lease}"));
-                asked.calls.lock().unwrap().push(format!("{action}{lease}"));
+                let protocol =
+                    element(&text, "NewProtocol").map_or_else(String::new, |name| format!(" {name}"));
+                asked.calls.lock().unwrap().push(format!("{action}{protocol}{lease}"));
                 // Chunked, as many gateways answer.
                 let answer = format!(
                     "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",

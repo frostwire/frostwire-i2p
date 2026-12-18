@@ -43,11 +43,6 @@ pub const TOKEN_REQUEST: u8 = 10;
 /// Message type: Hole Punch.
 pub const HOLE_PUNCH: u8 = 11;
 
-/// Whether a message type has a long header.
-pub const fn is_long(kind: u8) -> bool {
-    matches!(kind, SESSION_REQUEST | SESSION_CREATED | PEER_TEST | RETRY | TOKEN_REQUEST | HOLE_PUNCH)
-}
-
 /// The two IVs of a packet: the 12 bytes before the last 12, and the last 12.
 fn ivs(packet: &[u8]) -> Result<([u8; 12], [u8; 12])> {
     let len = packet.len();

@@ -97,8 +97,9 @@ fn test_a_router_builds_tunnels_tests_them_and_learns_the_network() {
     assert!(net.run(20, |net| net.cores[0].1.ready()), "no tunnels");
     net.run(300, |_| false);
     let counters = net.cores[0].1.counters();
-    // It knew about 20 of the 40 that are no floodfills, the kind that exploring brings.
-    assert!(counters.routers - counters.floodfills > 30, "{counters:?}");
+    // It knew about 20 of the 40 that are no floodfills, the kind that exploring brings. How many
+    // more it finds in 300 rounds varies: 30 in one run of about 150, so the bar is a bit lower.
+    assert!(counters.routers - counters.floodfills > 25, "{counters:?}");
     assert!(counters.tunnels.inbound >= 2 && counters.tunnels.outbound >= 2, "{counters:?}");
     assert!(counters.tunnels.tests_passed > 10 && counters.tunnels.tests_failed == 0, "{counters:?}");
     // Past the lifetime of the first tunnels there are still some.

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use common::igd::{Asked, DESCRIPTION, gateway};
 
 use i2p::upnp::{
-    Url, add_mapping, control_url, delete_mapping, element, external_address, fault, find_gateway, http_body,
-    location, only_permanent, parse_url,
+    Protocol, Url, add_mapping, control_url, delete_mapping, element, external_address, fault, find_gateway,
+    http_body, location, only_permanent, parse_url,
 };
 use tokio::net::UdpSocket;
 
@@ -98,14 +98,19 @@ fn test_a_gateway_is_found_asked_and_told_to_forward_a_port() {
         assert_eq!(found.service, "urn:schemas-upnp-org:service:WANIPConnection:1");
         assert_eq!((found.control.path.as_str(), found.local), ("/ctl/IPConn", Ipv4Addr::LOCALHOST));
         assert_eq!(external_address(&found).await.unwrap(), Ipv4Addr::new(11, 22, 33, 44));
-        let refused = add_mapping(&found, 9111, 3600).await.unwrap_err();
+        let refused = add_mapping(&found, Protocol::Tcp, 9111, 3600).await.unwrap_err();
         assert!(only_permanent(&refused), "{refused}");
-        add_mapping(&found, 9111, 0).await.unwrap();
-        delete_mapping(&found, 9111).await.unwrap();
+        add_mapping(&found, Protocol::Udp, 9111, 0).await.unwrap();
+        delete_mapping(&found, Protocol::Udp, 9111).await.unwrap();
     });
     let calls = asked.calls.lock().unwrap().clone();
-    let expected =
-        ["GET", "GetExternalIPAddress", "AddPortMapping 3600", "AddPortMapping 0", "DeletePortMapping"];
+    let expected = [
+        "GET",
+        "GetExternalIPAddress",
+        "AddPortMapping TCP 3600",
+        "AddPortMapping UDP 0",
+        "DeletePortMapping UDP",
+    ];
     assert_eq!(calls, expected);
 }
 

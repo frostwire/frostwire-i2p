@@ -1,3 +1,11 @@
+0.1.5 unreleased
+
+  - SSU2, I2P's transport over UDP, next to NTCP2: the handshake with tokens, and sessions
+    with acknowledgements, fragments, retransmission and congestion control. Routers that
+    have only SSU2 can now be hops of our tunnels, and a router with both transports is
+    dialed over either. Our SSU2 address shares the NTCP2 port, which UPnP now forwards for
+    UDP too. Status::ssu2_links counts the links over it.
+
 0.1.4 2026-12-18
 
   - The router now carries traffic for others, as the Java router does and as the I2P

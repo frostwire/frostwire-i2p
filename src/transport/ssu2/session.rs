@@ -27,10 +27,8 @@ use crate::i2np::Message;
 pub const MAX_PAYLOAD: usize = MAX_PACKET - SHORT - TAG_LEN;
 /// Room kept in each data packet for acknowledgements and small blocks.
 const RESERVE: usize = 64;
-/// The data of a first fragment, its 9-byte message header included.
-const FIRST_DATA: usize = MAX_PAYLOAD - RESERVE - 3;
-/// The data of a follow-on fragment.
-const FOLLOW_DATA: usize = MAX_PAYLOAD - RESERVE - 3 - 5;
+/// The smallest packet we make: what an IPv6 path of the smallest MTU, 1280, carries.
+pub const MIN_PACKET: usize = 1280 - 48;
 /// The most fragments of one message: 64 KiB in fragments of about 1.3 KiB.
 const MAX_FRAGMENTS: usize = 64;
 /// Bytes of messages waiting to be sent before new ones are dropped, as a congested link would.
@@ -153,6 +151,8 @@ pub struct Session {
     theirs_id: u64,
     /// Where the other side is.
     pub peer: SocketAddr,
+    /// The largest packet we send to it.
+    max_packet: usize,
     /// The number of our next packet.
     next: u32,
     /// The highest packet number received, and which of the [`WINDOW`] below it came.
@@ -244,6 +244,7 @@ impl Session {
             keys,
             theirs_id,
             peer,
+            max_packet: MAX_PACKET,
             next: 0,
             top: None,
             below: u128x4::default(),
@@ -268,6 +269,17 @@ impl Session {
         }
     }
 
+    /// Sends no packet larger than `size` bytes: for a peer whose MTU is below 1500, or one we
+    /// reach over IPv6. Kept between [`MIN_PACKET`] and the largest we make.
+    pub fn set_max_packet(&mut self, size: usize) {
+        self.max_packet = size.clamp(MIN_PACKET, MAX_PACKET);
+    }
+
+    /// The payload of our largest packet.
+    const fn max_payload(&self) -> usize {
+        self.max_packet.saturating_sub(SHORT + TAG_LEN)
+    }
+
     /// Alice's first packet number is 1: Session Confirmed was 0.
     pub const fn skip_first(&mut self) {
         self.next = 1;
@@ -286,16 +298,19 @@ impl Session {
             return;
         }
         let id = message.id;
-        let fragments = if short.len() <= FIRST_DATA {
+        // Room for the block headers, the acknowledgement and small blocks.
+        let first_data = self.max_payload().saturating_sub(RESERVE + 3);
+        let follow_data = first_data.saturating_sub(5);
+        let fragments = if short.len() <= first_data {
             vec![Fragment { block: Block::I2np(short.clone()), acked: false, flying: false }]
         } else {
-            let (first, rest) = short.split_at(FIRST_DATA);
+            let (first, rest) = short.split_at(first_data);
             let mut fragments = vec![Fragment {
                 block: Block::FirstFragment { id, data: first.to_vec() },
                 acked: false,
                 flying: false,
             }];
-            let parts: Vec<&[u8]> = rest.chunks(FOLLOW_DATA).collect();
+            let parts: Vec<&[u8]> = rest.chunks(follow_data).collect();
             let count = parts.len();
             if count >= MAX_FRAGMENTS {
                 return;
@@ -307,7 +322,7 @@ impl Session {
             }
             fragments
         };
-        self.queued = self.queued.saturating_add(fragments.iter().map(|f| f.block.len()).sum::<usize>());
+        self.queued = self.queued.saturating_add(fragments.iter().map(|f| f.block.size()).sum::<usize>());
         let expires = message.expires.max(now.saturating_add(1000));
         self.outgoing.push_back(Outgoing { id, fragments, expires });
     }
@@ -748,7 +763,7 @@ impl Session {
         self.queued = self
             .outgoing
             .iter()
-            .map(|message| message.fragments.iter().map(|f| f.block.len()).sum::<usize>())
+            .map(|message| message.fragments.iter().map(|f| f.block.size()).sum::<usize>())
             .sum();
     }
 
@@ -765,12 +780,12 @@ impl Session {
     #[allow(clippy::type_complexity)]
     fn fill(&mut self, now: u64) -> (Vec<Block>, Vec<(u32, usize)>, Vec<Block>, bool) {
         let mut blocks = Vec::new();
-        let mut room = MAX_PAYLOAD;
+        let mut room = self.max_payload();
         let ack_now = self.ack_due.is_some_and(|due| due <= now);
         let mut fragments = Vec::new();
         let mut controls = Vec::new();
         while let Some(block) = self.once.front() {
-            let len = block.len();
+            let len = block.size();
             if len > room {
                 break;
             }
@@ -782,7 +797,7 @@ impl Session {
         let window_open = self.in_flight < self.window.0;
         if window_open {
             while let Some(block) = self.controls.front() {
-                let len = block.len();
+                let len = block.size();
                 if len > room.saturating_sub(RESERVE / 2) {
                     break;
                 }
@@ -797,7 +812,7 @@ impl Session {
                     if fragment.acked || fragment.flying {
                         continue;
                     }
-                    let len = fragment.block.len();
+                    let len = fragment.block.size();
                     if len > room.saturating_sub(RESERVE / 2) {
                         break 'messages;
                     }
@@ -811,7 +826,7 @@ impl Session {
         let eliciting = blocks.iter().any(Block::elicits_ack);
         if (ack_now || eliciting || !blocks.is_empty())
             && let Some(ack) = self.ack_block()
-            && ack.len() <= room
+            && ack.size() <= room
         {
             blocks.push(ack);
             self.ack_due = None;

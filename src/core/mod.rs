@@ -273,7 +273,7 @@ impl Core {
         if self.links.contains_key(&router) {
             return true;
         }
-        let Some(info) = self.netdb.get(&router).filter(|info| info.ntcp2().is_some()) else { return false };
+        let Some(info) = self.netdb.get(&router).filter(|info| info.dialable()) else { return false };
         if self.links.len() >= MAX_LINKS {
             return false;
         }

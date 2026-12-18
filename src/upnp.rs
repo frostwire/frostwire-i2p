@@ -6,7 +6,7 @@
 //! Written from the UPnP Device Architecture 1.1 and the WANIPConnection:1 and :2 service
 //! specifications. A search goes out by multicast (SSDP); the gateway answers with the address of
 //! its description; the description names the URL that takes SOAP calls; two calls tell the
-//! gateway's public address and forward a TCP port.
+//! gateway's public address and forward a TCP or UDP port.
 //!
 //! Everything a gateway says is untrusted: answers are bounded, and the description must come from
 //! the address that answered the search, on the local network.
@@ -258,11 +258,31 @@ pub async fn external_address(gateway: &Gateway) -> Result<Ipv4Addr> {
         .ok_or(Error::Invalid("external address of the gateway"))
 }
 
-/// Asks the gateway to forward a TCP port to the same port here, for `lease` seconds; 0 asks for
-/// no end. A gateway that only keeps permanent mappings answers with [`ONLY_PERMANENT`].
-pub async fn add_mapping(gateway: &Gateway, port: u16, lease: u32) -> Result<()> {
+/// The protocol of a port to forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// For NTCP2.
+    Tcp,
+    /// For SSU2.
+    Udp,
+}
+
+impl Protocol {
+    /// Its name in UPnP.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        }
+    }
+}
+
+/// Asks the gateway to forward a port to the same port here, for `lease` seconds; 0 asks for no
+/// end. A gateway that only keeps permanent mappings answers with [`ONLY_PERMANENT`].
+pub async fn add_mapping(gateway: &Gateway, protocol: Protocol, port: u16, lease: u32) -> Result<()> {
+    let protocol = protocol.name();
     let arguments = format!(
-        "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol>\
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol>\
          <NewInternalPort>{port}</NewInternalPort><NewInternalClient>{}</NewInternalClient>\
          <NewEnabled>1</NewEnabled><NewPortMappingDescription>{DESCRIPTION}</NewPortMappingDescription>\
          <NewLeaseDuration>{lease}</NewLeaseDuration>",
@@ -272,9 +292,10 @@ pub async fn add_mapping(gateway: &Gateway, port: u16, lease: u32) -> Result<()>
 }
 
 /// Asks the gateway to stop forwarding the port.
-pub async fn delete_mapping(gateway: &Gateway, port: u16) -> Result<()> {
+pub async fn delete_mapping(gateway: &Gateway, protocol: Protocol, port: u16) -> Result<()> {
+    let protocol = protocol.name();
     let arguments = format!(
-        "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol>"
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol>"
     );
     call(gateway, "DeletePortMapping", &arguments).await.map(drop)
 }

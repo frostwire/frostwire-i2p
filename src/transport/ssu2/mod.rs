@@ -5,9 +5,11 @@
 //!
 //! See <https://i2p.net/en/docs/specs/ssu2/>. `header` protects packet headers, `blocks` reads and
 //! writes payloads, `handshake` makes and reads the handshake and the messages outside sessions,
-//! `session` runs the data phase: acknowledgements, fragments, retransmission and congestion.
+//! `session` runs the data phase: acknowledgements, fragments, retransmission and congestion;
+//! `endpoint` holds every session and handshake of one UDP socket.
 
 pub mod blocks;
+pub mod endpoint;
 pub mod handshake;
 pub mod header;
 pub mod session;

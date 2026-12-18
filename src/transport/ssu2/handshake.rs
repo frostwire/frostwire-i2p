@@ -63,20 +63,8 @@ pub struct Peer {
 impl Peer {
     /// The SSU2 keys of a router address, if it has them.
     pub fn of(address: &Address) -> Option<Self> {
-        Some(Self { static_key: address.static_key()?, intro_key: intro_key(address)? })
+        Some(Self { static_key: address.static_key()?, intro_key: address.intro_key()? })
     }
-}
-
-/// The intro key `i` of an SSU2 address. In NTCP2 addresses the same option holds a 16-byte IV.
-pub fn intro_key(address: &Address) -> Option<[u8; 32]> {
-    crate::encoding::base64_decode(address.options.get("i")?).ok()?.try_into().ok()
-}
-
-/// Whether an address speaks SSU2.
-pub fn is_ssu2(address: &Address) -> bool {
-    matches!(address.style.as_str(), "SSU2" | "SSU")
-        && address.options.get("v").is_some_and(|versions| versions.split(',').any(|v| v == "2"))
-        && Peer::of(address).is_some()
 }
 
 /// The data-phase keys from the chaining key at the end of the handshake.
@@ -96,17 +84,24 @@ pub fn random_id() -> u64 {
     u64::from_be_bytes(random())
 }
 
-/// A payload with at least 8 bytes and some random padding.
+/// A payload with at least 8 bytes, the least a packet carries, and some random padding within
+/// `room` bytes in all. A payload too short gets padding whatever the room.
 pub fn with_padding(mut payload: Vec<u8>, room: usize) -> Vec<u8> {
-    let least = 8usize.saturating_sub(payload.len()).saturating_sub(3);
-    let most = room.saturating_sub(payload.len()).saturating_sub(3).min(MAX_PADDING);
-    if most < least {
+    use crate::crypto::random_below;
+    let free = room.saturating_sub(payload.len());
+    let short = 8usize.saturating_sub(payload.len());
+    if short == 0 {
+        // Padding is optional: some of the time, and only where a block fits.
+        if free < 3 || random_below(2) == 0 {
+            return payload;
+        }
+        let most = free.saturating_sub(3).min(MAX_PADDING);
+        Block::Padding(random_below(most.saturating_add(1))).write(&mut payload);
         return payload;
     }
-    let len = least.saturating_add(crate::crypto::random_below(most.saturating_sub(least).saturating_add(1)));
-    if payload.len() >= 8 && len == 0 && crate::crypto::random_below(2) == 0 {
-        return payload;
-    }
+    let least = short.saturating_sub(3);
+    let most = free.saturating_sub(3).min(MAX_PADDING).max(least);
+    let len = least.saturating_add(random_below(most.saturating_sub(least).saturating_add(1)));
     Block::Padding(len).write(&mut payload);
     payload
 }
@@ -232,11 +227,6 @@ impl Initiator {
         })
     }
 
-    /// The router's intro key, which masks the connection IDs of Session Created and Retry.
-    pub const fn peer_intro(&self) -> &[u8; 32] {
-        &self.peer.intro_key
-    }
-
     /// Whether this packet, its connection ID unmasked with the router's intro key, looks like
     /// the Session Created of this handshake. Nothing is changed: a stray packet must not break
     /// the transcript.
@@ -275,17 +265,22 @@ impl Initiator {
     }
 
     /// Makes Session Confirmed with our router info and `extra` blocks, cut into as many packets
-    /// as it needs, and the keys of the data phase.
+    /// of at most `max_packet` bytes as it needs, and the keys of the data phase.
     ///
     /// # Errors
     /// Before Session Created, or if the router info needs more than 15 packets.
-    pub fn confirm(mut self, info: &RouterInfo, extra: &[Block]) -> Result<(Vec<Vec<u8>>, DataKeys)> {
+    pub fn confirm(
+        mut self,
+        info: &RouterInfo,
+        extra: &[Block],
+        max_packet: usize,
+    ) -> Result<(Vec<Vec<u8>>, DataKeys)> {
         let (key, theirs) = self.created.take().ok_or(Error::Invalid("Session Created is missing"))?;
         let k2 = hkdf1(self.noise.chaining_key(), &[], "SessionConfirmed");
         let mut plain = vec![Block::RouterInfo { data: info.as_bytes().to_vec(), flood: false }];
         plain.extend_from_slice(extra);
         let mut payload = blocks::write(&plain);
-        let room = MAX_PACKET - SHORT;
+        let room = max_packet.clamp(super::session::MIN_PACKET, MAX_PACKET).saturating_sub(SHORT);
         let sealed_len = |payload: usize| payload.saturating_add(32 + 2 * TAG_LEN);
         let total = sealed_len(payload.len());
         let count = total.div_ceil(room);
@@ -294,7 +289,7 @@ impl Initiator {
             // The last fragment must hold at least 24 bytes.
             Block::Padding(24usize.saturating_sub(last)).write(&mut payload);
         } else if count == 1 {
-            payload = with_padding(payload, room - 64);
+            payload = with_padding(payload, room.saturating_sub(64));
         }
         let count = sealed_len(payload.len()).div_ceil(room);
         if count > MAX_FRAGMENTS {
@@ -460,9 +455,9 @@ impl Responder {
         let address = info
             .addresses()
             .iter()
-            .find(|address| is_ssu2(address) && address.static_key() == Some(alice))
+            .find(|address| address.is_ssu2() && address.static_key() == Some(alice))
             .ok_or(Error::Invalid("router info without the SSU2 key it used"))?;
-        let theirs = intro_key(address).ok_or(Error::Invalid("SSU2 address without an intro key"))?;
+        let theirs = address.intro_key().ok_or(Error::Invalid("SSU2 address without an intro key"))?;
         let keys = split(&self.noise, false, &self.our_intro, &theirs);
         Ok((info, blocks, keys))
     }

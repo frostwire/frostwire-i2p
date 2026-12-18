@@ -282,7 +282,7 @@
 //! |---|---|
 //! | [`Router::start`] fails | The data directory cannot be written, the SAM port is taken (use port 0), the SAM address is not loopback, or `router.keys` is damaged. The [`Error`] says which. |
 //! | `known_routers` stays 0 | No reseed host could be reached or used. [`Status::last_error`] starts with `reseeding failed`. The router tries again after 15 minutes; HTTPS to the internet must be allowed. With `reseed(false)` and an empty data directory this is expected. |
-//! | Routers are known, but `peers` stays 0 | A firewall blocks outgoing TCP to arbitrary ports, or the computer's clock is wrong: links fail when two clocks differ by more than 60 seconds. |
+//! | Routers are known, but `peers` stays 0 | A firewall blocks outgoing TCP and UDP to arbitrary ports, or the computer's clock is wrong: links fail when two clocks differ by more than 60 seconds. |
 //! | `peers` grows, but `tunnels_ready` stays false | Builds are refused or lost. Some always are: compare `builds_succeeded` with `builds_sent` and give it a few minutes. |
 //! | `SESSION STATUS RESULT=DUPLICATED_ID` | Another connection holds a session with this `ID`. |
 //! | `NAMING REPLY RESULT=KEY_NOT_FOUND` | The destination is offline, or the name is not in `hosts.txt`. |
@@ -295,9 +295,10 @@
 //!
 //! What the router does not do today:
 //!
-//! - It talks to other routers over NTCP2 (TCP) and IPv4 only: no SSU2, no IPv6. Without SSU2 it
-//!   cannot test whether others reach it, so it says so only after somebody has; and behind a gateway
-//!   without UPnP nobody can dial it at all.
+//! - It talks to other routers over NTCP2 (TCP) and SSU2 (UDP), on IPv4 only. SSU2 has no peer tests
+//!   and no relays yet: the router cannot test whether others reach it, so it says so only after
+//!   somebody has; behind a gateway without UPnP nobody can dial it; and routers that others reach
+//!   only through introducers it cannot dial either.
 //! - It carries traffic for others, but keeps no part of the NetDB for them: it is never a floodfill.
 //! - SAM has streams only: no datagrams, and nothing from version 3.2 on.
 //! - There are no encrypted lease sets (the long `.b32.i2p` names), no post-quantum handshakes, and no

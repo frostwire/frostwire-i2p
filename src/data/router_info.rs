@@ -53,6 +53,29 @@ impl Address {
             && self.iv().is_some()
             && self.socket().is_some_and(|at| at.is_ipv4() && is_public(at.ip()))
     }
+
+    /// The intro key of an SSU2 address. (In NTCP2 addresses the same option holds a 16-byte IV.)
+    pub fn intro_key(&self) -> Option<[u8; 32]> {
+        base64_decode(self.options.get("i")?).ok()?.try_into().ok()
+    }
+
+    /// Whether this address speaks SSU2 and has its keys, with or without a host.
+    pub fn is_ssu2(&self) -> bool {
+        matches!(self.style.as_str(), "SSU2" | "SSU")
+            && self.options.get("v").is_some_and(|versions| versions.split(',').any(|v| v == "2"))
+            && self.static_key().is_some()
+            && self.intro_key().is_some()
+    }
+
+    /// Whether this is an SSU2 address we can dial: a public IPv4 address, version 2, with keys.
+    pub fn dialable_ssu2(&self) -> bool {
+        self.is_ssu2() && self.socket().is_some_and(|at| at.is_ipv4() && is_public(at.ip()))
+    }
+
+    /// The MTU an address publishes, if it says.
+    pub fn mtu(&self) -> Option<usize> {
+        self.options.get("mtu")?.parse().ok()
+    }
 }
 
 /// Whether an address can exist on the public internet. A RouterInfo is untrusted, and must not be
@@ -199,9 +222,19 @@ impl RouterInfo {
         self.0.addresses.iter().find(|address| address.dialable_ntcp2())
     }
 
+    /// The first SSU2 address we can dial.
+    pub fn ssu2(&self) -> Option<&Address> {
+        self.0.addresses.iter().find(|address| address.dialable_ssu2())
+    }
+
+    /// Whether we can dial this router over either transport.
+    pub fn dialable(&self) -> bool {
+        self.ntcp2().is_some() || self.ssu2().is_some()
+    }
+
     /// The /16 network of its dialable address, so a tunnel never takes two hops from one network.
     pub fn network(&self) -> Option<[u8; 2]> {
-        match self.ntcp2()?.socket()?.ip() {
+        match self.ntcp2().or_else(|| self.ssu2())?.socket()?.ip() {
             IpAddr::V4(v4) => {
                 let [a, b, ..] = v4.octets();
                 Some([a, b])

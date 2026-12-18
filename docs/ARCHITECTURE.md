@@ -4,7 +4,7 @@
 |---|---|
 | `router` | Public API. Owns the tokio runtime, the sockets and the clock. |
 | `core` | The brain: a state machine without sockets, clocks or tasks. Takes messages, link events and time; returns `Action`s (dial, send, close). `tunnels` keeps the pools, `lookups` searches the NetDB, `client` runs local destinations, `transit` the tunnels of others that we are a hop of. |
-| `transport` | NTCP2: `ntcp2` is the handshake and frames without I/O, `link` the socket. |
+| `transport` | NTCP2: `ntcp2` is the handshake and frames without I/O, `link` the socket. SSU2 in `ssu2`, all without I/O: `header` and `blocks` the packet format, `handshake` both sides of it, `session` the data phase, `endpoint` every session of one UDP socket. The driver in `router` owns the socket. |
 | `tunnel` | Build records for creators (`build`) and hops (`hop`), AES layers, fragmentation. |
 | `upnp` | Asking the home gateway for its address and a forwarded port; parsers without I/O, then the calls. |
 | `garlic` | Payload format, one-way messages to routers, tagged answers; `ratchet` holds sessions. |
@@ -22,6 +22,11 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
   as most users are behind a firewall. With `Config::incoming` others can dial us too, but that does
   not make them hops: whoever wants to sit next to us could simply knock. Inbound tunnels are built first, then outbound ones whose answers come
   back through them.
+- **Either transport.** A router with both an NTCP2 and an SSU2 address is dialed over either, at
+  random; after a failed dial we take the other one for ten minutes. Both use one port number, so
+  that one UPnP request per protocol opens them.
+- **SSU2 keeps no state for strangers.** A router without a token from us gets a Retry with one,
+  so a spoofed source address costs us a packet, not a handshake. Tokens are single use.
 - **Two routers that dial each other at once** both keep the link that the smaller hash dialed. If each
   chose for itself, they could close both. A second link later replaces the first: the other router
   would not dial if it still had it.
