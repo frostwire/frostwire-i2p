@@ -1,6 +1,6 @@
 [package]
 name = "frostwire-i2p"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.100"
 description = "An embeddable I2P router in Rust: NTCP2, ECIES tunnels, garlic routing, streaming and a SAM v3 bridge, ported from the Java I2P router for FrostWire"

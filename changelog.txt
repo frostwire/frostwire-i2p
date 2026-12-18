@@ -1,4 +1,4 @@
-0.1.5 unreleased
+0.1.5 2026-12-18
 
   - SSU2, I2P's transport over UDP, next to NTCP2: the handshake with tokens, and sessions
     with acknowledgements, fragments, retransmission and congestion control. Routers that
