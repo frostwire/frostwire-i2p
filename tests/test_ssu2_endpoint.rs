@@ -242,6 +242,19 @@ fn data(n: usize, fill: u8) -> Message {
 }
 
 #[test]
+fn test_outbound_only_ignores_new_handshakes_but_can_still_dial() {
+    let mut net = Net::new();
+    net.nodes[1].endpoint.set_listening(false);
+    net.dial();
+    net.run(1_000, |_| true);
+    assert_eq!(net.nodes[1].sent, 0);
+    assert!(net.nodes[1].accepted().is_empty());
+    let id = net.dial_between(1, 0);
+    net.run(1_000, |_| true);
+    assert_eq!(net.nodes[1].ups(), vec![id]);
+}
+
+#[test]
 fn test_a_dial_opens_a_session_both_ways_and_the_next_needs_no_token_request() {
     let mut net = Net::new();
     let id = net.dial();

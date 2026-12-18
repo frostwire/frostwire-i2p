@@ -1,5 +1,6 @@
 0.1.5 2026-12-18
 
+  - Config::listen(false) keeps both transports outbound-only, even when peers see a public port.
   - SSU2, I2P's transport over UDP, next to NTCP2: the handshake with tokens, and sessions
     with acknowledgements, fragments, retransmission and congestion control. Routers that
     have only SSU2 can now be hops of our tunnels, and a router with both transports is

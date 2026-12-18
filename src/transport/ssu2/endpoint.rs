@@ -206,6 +206,8 @@ pub struct Endpoint {
     address: Option<SocketAddr>,
     /// Whether our router info says that others can dial us.
     reachable: bool,
+    /// Whether to answer new inbound handshakes.
+    listening: bool,
     /// Whether the driver can send to IPv6 addresses.
     ipv6: bool,
     /// Where addresses from other routers lead.
@@ -234,6 +236,7 @@ impl Endpoint {
             relays: Relays::default(),
             address: None,
             reachable,
+            listening: true,
             ipv6: false,
             route: std::sync::Arc::new(|at| at),
             out: VecDeque::new(),
@@ -290,6 +293,11 @@ impl Endpoint {
     #[doc(hidden)]
     pub fn set_route(&mut self, route: Route) {
         self.route = route;
+    }
+
+    /// Whether to answer new inbound handshakes.
+    pub fn set_listening(&mut self, listening: bool) {
+        self.listening = listening;
     }
 
     /// Whether the driver can send to IPv6 addresses: then we test them, and help others test
@@ -564,8 +572,8 @@ impl Endpoint {
             peek(&packet, &self.intro).filter(super::header::Header::is_ours).map(|h| h.kind)
         {
             match kind {
-                SESSION_REQUEST => self.on_request(from, &mut packet, now),
-                TOKEN_REQUEST => self.on_token_request(from, &mut packet, now),
+                SESSION_REQUEST if self.listening => self.on_request(from, &mut packet, now),
+                TOKEN_REQUEST if self.listening => self.on_token_request(from, &mut packet, now),
                 PEER_TEST => self.on_peer_test(from, &mut packet, now),
                 HOLE_PUNCH => self.on_hole_punch(from, &mut packet, now),
                 _ => self.on_dialing(from, datagram, now),

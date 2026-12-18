@@ -352,6 +352,19 @@ fn among(name: &str, infos: Vec<RouterInfo>, config: impl FnOnce(Config) -> Conf
 }
 
 #[test]
+fn test_outbound_only_does_not_publish_an_observed_udp_address() {
+    let runtime = Runtime::new().unwrap();
+    let helpers = cast(&runtime, &["BC", "C", "C", "B", "B"], false, false);
+    let (router, dir) = among("outbound-only", helpers[..3].to_vec(), |c| c.ipv6(false).listen(false));
+    let status = wait(&router, |s| s.ssu2_links >= 2 && s.uptime >= Duration::from_secs(5));
+    assert_eq!(status.udp_reachability, None);
+    let info = status.info.unwrap();
+    assert!(info.ssu2().is_none() && info.introduced().is_none() && info.caps().contains('U'));
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn test_a_firewalled_router_finds_so_and_publishes_introducers() {
     let runtime = Runtime::new().unwrap();
     // We know a Bob and two more that introduce; the Charlies we do not know, or they would refuse

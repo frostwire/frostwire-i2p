@@ -195,7 +195,7 @@ impl Config {
     }
 
     /// Turns accepting links from other routers on or off. Off, the router dials every link itself
-    /// and tells the network that it cannot be dialed.
+    /// and tells the network that it cannot be dialed. This overrides an explicit incoming address.
     ///
     /// The router starts to listen once it has met other routers, on [`Config::port`], and with
     /// [`Config::upnp`] finds out the public address that leads there. Others can then reach it
@@ -221,10 +221,8 @@ impl Config {
         self
     }
 
-    /// Turns finding the public address on or off. On, a computer with a public address of its own
-    /// publishes that; behind a home gateway the router asks it with UPnP to forward the port, and
-    /// to stop again when the router stops. Without either, nobody can dial us: the router still
-    /// works, and others reach it over links it opened.
+    /// Controls IPv4 interface discovery and UPnP port forwarding. SSU2 peer tests are
+    /// independent. Use [`Config::listen`] to disable inbound links on both transports.
     ///
     /// ```
     /// assert!(!i2p::Config::new("i2p-data").upnp(false).upnp);
@@ -445,9 +443,12 @@ impl Router {
     /// dialed is decided before, so private addresses stay off limits.
     #[doc(hidden)]
     pub fn start_via(
-        config: Config,
+        mut config: Config,
         route: impl Fn(SocketAddr) -> SocketAddr + Send + Sync + 'static,
     ) -> Result<Self> {
+        if !config.listen {
+            config.incoming = None;
+        }
         if config.sam.is_some_and(|at| !at.ip().is_loopback()) {
             return Err(Error::Invalid("the SAM bridge must listen on a loopback address"));
         }
@@ -802,6 +803,7 @@ impl Driver {
             port,
             endpoint: {
                 let mut endpoint = Endpoint::new(keys.clone(), ssu2_keys, intro, info.clone());
+                endpoint.set_listening(config.listen);
                 endpoint.set_route(route.clone());
                 endpoint.set_ipv6(ipv6.is_some());
                 endpoint
@@ -1285,6 +1287,9 @@ impl Driver {
     /// The address whose UDP port to test: the one that UPnP or [`Config::incoming`] gave, else
     /// a public one that two routers or more say they see us at.
     fn udp_candidate(&self) -> Option<SocketAddr> {
+        if !self.config.listen {
+            return None;
+        }
         self.udp_public().or_else(|| {
             let mut votes: HashMap<SocketAddr, usize> = HashMap::new();
             for at in self.observed.values().filter(|at| at.is_ipv4() && crate::data::is_public(at.ip())) {
@@ -1311,6 +1316,9 @@ impl Driver {
 
     /// Our IPv6 address with the UDP port, if we use IPv6: there is no NAT to find it through.
     fn udp6_candidate(&self) -> Option<SocketAddr> {
+        if !self.config.listen {
+            return None;
+        }
         Some(SocketAddr::new(self.ipv6?, self.udp.as_ref()?.port))
     }
 
@@ -1485,6 +1493,11 @@ impl Driver {
         let Some(listener) = bind_port(&self.config) else {
             self.shared.update(|status| status.last_error = Some("no port to accept links on".into()));
             self.config.listen = false;
+            if let Some(udp) = &mut self.udp {
+                udp.endpoint.set_listening(false);
+                udp.endpoint.want_introducers(false, now_ms());
+            }
+            self.renew();
             return;
         };
         let Ok(port) = listener.local_addr().map(|at| at.port()) else { return };
