@@ -327,9 +327,13 @@ impl Session {
         self.outgoing.push_back(Outgoing { id, fragments, expires });
     }
 
-    /// Queues a block that must arrive, such as a relay or peer test block.
+    /// Queues a block that must arrive, such as a relay or peer test block. One too big for a
+    /// packet is dropped.
     pub fn send_control(&mut self, block: Block) {
-        self.controls.push_back(block);
+        // A block that no packet holds would block the queue for good.
+        if block.size() <= self.max_payload().saturating_sub(RESERVE) {
+            self.controls.push_back(block);
+        }
     }
 
     /// Queues a block to send once.

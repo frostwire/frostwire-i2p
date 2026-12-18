@@ -24,8 +24,8 @@ use crate::i2np::{Message, seconds};
 use crate::netdb::NetDb;
 use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
-use crate::transport::ssu2;
 use crate::transport::ssu2::endpoint::{Endpoint, Output};
+use crate::transport::ssu2::peer_test::Reachability;
 use crate::upnp::{self, Gateway, Protocol};
 
 /// The protocol version we claim, because we behave like it.
@@ -71,11 +71,17 @@ const KEEPALIVE: Duration = Duration::from_secs(100);
 /// A link that brings nothing for this long is dead.
 const LINK_DEAD: Duration = Duration::from_mins(15);
 /// How long stopping may take before remaining tasks are cut off.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to prefer the other transport to a router after a dial failed.
 const FAILED_FOR: Duration = Duration::from_mins(10);
 /// Datagrams read in one go before the driver looks at anything else.
 const DATAGRAMS_AT_ONCE: usize = 64;
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the router asks others whether they reach its UDP port.
+const RETEST: Duration = Duration::from_mins(20);
+/// How soon a peer test that told nothing is tried again.
+const RETEST_UNKNOWN: Duration = Duration::from_mins(1);
+/// Routers whose word on our address we keep.
+const MAX_OBSERVERS: usize = 32;
 
 /// Settings of a [`Router`].
 ///
@@ -282,6 +288,9 @@ pub struct Status {
     pub links_accepted: u64,
     /// Open links over SSU2, I2P's transport over UDP. The rest are NTCP2, over TCP.
     pub ssu2_links: usize,
+    /// Whether others reach our UDP port, as the last peer test found; None before one ended.
+    /// Other routers run the test for us, and it repeats every 20 minutes.
+    pub udp_reachability: Option<Reachability>,
     /// The address others dial to reach us, once known; see [`Config::upnp`].
     pub public_address: Option<SocketAddr>,
     /// Tunnels of other routers that this one is a hop of now; see [`Config::share`].
@@ -681,8 +690,12 @@ struct Driver {
     mapping: Option<(Gateway, u16, bool)>,
     /// SSU2, unless no UDP port could be had.
     udp: Option<Udp>,
-    /// Whether others can reach our UDP port.
+    /// Whether the address that UPnP or [`Config::incoming`] gave takes UDP.
     udp_public: bool,
+    /// Where routers say they see us, by router.
+    observed: HashMap<Hash, SocketAddr>,
+    /// The last peer test: the address, what it found, when.
+    udp_tested: Option<(SocketAddr, Reachability, Instant)>,
     /// When a dial over a transport to a router last failed.
     failed: HashMap<(Hash, Transport), Instant>,
 }
@@ -710,7 +723,7 @@ impl Driver {
             socket: None,
             unstarted: Some(unstarted),
             port,
-            endpoint: Endpoint::new(ssu2_keys, intro, info.clone()),
+            endpoint: Endpoint::new(keys.clone(), ssu2_keys, intro, info.clone()),
         });
         let mut netdb = NetDb::new(info.hash());
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
@@ -737,6 +750,8 @@ impl Driver {
             reaching: None,
             mapping: None,
             udp_public: public.is_some(),
+            observed: HashMap::new(),
+            udp_tested: None,
             udp,
             failed: HashMap::new(),
         })
@@ -919,12 +934,11 @@ impl Driver {
             (true, true) => crate::crypto::random_below(2) == 0,
         };
         if by_udp
-            && let Some(address) = info.ssu2()
-            && let (Some(at), Some(peer)) = (address.socket(), ssu2::handshake::Peer::of(address))
+            && let Some(at) = info.ssu2().and_then(Address::socket)
             && let Some(udp) = &mut self.udp
         {
             self.generation += 1;
-            let id = udp.endpoint.dial(router, peer, (self.route)(at), address.mtu(), now_ms());
+            let id = udp.endpoint.dial(info, (self.route)(at), now_ms());
             let way = Way::Udp { id, up: false };
             self.links
                 .insert(router, LinkTask { generation: self.generation, way, dialed: Some(Instant::now()) });
@@ -1087,7 +1101,19 @@ impl Driver {
                         self.core.netdb.add(info, now);
                     }
                 }
-                Output::Observed(_) | Output::Block(..) => {}
+                Output::Observed(router, at) => {
+                    if self.observed.len() < MAX_OBSERVERS || self.observed.contains_key(&router) {
+                        self.observed.insert(router, at);
+                    }
+                }
+                Output::Tested(outcome) => {
+                    let before = self.udp_published();
+                    self.udp_tested = Some((outcome.tested, outcome.result, Instant::now()));
+                    if self.udp_published() != before {
+                        self.renew();
+                    }
+                }
+                Output::Block(..) => {}
             }
         }
     }
@@ -1100,6 +1126,45 @@ impl Driver {
         Some(if self.config.incoming.is_some() { public } else { SocketAddr::new(public.ip(), udp.port) })
     }
 
+    /// The address whose UDP port to test: the one that UPnP or [`Config::incoming`] gave, else
+    /// a public one that two routers or more say they see us at.
+    fn udp_candidate(&self) -> Option<SocketAddr> {
+        self.udp_public().or_else(|| {
+            let mut votes: HashMap<SocketAddr, usize> = HashMap::new();
+            for at in self.observed.values().filter(|at| at.is_ipv4() && crate::data::is_public(at.ip())) {
+                *votes.entry(*at).or_default() += 1;
+            }
+            votes
+                .into_iter()
+                .filter(|(_, votes)| *votes >= 2)
+                .max_by_key(|(_, votes)| *votes)
+                .map(|(at, _)| at)
+        })
+    }
+
+    /// The address we publish for SSU2: the candidate once a peer test found it reachable, or the
+    /// one that UPnP or [`Config::incoming`] gave unless a test found it is not.
+    fn udp_published(&self) -> Option<SocketAddr> {
+        let candidate = self.udp_candidate()?;
+        match self.udp_tested.filter(|(at, ..)| *at == candidate).map(|(_, result, _)| result) {
+            Some(Reachability::Reachable) => Some(candidate),
+            Some(Reachability::Firewalled | Reachability::SymmetricNat) => None,
+            Some(Reachability::Unknown) | None => self.udp_public(),
+        }
+    }
+
+    /// Asks others whether they reach our UDP port, when it is time to.
+    fn peer_test(&mut self) {
+        let Some(candidate) = self.udp_candidate() else { return };
+        let due = self.udp_tested.is_none_or(|(at, result, when)| {
+            let again = if result == Reachability::Unknown { RETEST_UNKNOWN } else { RETEST };
+            at != candidate || when.elapsed() >= again
+        });
+        if due && let Some(udp) = &mut self.udp {
+            udp.endpoint.peer_test(candidate, now_ms());
+        }
+    }
+
     /// Signs a new router info.
     fn renew(&mut self) {
         self.renewed = Instant::now();
@@ -1107,7 +1172,7 @@ impl Driver {
         let ssu2 = self.udp.as_ref().map(|udp| Ssu2Address {
             key: *udp.endpoint.static_key(),
             intro: *udp.endpoint.intro_key(),
-            public: self.udp_public(),
+            public: self.udp_published(),
         });
         if let Ok(info) =
             describe(&self.keys, &self.door.keys, public, &self.door.iv, reached, share, ssu2.as_ref())
@@ -1126,6 +1191,8 @@ impl Driver {
         let ready = self.core.ready();
         let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.public);
         let ssu2_links = self.udp.as_ref().map_or(0, |udp| udp.endpoint.sessions());
+        let udp_reachability = self.udp_tested.map(|(_, result, _)| result);
+        self.peer_test();
         self.failed.retain(|_, at| at.elapsed() < FAILED_FOR);
         if counters.links > 0 {
             self.start_listening(events);
@@ -1138,6 +1205,7 @@ impl Driver {
             status.peers = counters.links;
             status.links_accepted = accepted;
             status.ssu2_links = ssu2_links;
+            status.udp_reachability = udp_reachability;
             status.public_address = public;
             status.transit_tunnels = counters.transit.tunnels;
             status.transit_accepted = counters.transit.accepted;
@@ -1477,7 +1545,8 @@ fn describe(
     share: u32,
     ssu2: Option<&Ssu2Address>,
 ) -> Result<RouterInfo> {
-    let caps = caps(share, public.is_some(), reached);
+    let reachable = public.is_some() || ssu2.is_some_and(|ssu2| ssu2.public.is_some());
+    let caps = caps(share, reachable, reached);
     let options = Mapping::of(&[("caps", &*caps), ("netId", "2"), ("router.version", ROUTER_VERSION)]);
     let key = base64_encode(transport.public());
     let address = if let Some(at) = public {
@@ -1494,7 +1563,9 @@ fn describe(
         let (key, intro) = (base64_encode(&ssu2.key), base64_encode(&ssu2.intro));
         addresses.push(if let Some(at) = ssu2.public {
             let (host, port) = (at.ip().to_string(), at.port().to_string());
-            let options = [("host", &*host), ("i", &*intro), ("port", &*port), ("s", &*key), ("v", "2")];
+            // B: we help others test whether they can be reached.
+            let options =
+                [("caps", "B"), ("host", &*host), ("i", &*intro), ("port", &*port), ("s", &*key), ("v", "2")];
             Address { cost: 8, style: "SSU2".to_owned(), options: Mapping::of(&options) }
         } else {
             let options = Mapping::of(&[("caps", "4"), ("i", &intro), ("s", &key), ("v", "2")]);

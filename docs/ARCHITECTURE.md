@@ -27,6 +27,11 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
   that one UPnP request per protocol opens them.
 - **SSU2 keeps no state for strangers.** A router without a token from us gets a Retry with one,
   so a spoofed source address costs us a packet, not a handshake. Tokens are single use.
+- **Peer tests decide what we publish over UDP.** UPnP saying it forwards the port, or routers
+  saying where they see us, is not enough: the SSU2 address carries a host only once a peer test
+  found it reachable, or, for an address from UPnP or `Config::incoming`, until a test finds it is
+  not. A test that tells nothing changes nothing and runs again a minute later. We test one
+  address at a time, and help others only from a public address (capability `B`).
 - **Two routers that dial each other at once** both keep the link that the smaller hash dialed. If each
   chose for itself, they could close both. A second link later replaces the first: the other router
   would not dial if it still had it.

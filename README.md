@@ -34,7 +34,8 @@ Experimental. Nobody has reviewed it for anonymity: do not rely on it where that
 | NTCP2, incoming links | on: listens once in contact, publishes its own address if public, else asks the gateway with UPnP to forward the port; `Config::incoming` for a known address | no: tested on loopback and against a UPnP gateway written from the specification, never by a router on the live network |
 | SSU2, outgoing sessions: tokens, handshake, acknowledgements, fragments, retransmission, congestion window, path validation | works; a router that has both transports is dialed over either at random | yes: 9 of 12 links in a 4-minute run, with tunnels built and tested over them (2026-12-18) |
 | SSU2, incoming sessions | on, on the NTCP2 port, published with it | no: tested on loopback only |
-| SSU2 peer testing, relays and introducers | missing: firewalled routers cannot be dialed, nor can we behind a NAT | |
+| SSU2 peer testing, in all three roles | works: the router asks others whether they reach its UDP port, every 20 minutes, and publishes the address only if they do (`Status::udp_reachability`); it helps others test theirs when it can be reached | no: tested in memory, with firewalls and symmetric NATs written into the test, never on the live network |
+| SSU2 relays and introducers | missing: firewalled routers cannot be dialed, nor can we be behind a NAT | |
 | IPv6 | missing | |
 | Short ECIES tunnel builds, pools, tests | works | yes |
 | NetDB lookups, exploring, publishing | works | yes |

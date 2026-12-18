@@ -5,6 +5,10 @@
     have only SSU2 can now be hops of our tunnels, and a router with both transports is
     dialed over either. Our SSU2 address shares the NTCP2 port, which UPnP now forwards for
     UDP too. Status::ssu2_links counts the links over it.
+  - SSU2 peer tests, in all three roles. The router asks others every 20 minutes whether
+    they reach its UDP port, at the address UPnP gave or the one two routers or more say
+    they see; it publishes that address only if they do, and helps others test theirs.
+    Status::udp_reachability says what the last test found.
 
 0.1.4 2026-12-18
 

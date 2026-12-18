@@ -101,21 +101,22 @@ async fn serve_with(number: usize, seen: Arc<Seen>, extra: Vec<Address>) -> Serv
     served
 }
 
-/// The directory of a router that knows 12 others, which are running.
-/// A router that speaks only SSU2, on a UDP socket on loopback, and echoes what it gets.
+/// A router that speaks only SSU2, on a UDP socket on loopback, and echoes what it gets. It helps
+/// with peer tests.
 async fn serve_udp(number: usize, seen: Arc<Seen>) -> RouterInfo {
     use i2p::transport::ssu2::endpoint::{Endpoint, Output};
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = socket.local_addr().unwrap().port().to_string();
     let (keys, transport, intro) = (Keys::router(), KeyPair::generate(), random::<32>());
     let (host, key) = (format!("11.{number}.8.8"), base64_encode(transport.public()));
+    let intro64 = base64_encode(&intro);
     let options =
-        [("host", &*host), ("port", &*port), ("s", &*key), ("i", &*base64_encode(&intro)), ("v", "2")];
+        [("caps", "B"), ("host", &*host), ("port", &*port), ("s", &*key), ("i", &*intro64), ("v", "2")];
     let address = Address { cost: 10, style: "SSU2".into(), options: Mapping::of(&options) };
     let caps = if number.is_multiple_of(2) { "XfR" } else { "PR" };
     let options = Mapping::of(&[("caps", caps), ("netId", "2"), ("router.version", "0.9.71")]);
     let info = RouterInfo::create(&keys, now_ms(), &[address], &options).unwrap();
-    let mut endpoint = Endpoint::new(transport, intro, info.clone());
+    let mut endpoint = Endpoint::new(keys, transport, intro, info.clone());
     tokio::spawn(async move {
         let mut sessions = std::collections::HashMap::new();
         let mut buffer = vec![0; 2048];
@@ -149,6 +150,7 @@ async fn serve_udp(number: usize, seen: Arc<Seen>) -> RouterInfo {
     info
 }
 
+/// The directory of a router that knows 12 others, which are running.
 fn surrounded(name: &str, runtime: &Runtime, seen: &Arc<Seen>) -> (PathBuf, Vec<Served>) {
     let (dir, mut netdb) = (data_dir(name), NetDb::default());
     let served: Vec<_> = (0..12).map(|number| runtime.block_on(serve(number, seen.clone()))).collect();
@@ -240,6 +242,31 @@ fn test_a_router_links_over_ssu2_to_routers_that_have_only_that() {
         assert!(Instant::now() < end, "nobody heard a goodbye");
         std::thread::sleep(Duration::from_millis(20));
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_router_asks_others_whether_they_reach_its_udp_port() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let seen = Arc::new(Seen::default());
+    let (dir, mut netdb) = (data_dir("peer-test"), NetDb::default());
+    for number in 0..4 {
+        assert!(netdb.add(runtime.block_on(serve_udp(number, seen.clone())), now_ms()));
+    }
+    netdb.save(&dir.join("netdb.dat")).unwrap();
+    // The routers that help see us on loopback, not at the address we publish: Bob refuses, and
+    // the test tells nothing, so the address stays published.
+    let (listen, public) = ("127.0.0.1:0".parse().unwrap(), "11.99.0.1:9111".parse().unwrap());
+    let config = Config::new(&dir).reseed(false).upnp(false).incoming(listen, public);
+    let router = Router::start_via(config, home).unwrap();
+    let status = wait(&router, |s| s.udp_reachability.is_some());
+    assert_eq!(status.udp_reachability, Some(i2p::Reachability::Unknown));
+    let dialers = seen.dialers.lock().unwrap().clone();
+    let ssu2 = dialers.last().unwrap().ssu2().unwrap().clone();
+    assert_eq!((ssu2.socket(), ssu2.options.get("caps")), (Some(public), Some("B")));
+    // Reachable, so no U; nobody dialed us yet, so no R.
+    assert_eq!(dialers.last().unwrap().caps(), "M");
+    router.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -376,7 +403,6 @@ fn test_others_can_dial_a_router_that_listens() {
 #[test]
 fn test_others_can_dial_a_router_that_listens_over_ssu2() {
     use i2p::transport::ssu2::endpoint::{Endpoint, Output};
-    use i2p::transport::ssu2::handshake::Peer as Ssu2Peer;
     let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
     let (router, info, _served, dir) = open_router("open-udp", &runtime, &seen);
     wait(&router, |status| status.peers == 12);
@@ -398,9 +424,8 @@ fn test_others_can_dial_a_router_that_listens_over_ssu2() {
         let ours = Address { cost: 10, style: "SSU2".into(), options: Mapping::of(&options) };
         let options = Mapping::of(&[("caps", "PR"), ("netId", "2"), ("router.version", "0.9.71")]);
         let stranger = RouterInfo::create(&keys, now_ms(), &[ours], &options).unwrap();
-        let mut endpoint = Endpoint::new(transport, intro, stranger);
-        let peer = Ssu2Peer::of(&address).unwrap();
-        let id = endpoint.dial(info.hash(), peer, home(address.socket().unwrap()), None, now_ms());
+        let mut endpoint = Endpoint::new(keys, transport, intro, stranger);
+        let id = endpoint.dial(&info, home(address.socket().unwrap()), now_ms());
         let mut buffer = vec![0; 2048];
         let end = Instant::now() + Duration::from_secs(20);
         while Instant::now() < end {

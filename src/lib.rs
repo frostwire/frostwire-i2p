@@ -238,6 +238,9 @@
 //! UPnP, or behind a provider's NAT, nobody can dial it, and it says so; forward the port by hand
 //! and give it to [`Config::incoming`] in that case.
 //!
+//! Over UDP, the router also asks other routers every 20 minutes whether they reach it, and publishes
+//! its UDP address only if they do; [`Status::udp_reachability`] says what they found.
+//!
 //! [`Status::public_address`] says where others dial, [`Status::transit_tunnels`] and
 //! [`Status::transit_bytes`] what the router carries. Tunnels last ten minutes, and those that run
 //! through a router break when it stops. [`Router::stop_gracefully`] lets them end first:
@@ -295,10 +298,10 @@
 //!
 //! What the router does not do today:
 //!
-//! - It talks to other routers over NTCP2 (TCP) and SSU2 (UDP), on IPv4 only. SSU2 has no peer tests
-//!   and no relays yet: the router cannot test whether others reach it, so it says so only after
-//!   somebody has; behind a gateway without UPnP nobody can dial it; and routers that others reach
-//!   only through introducers it cannot dial either.
+//! - It talks to other routers over NTCP2 (TCP) and SSU2 (UDP), on IPv4 only. SSU2 has no relays
+//!   yet: behind a gateway without UPnP nobody can dial the router, and routers that others reach
+//!   only through introducers it cannot dial either. Peer tests check the UDP port only; whether
+//!   others reach the TCP port, the router learns once somebody has.
 //! - It carries traffic for others, but keeps no part of the NetDB for them: it is never a floodfill.
 //! - SAM has streams only: no datagrams, and nothing from version 3.2 on.
 //! - There are no encrypted lease sets (the long `.b32.i2p` names), no post-quantum handshakes, and no
@@ -347,6 +350,7 @@ pub mod wire;
 
 pub use error::{Error, Result};
 pub use router::{Config, Router, State, Status};
+pub use transport::ssu2::peer_test::Reachability;
 
 /// The README's example, compiled by `cargo test --doc` so that it stays true.
 #[cfg(doctest)]

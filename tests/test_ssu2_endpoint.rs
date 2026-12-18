@@ -1,17 +1,18 @@
 // Created by Angel Leon (@gubatron)
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
-//! Two SSU2 endpoints that exchange datagrams in memory: dials with and without a token, lost
-//! handshake packets, refusals, and sessions that end.
+//! SSU2 endpoints that exchange datagrams in memory: dials with and without a token, lost
+//! handshake packets, refusals, sessions that end, and peer tests behind firewalls and NATs.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 
+use i2p::Reachability;
 use i2p::crypto::{KeyPair, random};
 use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
 use i2p::i2np::{Body, Message};
 use i2p::transport::ssu2::endpoint::{Endpoint, Output};
-use i2p::transport::ssu2::handshake::Peer;
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -19,20 +20,29 @@ fn at(n: u8) -> SocketAddr {
     SocketAddr::from(([198, 51, 100, n], 9000 + u16::from(n)))
 }
 
+/// A public address, as peer tests want.
+fn public(n: u8) -> SocketAddr {
+    SocketAddr::from(([11, 0, 0, n], 9000 + u16::from(n)))
+}
+
 /// An endpoint and what it reported.
 struct Node {
     endpoint: Endpoint,
+    identity: Keys,
     keys: KeyPair,
     intro: [u8; 32],
     info: RouterInfo,
     at: SocketAddr,
     hash: Hash,
-    peer: Peer,
     got: Vec<Output>,
     /// Datagrams it sent.
     sent: usize,
     /// Its clock runs this far ahead, in ms.
     skew: u64,
+    /// Behind a firewall: only the addresses it sent to reach it.
+    firewall: Option<HashSet<SocketAddr>>,
+    /// Behind a symmetric NAT: each node sees it at another port, its own plus the node's number.
+    symmetric: bool,
 }
 
 impl Node {
@@ -57,16 +67,46 @@ impl Node {
             addresses.push(Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) });
         }
         let ri = Mapping::of(&[("caps", "LR"), ("netId", "2"), ("router.version", "0.9.71")]);
-        let info = RouterInfo::create(&Keys::router(), NOW, &addresses, &ri).unwrap();
-        let peer = Peer { static_key: *keys.public(), intro_key: intro };
-        let endpoint = Endpoint::new(keys.clone(), intro, info.clone());
-        Self { hash: info.hash(), endpoint, keys, intro, info, at, peer, got: vec![], sent: 0, skew: 0 }
+        let identity = Keys::router();
+        let info = RouterInfo::create(&identity, NOW, &addresses, &ri).unwrap();
+        let endpoint = Endpoint::new(identity.clone(), keys.clone(), intro, info.clone());
+        let (got, firewall) = (vec![], None);
+        Self {
+            hash: info.hash(),
+            endpoint,
+            identity,
+            keys,
+            intro,
+            info,
+            at,
+            got,
+            sent: 0,
+            skew: 0,
+            firewall,
+            symmetric: false,
+        }
+    }
+
+    /// A node at a public address that helps with peer tests.
+    fn helper(n: u8) -> Self {
+        Self::with(public(n), &[("caps", "B")], 0)
     }
 
     /// Starts again with the same keys, and forgets everything else, tokens included.
     fn restart(&mut self) {
-        self.endpoint = Endpoint::new(self.keys.clone(), self.intro, self.info.clone());
+        self.endpoint =
+            Endpoint::new(self.identity.clone(), self.keys.clone(), self.intro, self.info.clone());
         self.got.clear();
+    }
+
+    /// The peer tests of ours that ended.
+    fn tested(&self) -> Vec<(Reachability, Option<SocketAddr>)> {
+        self.got
+            .iter()
+            .filter_map(|o| {
+                if let Output::Tested(outcome) = o { Some((outcome.result, outcome.seen)) } else { None }
+            })
+            .collect()
     }
 
     fn ups(&self) -> Vec<u64> {
@@ -139,10 +179,23 @@ impl Net {
                     moved = true;
                     self.nodes[i].sent += 1;
                     self.count += 1;
-                    let from = self.nodes[i].at;
-                    if let Some(j) = self.nodes.iter().position(|node| node.at == to)
-                        && fate(self.count, i, j)
-                    {
+                    if let Some(firewall) = &mut self.nodes[i].firewall {
+                        firewall.insert(to);
+                    }
+                    let Some(j) = self
+                        .nodes
+                        .iter()
+                        .position(|node| node.at == to || (node.symmetric && node.at.ip() == to.ip()))
+                    else {
+                        continue;
+                    };
+                    let mut from = self.nodes[i].at;
+                    if self.nodes[i].symmetric {
+                        from.set_port(from.port() + u16::try_from(j).unwrap() + 1);
+                    }
+                    let blocked =
+                        self.nodes[j].firewall.as_ref().is_some_and(|firewall| !firewall.contains(&from));
+                    if !blocked && fate(self.count, i, j) {
                         let target_now = self.now + self.nodes[j].skew;
                         self.nodes[j].endpoint.receive(from, &datagram, target_now);
                     }
@@ -164,9 +217,14 @@ impl Net {
 
     /// Node `i` dials node 1.
     fn dial_from(&mut self, i: usize) -> u64 {
-        let (hash, peer, at) = (self.nodes[1].hash, self.nodes[1].peer, self.nodes[1].at);
+        self.dial_between(i, 1)
+    }
+
+    /// Node `i` dials node `j`.
+    fn dial_between(&mut self, i: usize, j: usize) -> u64 {
+        let (info, at) = (self.nodes[j].info.clone(), self.nodes[j].at);
         let now = self.now + self.nodes[i].skew;
-        self.nodes[i].endpoint.dial(hash, peer, at, None, now)
+        self.nodes[i].endpoint.dial(&info, at, now)
     }
 }
 
@@ -378,8 +436,7 @@ fn test_a_big_router_info_goes_in_several_packets_and_a_small_mtu_is_kept() {
 #[test]
 fn test_a_router_that_dials_itself_gets_nowhere() {
     let mut net = Net::of(vec![Node::new(5), Node::new(1)]);
-    let (hash, peer, at) = (net.nodes[0].hash, net.nodes[0].peer, net.nodes[0].at);
-    let id = net.nodes[0].endpoint.dial(hash, peer, at, None, NOW);
+    let id = net.dial_between(0, 0);
     net.run(30_000, |_| true);
     assert_eq!(net.nodes[0].downs(), vec![id]);
     assert!(net.nodes[0].accepted().is_empty());
@@ -398,9 +455,166 @@ fn test_blocks_for_the_machinery_tokens_and_infos_are_passed_on() {
     net.run(1_000, |_| true);
     assert!(net.nodes[1].got.iter().any(|o| matches!(o, Output::Block(_, Block::RelayTagRequest))));
     assert!(net.nodes[1].got.iter().any(|o| matches!(o, Output::Info(data) if data == &[1, 2, 3])));
-    assert!(net.nodes[0].got.iter().any(|o| matches!(o, Output::Observed(seen) if *seen == at(7))));
+    assert!(net.nodes[0].got.iter().any(|o| matches!(o, Output::Observed(_, seen) if *seen == at(7))));
     // Going away tells everybody.
     net.nodes[1].endpoint.close_all(net.now);
     net.run(1_000, |_| true);
     assert_eq!(net.nodes[0].downs(), vec![id]);
+}
+
+/// Alice (node 0) and Charlie (node 2) have sessions with Bob (node 1); Alice tests her address.
+fn peer_test(alice: Node, fate: impl FnMut(usize, usize, usize) -> bool) -> Net {
+    let tested = alice.at;
+    let mut net = Net::of(vec![alice, Node::helper(2), Node::helper(3)]);
+    net.dial_between(0, 1);
+    net.dial_between(2, 1);
+    net.run(1_000, |_| true);
+    assert_eq!(net.nodes[1].endpoint.sessions(), 2);
+    assert!(net.nodes[0].endpoint.peer_test(tested, net.now));
+    assert!(!net.nodes[0].endpoint.peer_test(tested, net.now), "one test at a time");
+    assert!(net.nodes[0].endpoint.testing());
+    net.run_between(30_000, fate);
+    assert!(!net.nodes[0].endpoint.testing());
+    net
+}
+
+#[test]
+fn test_a_router_that_others_reach_learns_so_from_a_peer_test() {
+    let net = peer_test(Node::with(public(1), &[], 0), |_, _, _| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Reachable, Some(public(1)))]);
+    assert!(net.nodes[1].tested().is_empty() && net.nodes[2].tested().is_empty());
+}
+
+#[test]
+fn test_a_router_info_too_big_for_a_block_reaches_charlie_as_a_message() {
+    // Bob passes Alice's router info on as a DatabaseStore message, which may come after the test.
+    let net = peer_test(Node::with(public(1), &[], 12), |_, _, _| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Reachable, Some(public(1)))]);
+}
+
+#[test]
+fn test_a_firewalled_router_learns_so_from_a_peer_test() {
+    let mut alice = Node::with(public(1), &[], 0);
+    alice.firewall = Some(HashSet::new());
+    let net = peer_test(alice, |_, _, _| true);
+    // Message 5 did not get through; Alice's message 6 opened the way for message 7.
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Firewalled, Some(public(1)))]);
+}
+
+#[test]
+fn test_a_router_behind_a_symmetric_nat_learns_so_from_a_peer_test() {
+    let mut alice = Node::with(public(1), &[], 0);
+    alice.firewall = Some(HashSet::new());
+    alice.symmetric = true;
+    let net = peer_test(alice, |_, _, _| true);
+    // Charlie saw Alice at another port than Bob did.
+    let mut seen = public(1);
+    seen.set_port(seen.port() + 3);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::SymmetricNat, Some(seen))]);
+}
+
+#[test]
+fn test_a_firewalled_router_whose_message_6_is_lost_is_still_firewalled() {
+    let mut alice = Node::with(public(1), &[], 0);
+    alice.firewall = Some(HashSet::new());
+    let net = peer_test(alice, |_, from, to| !(from == 0 && to == 2));
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Firewalled, None)]);
+}
+
+#[test]
+fn test_a_peer_test_without_charlie_tells_nothing() {
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::helper(2)]);
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    assert!(net.nodes[0].endpoint.peer_test(public(1), net.now));
+    net.run(30_000, |_| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Unknown, None)]);
+}
+
+#[test]
+fn test_bob_refuses_to_test_an_address_that_is_not_alices() {
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::helper(2), Node::helper(3)]);
+    net.dial_between(0, 1);
+    net.dial_between(2, 1);
+    net.run(1_000, |_| true);
+    // Another IP, then one that is not public, then a privileged port.
+    for tested in [public(9), at(1), SocketAddr::from(([11, 0, 0, 1], 80))] {
+        net.nodes[0].got.clear();
+        assert!(net.nodes[0].endpoint.peer_test(tested, net.now));
+        net.run(30_000, |_| true);
+        assert_eq!(net.nodes[0].tested(), vec![(Reachability::Unknown, None)], "{tested}");
+    }
+}
+
+#[test]
+fn test_charlie_refuses_alice_when_they_are_linked_already() {
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::helper(2), Node::helper(3)]);
+    net.dial_between(0, 1);
+    net.dial_between(2, 1);
+    net.dial_between(0, 2);
+    net.run(1_000, |_| true);
+    assert!(net.nodes[0].endpoint.peer_test(public(1), net.now));
+    net.run(30_000, |_| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Unknown, None)]);
+}
+
+#[test]
+fn test_only_routers_that_offer_to_help_are_asked_to_test() {
+    // Node 1 publishes no B capability.
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::with(public(2), &[], 0)]);
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    assert!(!net.nodes[0].endpoint.peer_test(public(1), net.now));
+    assert!(!net.nodes[0].endpoint.testing());
+}
+
+#[test]
+fn test_a_peer_test_whose_answer_is_lost_ends_unknown() {
+    // Everything from Bob to Alice is lost after the handshake: no message 4.
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::helper(2), Node::helper(3)]);
+    net.dial_between(0, 1);
+    net.dial_between(2, 1);
+    net.run(1_000, |_| true);
+    assert!(net.nodes[0].endpoint.peer_test(public(1), net.now));
+    net.run_between(30_000, |_, from, to| to != 0 || from == 0);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Unknown, None)]);
+}
+
+#[test]
+fn test_bob_refuses_a_request_that_alice_did_not_sign() {
+    let mut alice = Node::with(public(1), &[], 0);
+    // Her endpoint signs with other keys than those of her router info.
+    alice.endpoint = Endpoint::new(Keys::router(), alice.keys.clone(), alice.intro, alice.info.clone());
+    let mut net = Net::of(vec![alice, Node::helper(2), Node::helper(3)]);
+    net.dial_between(0, 1);
+    net.dial_between(2, 1);
+    net.run(1_000, |_| true);
+    assert!(net.nodes[0].endpoint.peer_test(public(1), net.now));
+    net.run(30_000, |_| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Unknown, None)]);
+}
+
+#[test]
+fn test_peer_test_data_reads_back_and_refuses_what_is_malformed() {
+    use i2p::transport::ssu2::peer_test::{parse, signed_part, ssu2_of, tests_others};
+    for alice in [public(1), "[2001:db8::1]:9000".parse().unwrap()] {
+        let data = signed_part(7, 1_800_000_000, alice);
+        let parsed = parse(&data).unwrap();
+        assert_eq!(
+            (parsed.nonce, parsed.time, parsed.alice, parsed.signed),
+            (7, 1_800_000_000, alice, data.len())
+        );
+        // Truncated anywhere.
+        assert!((0..data.len()).all(|cut| parse(&data[..cut]).is_none()));
+    }
+    let mut data = signed_part(7, 1, public(1));
+    data[0] = 1;
+    assert!(parse(&data).is_none(), "SSU 1");
+    data[0] = 2;
+    data[9] = 10;
+    assert!(parse(&data).is_none(), "an address of 8 bytes");
+    let helper = Node::helper(2);
+    assert!(tests_others(&helper.info));
+    assert_eq!(ssu2_of(&helper.info), Some((Some(public(2)), helper.intro)));
+    assert!(!tests_others(&Node::with(public(4), &[], 0).info));
 }
