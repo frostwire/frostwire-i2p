@@ -6,6 +6,7 @@
   - New observations can replace stale UDP addresses after a network change. IPv6 TCP listens
     on the advertised port even when the configured IPv4 UDP port is already in use.
   - Only keep transport preferences for helper dials the router actually starts.
+  - Remember TCP and UDP mappings independently for cleanup if UPnP renewal fails.
   - SSU2, I2P's transport over UDP, next to NTCP2: the handshake with tokens, and sessions
     with acknowledgements, fragments, retransmission and congestion control. Routers that
     have only SSU2 can now be hops of our tunnels, and a router with both transports is

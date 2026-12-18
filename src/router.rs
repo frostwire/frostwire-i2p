@@ -27,7 +27,7 @@ use crate::transport::ntcp2::{Block, Peer};
 use crate::transport::ssu2::endpoint::{Endpoint, Output};
 use crate::transport::ssu2::peer_test::{Observations, Reachability, Verdict, tests_others};
 use crate::transport::ssu2::relay::{Introducer, MAX_INTRODUCERS, introduces_others};
-use crate::upnp::{self, Gateway, Protocol};
+use crate::upnp::{self, Mappings, Protocol};
 
 /// The protocol version we claim, because we behave like it.
 const ROUTER_VERSION: &str = "0.9.71";
@@ -624,9 +624,8 @@ enum Event {
     Accepted(Box<(RouterInfo, LinkReader, LinkWriter)>),
     /// Reseeding ended.
     Reseeded(Result<Vec<RouterInfo>>),
-    /// Others can dial us at this address; through this gateway, if it forwards the port; and
-    /// over UDP too, if the gateway forwards that port as well.
-    Reachable(SocketAddr, Option<Gateway>, bool),
+    /// Others can dial us at this address, and over UDP too if it is forwarded.
+    Reachable(SocketAddr, bool),
     /// The gateway would not forward the port, or no longer does; nobody can dial us now.
     Unmapped(String),
 }
@@ -734,9 +733,9 @@ struct Driver {
     /// The task that answers dialers.
     listener: Option<AbortHandle>,
     /// The task that finds the public address and keeps the port open at the gateway.
-    reaching: Option<AbortHandle>,
-    /// The gateway that forwards our port, the port, and whether it forwards UDP too.
-    mapping: Option<(Gateway, u16, bool)>,
+    reaching: Option<tokio::task::JoinHandle<()>>,
+    /// Mappings to remove on shutdown, even when a later renewal failed.
+    mappings: Arc<Mappings>,
     /// SSU2, unless no UDP port could be had.
     udp: Option<Udp>,
     /// Whether the address that UPnP or [`Config::incoming`] gave takes UDP.
@@ -834,7 +833,7 @@ impl Driver {
             public,
             listener: None,
             reaching: None,
-            mapping: None,
+            mappings: Arc::default(),
             udp_public: public.is_some(),
             observed: Observations::default(),
             udp_tested: None,
@@ -895,18 +894,15 @@ impl Driver {
             self.act(&events);
             self.udp_out();
         }
-        for task in [self.listener.take(), self.listener6.take(), self.reaching.take()].into_iter().flatten()
-        {
+        for task in [self.listener.take(), self.listener6.take()].into_iter().flatten() {
             task.abort();
         }
-        if let Some((gateway, port, udp)) = self.mapping.take() {
-            let _ = tokio::time::timeout(UNMAP_TIMEOUT, upnp::delete_mapping(&gateway, Protocol::Tcp, port))
-                .await;
-            if udp {
-                let _ =
-                    tokio::time::timeout(UNMAP_TIMEOUT, upnp::delete_mapping(&gateway, Protocol::Udp, port))
-                        .await;
-            }
+        if let Some(task) = self.reaching.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let _ = tokio::time::timeout(UNMAP_TIMEOUT, self.mappings.remove(protocol)).await;
         }
         self.core.stop();
         self.act(&events);
@@ -964,8 +960,7 @@ impl Driver {
             Event::Reseeded(Err(error)) => {
                 self.shared.update(|status| status.last_error = Some(format!("reseeding failed: {error}")));
             }
-            Event::Reachable(at, gateway, udp) => {
-                self.mapping = gateway.map(|gateway| (gateway, at.port(), udp));
+            Event::Reachable(at, udp) => {
                 if self.public != Some(at) || self.udp_public != udp {
                     self.public = Some(at);
                     self.udp_public = udp;
@@ -974,7 +969,7 @@ impl Driver {
             }
             Event::Unmapped(error) => {
                 self.shared.update(|status| status.last_error = Some(error));
-                if self.mapping.take().is_some() {
+                if self.public.is_some() {
                     self.public = None;
                     self.udp_public = false;
                     self.renew();
@@ -1511,7 +1506,7 @@ impl Driver {
             let (ssdp, events) = (self.config.ssdp, events.clone());
             // UDP is forwarded only if it is on the same port, which is how routers publish it.
             let udp = self.udp.as_ref().is_some_and(|udp| udp.port == port);
-            self.reaching = Some(tokio::spawn(reach(port, udp, ssdp, events)).abort_handle());
+            self.reaching = Some(tokio::spawn(reach(port, udp, ssdp, events, self.mappings.clone())));
         }
     }
 
@@ -1656,9 +1651,9 @@ async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> std::io::Resu
 /// Finds the address that others can dial to reach `port`, and tells the driver: our own if it is
 /// public, else the gateway's, whose port it keeps open for as long as the router runs. Each
 /// renewal asks the gateway's address again, which a provider may change.
-async fn reach(port: u16, udp: bool, ssdp: SocketAddr, events: mpsc::Sender<Event>) {
+async fn reach(port: u16, udp: bool, ssdp: SocketAddr, events: mpsc::Sender<Event>, mappings: Arc<Mappings>) {
     if let Some(ip) = route_address().filter(|ip| crate::data::is_public(*ip)) {
-        let _ = events.send(Event::Reachable(SocketAddr::new(ip, port), None, udp)).await;
+        let _ = events.send(Event::Reachable(SocketAddr::new(ip, port), udp)).await;
         return;
     }
     // No gateway that speaks UPnP: others reach us over links that we open.
@@ -1677,12 +1672,12 @@ async fn reach(port: u16, udp: bool, ssdp: SocketAddr, events: mpsc::Sender<Even
             let _ = events.send(Event::Unmapped("UPnP: the gateway has no public address".into())).await;
             return;
         }
-        match upnp::add_mapping(&gateway, Protocol::Tcp, port, lease).await {
+        match mappings.forward(&gateway, Protocol::Tcp, port, lease).await {
             Ok(()) => {
                 // SSU2 is a bonus: without the UDP port, NTCP2 still works.
-                let udp = udp && upnp::add_mapping(&gateway, Protocol::Udp, port, lease).await.is_ok();
+                let udp = udp && mappings.forward(&gateway, Protocol::Udp, port, lease).await.is_ok();
                 let at = SocketAddr::new(IpAddr::V4(external), port);
-                let _ = events.send(Event::Reachable(at, Some(gateway.clone()), udp)).await;
+                let _ = events.send(Event::Reachable(at, udp)).await;
             }
             Err(error) if lease != 0 && upnp::only_permanent(&error) => {
                 lease = 0;

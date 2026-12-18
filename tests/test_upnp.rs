@@ -115,6 +115,26 @@ fn test_a_gateway_is_found_asked_and_told_to_forward_a_port() {
 }
 
 #[test]
+fn test_failed_renewal_does_not_forget_a_permanent_mapping() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let asked = Arc::new(Asked::default());
+    runtime.block_on(async {
+        let found = find_gateway(gateway("11.22.33.44", asked.clone()).await).await.unwrap();
+        let mappings = i2p::upnp::Mappings::default();
+        mappings.forward(&found, Protocol::Udp, 9111, 0).await.unwrap();
+        assert!(mappings.forward(&found, Protocol::Udp, 9111, 3600).await.is_err());
+        assert!(mappings.forward(&found, Protocol::Tcp, 9111, 3600).await.is_err());
+        mappings.remove(Protocol::Tcp).await;
+        mappings.remove(Protocol::Udp).await;
+        mappings.remove(Protocol::Udp).await;
+    });
+    let calls = asked.calls.lock().unwrap();
+    let deletes: Vec<_> = calls.iter().filter(|call| call.starts_with("Delete")).collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0], "DeletePortMapping UDP");
+}
+
+#[test]
 fn test_nobody_answering_a_search_means_no_gateway() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {

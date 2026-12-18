@@ -13,7 +13,8 @@
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -273,6 +274,50 @@ impl Protocol {
         match self {
             Self::Tcp => "TCP",
             Self::Udp => "UDP",
+        }
+    }
+}
+
+/// A mapping acknowledged by the gateway. A failed renewal does not revoke an
+/// earlier lease. Do not delete a timed lease after it could have been reassigned.
+struct Lease {
+    gateway: Gateway,
+    port: u16,
+    started: Instant,
+    seconds: u32,
+}
+
+/// The two mappings of one router, kept independently of address publication.
+#[derive(Default)]
+pub struct Mappings {
+    tcp: Mutex<Option<Lease>>,
+    udp: Mutex<Option<Lease>>,
+}
+
+impl Mappings {
+    fn slot(&self, protocol: Protocol) -> &Mutex<Option<Lease>> {
+        match protocol {
+            Protocol::Tcp => &self.tcp,
+            Protocol::Udp => &self.udp,
+        }
+    }
+
+    /// Remember each success immediately, even if the next request fails or is cancelled.
+    pub async fn forward(&self, gateway: &Gateway, protocol: Protocol, port: u16, lease: u32) -> Result<()> {
+        let started = Instant::now();
+        add_mapping(gateway, protocol, port, lease).await?;
+        let owned = Lease { gateway: gateway.clone(), port, started, seconds: lease };
+        *self.slot(protocol).lock().unwrap_or_else(PoisonError::into_inner) = Some(owned);
+        Ok(())
+    }
+
+    /// Best effort at shutdown, after the renewal task has stopped.
+    pub async fn remove(&self, protocol: Protocol) {
+        let owned = self.slot(protocol).lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(lease) = owned
+            && (lease.seconds == 0 || lease.started.elapsed().as_secs() < u64::from(lease.seconds))
+        {
+            let _ = delete_mapping(&lease.gateway, protocol, lease.port).await;
         }
     }
 }
