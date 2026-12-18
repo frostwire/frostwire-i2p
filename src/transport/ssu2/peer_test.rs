@@ -93,6 +93,39 @@ pub struct Outcome {
     pub seen: Option<SocketAddr>,
 }
 
+/// The last 32 distinct routers reporting a public IPv4 socket. New routers
+/// must be able to correct an old NAT mapping even after the table has filled.
+#[derive(Default)]
+pub struct Observations(Vec<(Hash, SocketAddr)>);
+
+impl Observations {
+    /// A router has one vote. Do not let IPv6 reports occupy the IPv4 table.
+    pub fn record(&mut self, router: Hash, at: SocketAddr) {
+        if !at.is_ipv4() || !testable(at) {
+            return;
+        }
+        self.0.retain(|(hash, _)| *hash != router);
+        if self.0.len() == 32 {
+            self.0.remove(0);
+        }
+        self.0.push((router, at));
+    }
+
+    /// Two independent reports are required. Break ties by most recent report.
+    pub fn candidate(&self) -> Option<SocketAddr> {
+        let mut votes = HashMap::new();
+        let (mut best, mut count) = (None, 2usize);
+        for &(_, at) in &self.0 {
+            let n = votes.entry(at).or_insert(0usize);
+            *n = n.saturating_add(1);
+            if *n >= count {
+                (best, count) = (Some(at), *n);
+            }
+        }
+        best
+    }
+}
+
 /// Last conclusive peer test for one address family. A timeout changes the retry
 /// interval but gives us no reason to change what we publish for that address.
 #[derive(Default)]

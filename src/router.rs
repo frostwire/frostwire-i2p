@@ -25,7 +25,7 @@ use crate::netdb::NetDb;
 use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
 use crate::transport::ssu2::endpoint::{Endpoint, Output};
-use crate::transport::ssu2::peer_test::{Reachability, Verdict, tests_others};
+use crate::transport::ssu2::peer_test::{Observations, Reachability, Verdict, tests_others};
 use crate::transport::ssu2::relay::{Introducer, MAX_INTRODUCERS, introduces_others};
 use crate::upnp::{self, Gateway, Protocol};
 
@@ -90,8 +90,6 @@ const RETEST: Duration = Duration::from_mins(20);
 const RETEST_UNKNOWN: Duration = Duration::from_mins(1);
 /// How often a firewalled router looks for more introducers, when it has fewer than three.
 const SEEK_INTRODUCERS: Duration = Duration::from_secs(30);
-/// Routers whose word on our address we keep.
-const MAX_OBSERVERS: usize = 32;
 
 /// Settings of a [`Router`].
 ///
@@ -744,7 +742,7 @@ struct Driver {
     /// Whether the address that UPnP or [`Config::incoming`] gave takes UDP.
     udp_public: bool,
     /// Where routers say they see us, by router.
-    observed: HashMap<Hash, SocketAddr>,
+    observed: Observations,
     /// The last peer test: the address, what it found, when.
     udp_tested: Option<(SocketAddr, Reachability, Instant)>,
     /// Decisions for publication, independent of retry timers and diagnostic status.
@@ -838,7 +836,7 @@ impl Driver {
             reaching: None,
             mapping: None,
             udp_public: public.is_some(),
-            observed: HashMap::new(),
+            observed: Observations::default(),
             udp_tested: None,
             decision: Verdict::default(),
             decision6: Verdict::default(),
@@ -1247,9 +1245,7 @@ impl Driver {
                     }
                 }
                 Output::Observed(router, at) => {
-                    if self.observed.len() < MAX_OBSERVERS || self.observed.contains_key(&router) {
-                        self.observed.insert(router, at);
-                    }
+                    self.observed.record(router, at);
                 }
                 Output::Tested(outcome) if outcome.tested.is_ipv6() => {
                     let before = self.udp6_published();
@@ -1297,17 +1293,7 @@ impl Driver {
         if !self.config.listen {
             return None;
         }
-        self.udp_public().or_else(|| {
-            let mut votes: HashMap<SocketAddr, usize> = HashMap::new();
-            for at in self.observed.values().filter(|at| at.is_ipv4() && crate::data::is_public(at.ip())) {
-                *votes.entry(*at).or_default() += 1;
-            }
-            votes
-                .into_iter()
-                .filter(|(_, votes)| *votes >= 2)
-                .max_by_key(|(_, votes)| *votes)
-                .map(|(at, _)| at)
-        })
+        self.udp_public().or_else(|| self.observed.candidate())
     }
 
     /// The address we publish for SSU2: the candidate once a peer test found it reachable, or the
@@ -1359,8 +1345,9 @@ impl Driver {
             .netdb
             .pick(missing, now_ms(), |info| introduces_others(info) && !links.contains_key(&info.hash()));
         for router in found {
-            self.over_udp.insert(router);
-            self.core.want_link(router, now_ms());
+            if !self.core.is_linked(&router) && self.core.want_link(router, now_ms()) {
+                self.over_udp.insert(router);
+            }
         }
     }
 
@@ -1398,8 +1385,9 @@ impl Driver {
             tests_others(info, true) && ssu2_v6(info).is_some() && !links.contains_key(&info.hash())
         });
         for router in found {
-            self.over_ipv6.insert(router);
-            self.core.want_link(router, now_ms());
+            if !self.core.is_linked(&router) && self.core.want_link(router, now_ms()) {
+                self.over_ipv6.insert(router);
+            }
         }
     }
 
@@ -1513,8 +1501,8 @@ impl Driver {
         let task = tokio::spawn(listen(listener, self.door.clone(), events.clone()));
         self.listener = Some(task.abort_handle());
         // Over IPv6 on the same port, published once peer tests find the address reachable.
-        if self.ipv6.is_some()
-            && let Some(listener6) = bind_tcp_v6(port)
+        if let Some(candidate) = self.udp6_candidate()
+            && let Some(listener6) = bind_tcp_v6(candidate.port())
         {
             self.listener6 =
                 Some(tokio::spawn(listen(listener6, self.door.clone(), events.clone())).abort_handle());

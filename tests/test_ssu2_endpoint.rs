@@ -242,6 +242,28 @@ fn data(n: usize, fill: u8) -> Message {
 }
 
 #[test]
+fn test_new_observers_can_replace_a_full_table_after_a_network_change() {
+    use i2p::transport::ssu2::peer_test::Observations;
+    let mut votes = Observations::default();
+    for _ in 0..2 {
+        votes.record(Hash([0; 32]), public(1));
+    }
+    assert_eq!(votes.candidate(), None);
+    for id in 1..32 {
+        votes.record(Hash([id; 32]), public(1));
+    }
+    assert_eq!(votes.candidate(), Some(public(1)));
+    for id in 32..48 {
+        votes.record(Hash([id; 32]), public(2));
+    }
+    assert_eq!(votes.candidate(), Some(public(2)), "newest wins a tie");
+    for id in 48..80 {
+        votes.record(Hash([id; 32]), public6(1));
+    }
+    assert_eq!(votes.candidate(), Some(public(2)));
+}
+
+#[test]
 fn test_inconclusive_retests_preserve_the_verdict_only_for_the_same_socket() {
     use i2p::transport::ssu2::peer_test::{Outcome, Verdict};
     for tested in [public(1), public6(1)] {

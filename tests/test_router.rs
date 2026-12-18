@@ -398,8 +398,11 @@ fn test_a_router_publishes_its_ipv6_address_once_others_reach_it() {
     let cast = cast(&runtime, &["B", "B", "B"], true, false);
     // Only over IPv6 can we reach them. We know only Bob.
     assert!(cast.iter().all(|info| !info.dialable() && info.dialable_on(true)));
+    // Force UDP to fall back to a different port from TCP on IPv4.
+    let busy = free_for_both(31_000..31_500);
+    let port = busy.local_addr().unwrap().port();
     let (router, dir) =
-        among("ipv6", cast[..1].to_vec(), |config| config.ipv6_address(US[1].parse().unwrap()));
+        among("ipv6", cast[..1].to_vec(), |config| config.port(port).ipv6_address(US[1].parse().unwrap()));
     let status = wait(&router, |s| s.ipv6_reachability.is_some());
     assert_eq!(status.ipv6_reachability, Some(i2p::Reachability::Reachable));
     // Both transports, on the IPv6 address; our addresses without a host say we talk IPv6.
@@ -407,6 +410,7 @@ fn test_a_router_publishes_its_ipv6_address_once_others_reach_it() {
     let info = status.info.unwrap();
     let (ssu2, ntcp2) = (info.ssu2_on(true).unwrap(), info.ntcp2_on(true).unwrap());
     assert_eq!(ssu2.socket(), ntcp2.socket());
+    assert!(std::net::TcpStream::connect((Ipv6Addr::LOCALHOST, ntcp2.socket().unwrap().port())).is_ok());
     assert_eq!(ssu2.socket().unwrap().ip().to_string(), US[1]);
     assert_eq!(ssu2.options.get("caps"), Some("B"));
     assert!(
@@ -637,6 +641,19 @@ fn test_two_routers_that_dial_each_other_keep_the_same_link() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Outside both the router's random port range and the usual ephemeral range. An
+// ephemeral TCP port can already be taken by an unrelated UDP test (and vice versa).
+fn free_for_both(mut ports: std::ops::Range<u16>) -> std::net::UdpSocket {
+    ports
+        .find_map(|port| {
+            let at = (Ipv4Addr::UNSPECIFIED, port);
+            let socket = std::net::UdpSocket::bind(at).ok()?;
+            std::net::TcpListener::bind(at).ok()?;
+            Some(socket)
+        })
+        .unwrap()
+}
+
 #[test]
 fn test_a_router_opens_its_port_at_the_gateway_and_closes_it_when_it_stops() {
     let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
@@ -644,7 +661,7 @@ fn test_a_router_opens_its_port_at_the_gateway_and_closes_it_when_it_stops() {
     let ssdp = runtime.block_on(gateway("11.22.33.44", asked.clone()));
     let (dir, _served) = surrounded("upnp", &runtime, &seen);
     // The port chosen at an earlier start, kept in the data directory.
-    let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+    let port = free_for_both(31_500..32_000).local_addr().unwrap().port();
     std::fs::write(dir.join("router.port"), format!("{port}\n")).unwrap();
     let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false).ssdp(ssdp), home).unwrap();
     let status = wait(&router, |status| status.public_address.is_some());
