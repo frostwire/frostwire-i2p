@@ -344,6 +344,7 @@ dependencies = [
  "sha1",
  "sha2",
  "siphasher",
+ "socket2",
  "subtle",
  "tokio",
  "ureq",
