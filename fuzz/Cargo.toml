@@ -95,3 +95,17 @@ path = "fuzz_targets/upnp.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ssu2_blocks"
+path = "fuzz_targets/ssu2_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssu2_packet"
+path = "fuzz_targets/ssu2_packet.rs"
+test = false
+doc = false
+bench = false

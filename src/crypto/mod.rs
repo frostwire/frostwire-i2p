@@ -147,6 +147,15 @@ pub fn chacha20_xor(key: &[u8; 32], counter: u64, data: &mut [u8]) {
     cipher.apply_keystream(data);
 }
 
+/// Applies the plain ChaCha20 keystream for a 12-byte `iv`, from block 1 like
+/// [`chacha20_xor`]: SSU2 masks its headers so, with an IV taken from the end of each packet.
+pub fn chacha20_iv_xor(key: &[u8; 32], iv: &[u8; 12], data: &mut [u8]) {
+    let mut cipher = chacha20::ChaCha20::new(&Array::from(*key), &Array::from(*iv));
+    let mut skipped = [0; 64];
+    cipher.apply_keystream(&mut skipped);
+    cipher.apply_keystream(data);
+}
+
 /// AES-256-CBC without padding, over whole blocks. A trailing partial block is left alone.
 pub struct AesCbc(Aes256);
 
