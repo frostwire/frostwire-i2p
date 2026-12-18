@@ -64,7 +64,7 @@ fn test_router_infos_parse_only_whole_and_signed() {
     let keys = Keys::router();
     let info = describe(&keys, 3, "XfR");
     assert!(info.is_floodfill() && info.has_cap('X') && !info.has_cap('U'));
-    assert_eq!((info.version(), info.network()), ((0, 9, 71), Some([11, 3])));
+    assert_eq!((info.version(), info.network()), ((0, 9, 71), Some([4, 11, 3, 0, 0])));
     cuts_fail(info.as_bytes(), RouterInfo::parse);
     for at in (0..info.as_bytes().len()).step_by(7) {
         let mut broken = info.as_bytes().to_vec();
@@ -369,4 +369,30 @@ fn test_netdb_picks_routers_at_random_among_those_wanted_and_not_resting() {
     netdb.failed(&picked[0], NOW_MS);
     assert!(!netdb.pick(50, NOW_MS, floodfill).contains(&picked[0]), "it rests");
     assert!(netdb.pick(5, NOW_MS, |_| false).is_empty());
+}
+
+#[test]
+fn test_router_infos_offer_ipv6_addresses_only_to_routers_that_talk_ipv6() {
+    let keys = Keys::router();
+    let (s, i) = (base64_encode(&random::<32>()), base64_encode(&random::<32>()));
+    let iv = base64_encode(&random::<16>());
+    let address = |style: &str, host: &str, port: &str| {
+        let key = if style == "SSU2" { &i } else { &iv };
+        let options = [("host", host), ("port", port), ("s", &*s), ("i", &**key), ("v", "2")];
+        Address { cost: 10, style: style.into(), options: Mapping::of(&options) }
+    };
+    let options = Mapping::of(&[("caps", "R"), ("netId", "2"), ("router.version", "0.9.71")]);
+    // IPv6 listed first: IPv4 is still preferred.
+    let both = [address("SSU2", "2a00::1", "9001"), address("SSU2", "11.1.1.1", "9001")];
+    let info = RouterInfo::create(&keys, NOW_MS, &both, &options).unwrap();
+    assert!(info.ssu2_on(true).unwrap().socket().unwrap().is_ipv4());
+    assert_eq!(info.network(), Some([4, 11, 1, 0, 0]));
+    let only6 = [address("SSU2", "2a00:1234::1", "9001"), address("NTCP2", "2a00:1234::1", "9002")];
+    let info = RouterInfo::create(&keys, NOW_MS, &only6, &options).unwrap();
+    assert!(!info.dialable() && info.dialable_on(true) && !info.reachable() && info.reachable_on(true));
+    assert!(info.ssu2().is_none() && info.ntcp2().is_none());
+    assert_eq!(info.ntcp2_on(true).unwrap().socket().unwrap().port(), 9002);
+    assert_eq!(info.network(), Some([6, 0x2a, 0, 0x12, 0x34]), "a /32");
+    let local = [address("SSU2", "fd00::1", "9001")];
+    assert!(!RouterInfo::create(&keys, NOW_MS, &local, &options).unwrap().dialable_on(true), "not public");
 }

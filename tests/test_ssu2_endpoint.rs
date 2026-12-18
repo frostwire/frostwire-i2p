@@ -25,6 +25,11 @@ fn public(n: u8) -> SocketAddr {
     SocketAddr::from(([11, 0, 0, n], 9000 + u16::from(n)))
 }
 
+/// A public IPv6 address.
+fn public6(n: u8) -> SocketAddr {
+    SocketAddr::from(([0x2a00, 0, 0, 0, 0, 0, 0, u16::from(n)], 9000 + u16::from(n)))
+}
+
 /// An endpoint and what it reported.
 struct Node {
     endpoint: Endpoint,
@@ -37,6 +42,8 @@ struct Node {
     got: Vec<Output>,
     /// Datagrams it sent.
     sent: usize,
+    /// The largest datagram it sent.
+    largest: usize,
     /// Its clock runs this far ahead, in ms.
     skew: u64,
     /// Behind a firewall: only the addresses it sent to reach it.
@@ -81,6 +88,7 @@ impl Node {
             at,
             got,
             sent: 0,
+            largest: 0,
             skew: 0,
             firewall,
             symmetric: false,
@@ -178,6 +186,7 @@ impl Net {
                     };
                     moved = true;
                     self.nodes[i].sent += 1;
+                    self.nodes[i].largest = self.nodes[i].largest.max(datagram.len());
                     self.count += 1;
                     if let Some(firewall) = &mut self.nodes[i].firewall {
                         firewall.insert(to);
@@ -519,6 +528,80 @@ fn test_a_firewalled_router_whose_message_6_is_lost_is_still_firewalled() {
     assert_eq!(net.nodes[0].tested(), vec![(Reachability::Firewalled, None)]);
 }
 
+/// Three routers on IPv6: Alice, Bob and Charlie. Bob and Charlie help with tests, Charlie only
+/// if he can send to IPv6 addresses.
+fn ipv6_net(charlie_has_ipv6: bool) -> Net {
+    let mut nodes: Vec<Node> = (1..=3)
+        .map(|n| {
+            let mut node = Node::with(public6(n), if n == 1 { &[] } else { &[("caps", "B")] }, 0);
+            node.endpoint.set_ipv6(n != 3 || charlie_has_ipv6);
+            node
+        })
+        .collect();
+    nodes[0].endpoint.set_ipv6(true);
+    let mut net = Net::of(nodes);
+    net.dial_between(0, 1);
+    net.dial_between(2, 1);
+    net.run(1_000, |_| true);
+    net
+}
+
+#[test]
+fn test_a_peer_test_runs_over_ipv6_in_all_three_roles() {
+    let mut net = ipv6_net(true);
+    assert!(net.nodes[0].endpoint.peer_test(public6(1), net.now));
+    net.run(30_000, |_| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Reachable, Some(public6(1)))]);
+    // The handshake and the test fit IPv6 datagrams.
+    assert!(net.nodes.iter().all(|node| node.largest <= 1452));
+}
+
+#[test]
+fn test_a_firewalled_router_learns_so_over_ipv6() {
+    let mut net = ipv6_net(true);
+    net.nodes[0].firewall = Some(HashSet::new());
+    assert!(net.nodes[0].endpoint.peer_test(public6(1), net.now));
+    net.run(30_000, |_| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Firewalled, Some(public6(1)))]);
+}
+
+#[test]
+fn test_a_charlie_without_ipv6_refuses_an_ipv6_test() {
+    let mut net = ipv6_net(false);
+    assert!(net.nodes[0].endpoint.peer_test(public6(1), net.now));
+    net.run(30_000, |_| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Unknown, None)]);
+}
+
+#[test]
+fn test_an_address_is_tested_only_through_a_bob_of_its_family() {
+    // Alice's only session is over IPv4: she cannot test an IPv6 address through it, and Bob has
+    // no Charlie for IPv6 if asked.
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::helper(2), Node::helper(3)]);
+    net.nodes[0].endpoint.set_ipv6(true);
+    net.dial_between(0, 1);
+    net.dial_between(2, 1);
+    net.run(1_000, |_| true);
+    assert!(!net.nodes[0].endpoint.peer_test(public6(1), net.now));
+    assert!(net.nodes[0].endpoint.peer_test(public(1), net.now));
+}
+
+#[test]
+fn test_big_messages_go_in_datagrams_that_fit_ipv6() {
+    // The largest datagram that a 20 kB message needs, sent to an address of each family.
+    let largest = |a: SocketAddr, b: SocketAddr| {
+        let mut net = Net::of(vec![Node::with(a, &[], 0), Node::with(b, &[], 0)]);
+        let id = net.dial_between(0, 1);
+        net.run(1_000, |_| true);
+        net.nodes[0].endpoint.send(id, &Message::new(NOW + 60_000, Body::Data(vec![7; 20_000])), net.now);
+        net.run(5_000, |_| true);
+        assert_eq!(net.nodes[1].messages(), vec![vec![7; 20_000]]);
+        net.nodes[0].largest
+    };
+    let (v4, v6) = (largest(public(1), public(2)), largest(public6(1), public6(2)));
+    assert!(v4 <= 1472 && v6 <= 1452 && v6 < v4, "{v4} {v6}");
+}
+
 #[test]
 fn test_a_peer_test_without_charlie_tells_nothing() {
     let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::helper(2)]);
@@ -612,9 +695,10 @@ fn test_peer_test_data_reads_back_and_refuses_what_is_malformed() {
     data[9] = 10;
     assert!(parse(&data).is_none(), "an address of 8 bytes");
     let helper = Node::helper(2);
-    assert!(tests_others(&helper.info));
-    assert_eq!(ssu2_of(&helper.info), Some((Some(public(2)), helper.intro)));
-    assert!(!tests_others(&Node::with(public(4), &[], 0).info));
+    assert!(tests_others(&helper.info, false) && !tests_others(&helper.info, true));
+    assert_eq!(ssu2_of(&helper.info, false), Some((Some(public(2)), helper.intro)));
+    assert_eq!(ssu2_of(&helper.info, true), Some((None, helper.intro)), "no IPv6 address");
+    assert!(!tests_others(&Node::with(public(4), &[], 0).info, false));
 }
 
 /// Charlie's router info once he has introducers: no host, and their hashes and tags.
@@ -811,6 +895,7 @@ fn test_a_router_that_ignores_a_tag_request_is_not_asked_again_in_that_session()
             infos: &infos,
             address: None,
             reachable: false,
+            ipv6: false,
         };
         relays.poll(&context).iter().filter(|act| matches!(act, Act::Session(..))).count()
     };

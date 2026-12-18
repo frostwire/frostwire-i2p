@@ -298,10 +298,12 @@
 //!
 //! What the router does not do today:
 //!
-//! - It talks to other routers over NTCP2 (TCP) and SSU2 (UDP), on IPv4 only. Behind a firewall,
-//!   others reach it over UDP through introducers; over TCP, behind a gateway without UPnP, nobody
-//!   can dial it. Peer tests check the UDP port only; whether others reach the TCP port, the router
-//!   learns once somebody has.
+//! - Behind a firewall, others reach it over UDP through introducers, in IPv4 only; over TCP,
+//!   behind a gateway without UPnP, nobody can dial it. Peer tests check the UDP port only; whether
+//!   others reach the TCP port, the router learns once somebody has, and in IPv6 it publishes the
+//!   TCP port when peer tests find the UDP port reachable.
+//! - It finds no path MTU: SSU2 datagrams are as large as a 1500-byte MTU allows, or as the other
+//!   router publishes.
 //! - It carries traffic for others, but keeps no part of the NetDB for them: it is never a floodfill.
 //! - SAM has streams only: no datagrams, and nothing from version 3.2 on.
 //! - There are no encrypted lease sets (the long `.b32.i2p` names), no post-quantum handshakes, and no

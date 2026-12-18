@@ -15,6 +15,7 @@ No primitive is written here. Sizes have not been measured yet.
 | `flate2` | gzip in I2NP and streaming, ZIP of reseed files | |
 | `ureq`, `rustls` | Reseeding | rustls on `ring`, chosen by hand: ureq's default adds aws-lc, a large C library. rustls calls its ring backend deprecated because it has no post-quantum key exchange, which public, signed files do not need |
 | `tokio` | Sockets and timers | |
+| `socket2` | The IPv6 sockets, which must leave IPv4 to the sockets of the same port on every system | Already here through tokio |
 
 ## Why `elligator2`, and why pinned
 

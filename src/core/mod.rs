@@ -288,7 +288,8 @@ impl Core {
         if self.links.contains_key(&router) {
             return true;
         }
-        let Some(info) = self.netdb.get(&router).filter(|info| info.reachable()) else { return false };
+        let ipv6 = self.netdb.ipv6();
+        let Some(info) = self.netdb.get(&router).filter(|info| info.reachable_on(ipv6)) else { return false };
         if self.links.len() >= MAX_LINKS {
             return false;
         }

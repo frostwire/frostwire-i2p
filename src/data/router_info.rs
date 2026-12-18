@@ -47,11 +47,16 @@ impl Address {
 
     /// Whether this is an NTCP2 address we can dial: a public IPv4 address, version 2, with keys.
     pub fn dialable_ntcp2(&self) -> bool {
+        self.dialable_ntcp2_on(false)
+    }
+
+    /// Whether this is an NTCP2 address we can dial, a public IPv6 address too with `ipv6`.
+    pub fn dialable_ntcp2_on(&self, ipv6: bool) -> bool {
         matches!(self.style.as_str(), "NTCP2" | "NTCP")
             && self.options.get("v").is_some_and(|versions| versions.split(',').any(|v| v == "2"))
             && self.static_key().is_some()
             && self.iv().is_some()
-            && self.socket().is_some_and(|at| at.is_ipv4() && is_public(at.ip()))
+            && self.socket().is_some_and(|at| usable(at, ipv6))
     }
 
     /// The intro key of an SSU2 address. (In NTCP2 addresses the same option holds a 16-byte IV.)
@@ -69,7 +74,12 @@ impl Address {
 
     /// Whether this is an SSU2 address we can dial: a public IPv4 address, version 2, with keys.
     pub fn dialable_ssu2(&self) -> bool {
-        self.is_ssu2() && self.socket().is_some_and(|at| at.is_ipv4() && is_public(at.ip()))
+        self.dialable_ssu2_on(false)
+    }
+
+    /// Whether this is an SSU2 address we can dial, a public IPv6 address too with `ipv6`.
+    pub fn dialable_ssu2_on(&self, ipv6: bool) -> bool {
+        self.is_ssu2() && self.socket().is_some_and(|at| usable(at, ipv6))
     }
 
     /// The introducers an SSU2 address names, for a router that nobody can dial: router, relay
@@ -90,6 +100,11 @@ impl Address {
     pub fn mtu(&self) -> Option<usize> {
         self.options.get("mtu")?.parse().ok()
     }
+}
+
+/// Whether we can send to an address: public, and IPv6 only if we have it.
+fn usable(at: SocketAddr, ipv6: bool) -> bool {
+    (at.is_ipv4() || ipv6) && is_public(at.ip())
 }
 
 /// Whether an address can exist on the public internet. A RouterInfo is untrusted, and must not be
@@ -233,17 +248,41 @@ impl RouterInfo {
 
     /// The first NTCP2 address we can dial.
     pub fn ntcp2(&self) -> Option<&Address> {
-        self.0.addresses.iter().find(|address| address.dialable_ntcp2())
+        self.ntcp2_on(false)
+    }
+
+    /// The NTCP2 address we can dial, IPv6 too with `ipv6`; IPv4 if it has both.
+    pub fn ntcp2_on(&self, ipv6: bool) -> Option<&Address> {
+        self.preferred(|address| address.dialable_ntcp2_on(ipv6))
+    }
+
+    /// The first address that `usable` takes, IPv4 before IPv6.
+    fn preferred(&self, usable: impl Fn(&Address) -> bool) -> Option<&Address> {
+        self.0
+            .addresses
+            .iter()
+            .filter(|address| usable(address))
+            .min_by_key(|address| address.socket().is_some_and(|at| at.is_ipv6()))
     }
 
     /// The first SSU2 address we can dial.
     pub fn ssu2(&self) -> Option<&Address> {
-        self.0.addresses.iter().find(|address| address.dialable_ssu2())
+        self.ssu2_on(false)
     }
 
-    /// Whether we can dial this router over either transport.
+    /// The SSU2 address we can dial, IPv6 too with `ipv6`; IPv4 if it has both.
+    pub fn ssu2_on(&self, ipv6: bool) -> Option<&Address> {
+        self.preferred(|address| address.dialable_ssu2_on(ipv6))
+    }
+
+    /// Whether we can dial this router over either transport, over IPv4.
     pub fn dialable(&self) -> bool {
-        self.ntcp2().is_some() || self.ssu2().is_some()
+        self.dialable_on(false)
+    }
+
+    /// Whether we can dial this router over either transport, over IPv6 too with `ipv6`.
+    pub fn dialable_on(&self, ipv6: bool) -> bool {
+        self.ntcp2_on(ipv6).is_some() || self.ssu2_on(ipv6).is_some()
     }
 
     /// An SSU2 address without a host but with introducers, through which to reach the router.
@@ -253,17 +292,26 @@ impl RouterInfo {
 
     /// Whether we can reach this router: by dialing it, or through an introducer.
     pub fn reachable(&self) -> bool {
-        self.dialable() || self.introduced().is_some()
+        self.reachable_on(false)
     }
 
-    /// The /16 network of its dialable address, so a tunnel never takes two hops from one network.
-    pub fn network(&self) -> Option<[u8; 2]> {
-        match self.ntcp2().or_else(|| self.ssu2())?.socket()?.ip() {
+    /// Whether we can reach this router, over IPv6 too with `ipv6`.
+    pub fn reachable_on(&self, ipv6: bool) -> bool {
+        self.dialable_on(ipv6) || self.introduced().is_some()
+    }
+
+    /// The network of the address we would dial, so that a tunnel never takes two hops from one:
+    /// a /16 in IPv4, a /32 in IPv6, told apart by the first byte.
+    pub fn network(&self) -> Option<[u8; 5]> {
+        match self.ntcp2_on(true).or_else(|| self.ssu2_on(true))?.socket()?.ip() {
             IpAddr::V4(v4) => {
                 let [a, b, ..] = v4.octets();
-                Some([a, b])
+                Some([4, a, b, 0, 0])
             }
-            IpAddr::V6(_) => None,
+            IpAddr::V6(v6) => {
+                let [a, b, c, d, ..] = v6.octets();
+                Some([6, a, b, c, d])
+            }
         }
     }
 }

@@ -71,6 +71,8 @@ pub struct NetDb {
     profiles: HashMap<Hash, Profile>,
     /// Our own hash: our own entry is never stored or chosen.
     us: Option<Hash>,
+    /// Whether we reach IPv6 addresses.
+    ipv6: bool,
 }
 
 /// The key under which an entry is stored today: closeness changes at midnight UTC, so that nobody
@@ -97,6 +99,16 @@ impl NetDb {
     /// An empty database of the router `us`.
     pub fn new(us: Hash) -> Self {
         Self { us: Some(us), ..Self::default() }
+    }
+
+    /// Whether we reach IPv6 addresses too, and so routers that others reach only over IPv6.
+    pub fn set_ipv6(&mut self, ipv6: bool) {
+        self.ipv6 = ipv6;
+    }
+
+    /// Whether we reach IPv6 addresses.
+    pub fn ipv6(&self) -> bool {
+        self.ipv6
     }
 
     /// Keeps a verified router info if it is usable and news. Returns whether it was kept.
@@ -183,7 +195,7 @@ impl NetDb {
         info.version() >= MIN_VERSION
             && !info.caps().contains(['G', 'E', 'H', 'U', 'K', 'L'])
             && info.identity().x25519().is_some()
-            && info.dialable()
+            && info.dialable_on(self.ipv6)
             && !self.resting(&info.hash(), now)
     }
 
@@ -207,7 +219,7 @@ impl NetDb {
     pub fn pick_hop(
         &self,
         skip: &HashSet<Hash>,
-        networks: &HashSet<[u8; 2]>,
+        networks: &HashSet<[u8; 5]>,
         only: Option<&[Hash]>,
         now: u64,
     ) -> Option<Hash> {

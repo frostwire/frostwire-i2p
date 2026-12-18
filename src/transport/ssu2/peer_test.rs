@@ -120,6 +120,8 @@ pub struct Context<'a> {
     pub address: Option<SocketAddr>,
     /// Whether others can dial us there.
     pub reachable: bool,
+    /// Whether we can send to IPv6 addresses.
+    pub ipv6: bool,
 }
 
 impl Context<'_> {
@@ -128,24 +130,32 @@ impl Context<'_> {
         self.sessions.iter().find(|(ours, ..)| *ours == id).map(|(_, router, at)| (*router, *at))
     }
 
+    /// Whether we can send to an address that a test or an introduction names.
+    pub fn can_reach(&self, at: SocketAddr) -> bool {
+        testable(at) && (at.is_ipv4() || self.ipv6)
+    }
+
     /// The session with a router, if any.
     pub fn session_with(&self, router: &Hash) -> Option<u64> {
         self.sessions.iter().find(|(_, theirs, _)| theirs == router).map(|(id, ..)| *id)
     }
 }
 
-/// Where a router takes SSU2 and its intro key, from its router info.
-pub fn ssu2_of(info: &RouterInfo) -> Option<(Option<SocketAddr>, [u8; 32])> {
-    let address = info.addresses().iter().find(|address| address.is_ssu2())?;
-    Some((address.socket().filter(SocketAddr::is_ipv4), address.intro_key()?))
+/// Where a router takes SSU2 in one address family, IPv6 with `ipv6`, and its intro key, from its
+/// router info. Without an address in that family, only the intro key.
+pub fn ssu2_of(info: &RouterInfo, ipv6: bool) -> Option<(Option<SocketAddr>, [u8; 32])> {
+    let ssu2 = || info.addresses().iter().filter(|address| address.is_ssu2());
+    let family = |address: &&crate::data::Address| address.socket().is_some_and(|at| at.is_ipv6() == ipv6);
+    let address = ssu2().find(family).or_else(|| ssu2().next())?;
+    Some((address.socket().filter(|at| at.is_ipv6() == ipv6), address.intro_key()?))
 }
 
-/// Whether a router offers to be Bob or Charlie: an SSU2 address with a host and the `B`
-/// capability.
-pub fn tests_others(info: &RouterInfo) -> bool {
+/// Whether a router offers to be Bob or Charlie in one address family, IPv6 with `ipv6`: an SSU2
+/// address of that family with a host and the `B` capability.
+pub fn tests_others(info: &RouterInfo, ipv6: bool) -> bool {
     info.addresses().iter().any(|address| {
         address.is_ssu2()
-            && address.socket().is_some_and(|at| at.is_ipv4())
+            && address.socket().is_some_and(|at| at.is_ipv6() == ipv6)
             && address.options.get("caps").is_some_and(|caps| caps.contains('B'))
     })
 }
@@ -236,10 +246,10 @@ fn verified(signer: &RouterInfo, bob: &Hash, alice: Option<&Hash>, data: &[u8], 
     !signature.is_empty() && signer.identity().verify(&signed_message(bob, alice, part), signature).is_ok()
 }
 
-/// Whether an address may be tested or introduced: IPv4, public, and a port that no well-known
-/// service uses.
+/// Whether an address may be tested or introduced: public, and a port that no well-known service
+/// uses.
 pub fn testable(at: SocketAddr) -> bool {
-    at.is_ipv4() && at.port() >= 1024 && crate::data::is_public(at.ip())
+    at.port() >= 1024 && crate::data::is_public(at.ip())
 }
 
 /// An out-of-session Peer Test message: 5 and 7 from Charlie to Alice, 6 from Alice to Charlie,
@@ -441,11 +451,13 @@ impl PeerTests {
         if self.bob.len() >= MAX_TESTS || self.bob.contains_key(&parsed.nonce) {
             return refuse(code::BOB_LIMIT, data);
         }
+        // Charlie must offer an address of Alice's family; Bob reaches him over either.
+        let ipv6 = parsed.alice.is_ipv6();
         let charlies: Vec<(u64, Hash)> = context
             .sessions
             .iter()
             .filter(|(id, router, _)| *id != alice && *router != alice_hash)
-            .filter(|(_, router, _)| context.infos.get(router).is_some_and(tests_others))
+            .filter(|(_, router, _)| context.infos.get(router).is_some_and(|info| tests_others(info, ipv6)))
             .map(|(id, router, _)| (*id, *router))
             .collect();
         let Some(&(charlie, _)) = charlies.get(random_below(charlies.len().max(1))) else {
@@ -500,11 +512,11 @@ impl PeerTests {
             return Vec::new();
         };
         let info = context.infos.get(&alice);
-        let intro = info.and_then(ssu2_of).map(|(_, intro)| intro);
+        let intro = info.and_then(|info| ssu2_of(info, parsed.alice.is_ipv6())).map(|(_, intro)| intro);
         self.charlie.retain(|_, test| test.deadline > context.now);
         let result = if info.is_none() || intro.is_none() {
             code::UNKNOWN
-        } else if !testable(parsed.alice) {
+        } else if !context.can_reach(parsed.alice) {
             code::CHARLIE_ADDRESS
         } else if !info.is_some_and(|info| verified(info, &bob_hash, None, data, &parsed)) {
             code::CHARLIE_SIGNATURE
@@ -574,8 +586,8 @@ impl PeerTests {
                 test.charlie = context
                     .infos
                     .get(&charlie)
-                    .and_then(ssu2_of)
-                    .and_then(|(at, intro)| Some((at.filter(|at| testable(*at))?, intro)));
+                    .and_then(|info| ssu2_of(info, test.tested.is_ipv6()))
+                    .and_then(|(at, intro)| Some((at.filter(|at| context.can_reach(*at))?, intro)));
             }
             if let (Some((four_at, code::ACCEPT, _)), Some((charlie_at, intro))) = (test.four, test.charlie) {
                 let due = test.five || context.now >= four_at.saturating_add(FIVE_FOR);

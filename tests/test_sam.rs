@@ -243,7 +243,7 @@ fn test_command_lines_parse_quotes_and_repeated_options() {
 #[test]
 fn test_a_router_starts_keeps_its_identity_and_stops() {
     let dir = std::env::temp_dir().join(format!("i2p-router-{}", std::process::id()));
-    let config = Config::new(&dir).reseed(false).sam("127.0.0.1:0".parse().unwrap());
+    let config = Config::new(&dir).ipv6(false).reseed(false).sam("127.0.0.1:0".parse().unwrap());
     let router = Router::start(config.clone()).unwrap();
     let at = router.sam_address().unwrap();
     assert!(format!("{router:?}").contains("Router"));

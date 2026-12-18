@@ -59,6 +59,8 @@ ring = "0.17"
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
 sha1 = "0.11"
 sha2 = "0.11"
+# Already in the tree through Tokio; for an IPv6 socket that leaves IPv4 to its own.
+socket2 = "0.6"
 siphasher = { version = "1", default-features = false }
 subtle = "2.6"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "fs", "macros"] }

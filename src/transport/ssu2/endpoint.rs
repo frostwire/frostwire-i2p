@@ -15,9 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 
 use super::blocks::{self, Block};
-use super::handshake::{
-    self, Initiator, MAX_PACKET, Peer, Responder, connection_id, open_long, peek, unmask_request,
-};
+use super::handshake::{self, Initiator, Peer, Responder, connection_id, open_long, peek, unmask_request};
 use super::header::{
     self, HOLE_PUNCH, MIN_PACKET as SMALLEST, PEER_TEST, SESSION_CONFIRMED, SESSION_REQUEST, TOKEN_REQUEST,
 };
@@ -25,7 +23,7 @@ use super::peer_test::{Context, Do, Outcome, PeerTests};
 use super::relay::{Act, Introducer, Relays};
 use super::session::{Event, Session};
 use crate::crypto::{Key, KeyPair, random};
-use crate::data::{Hash, Keys, RouterInfo};
+use crate::data::{Address, Hash, Keys, RouterInfo};
 use crate::i2np::{Body, Entry, Message, Store, seconds};
 
 /// Retransmission of handshake messages: the first wait, and the longest a handshake may take,
@@ -113,6 +111,7 @@ macro_rules! context {
             infos: &$self.infos,
             address: $self.address,
             reachable: $self.reachable,
+            ipv6: $self.ipv6,
         }
     };
 }
@@ -207,6 +206,8 @@ pub struct Endpoint {
     address: Option<SocketAddr>,
     /// Whether our router info says that others can dial us.
     reachable: bool,
+    /// Whether the driver can send to IPv6 addresses.
+    ipv6: bool,
     /// Where addresses from other routers lead.
     route: Route,
     /// What happened.
@@ -233,6 +234,7 @@ impl Endpoint {
             relays: Relays::default(),
             address: None,
             reachable,
+            ipv6: false,
             route: std::sync::Arc::new(|at| at),
             out: VecDeque::new(),
         }
@@ -290,6 +292,12 @@ impl Endpoint {
         self.route = route;
     }
 
+    /// Whether the driver can send to IPv6 addresses: then we test them, and help others test
+    /// theirs.
+    pub fn set_ipv6(&mut self, ipv6: bool) {
+        self.ipv6 = ipv6;
+    }
+
     /// Tells where others see us, once known: peer tests and introductions need it.
     pub fn set_address(&mut self, address: Option<SocketAddr>) {
         self.address = address;
@@ -341,14 +349,14 @@ impl Endpoint {
     /// [`Endpoint::dial`], as `id` if given: an introduction has promised that ID already.
     fn dial_as(&mut self, info: &RouterInfo, at: SocketAddr, now: u64, id: Option<u64>) -> u64 {
         let router = info.hash();
-        let address = info.addresses().iter().find(|address| address.is_ssu2());
+        let address = ssu2_address(info, at);
         let Some((peer, mtu)) = address.and_then(|address| Some((Peer::of(address)?, address.mtu()))) else {
             let id = id.unwrap_or_else(handshake::random_id);
             self.out.push_back(Output::Down { id, router });
             return id;
         };
         self.learn(info.clone());
-        let max_packet = mtu.map_or(MAX_PACKET, |mtu| mtu.saturating_sub(28));
+        let max_packet = handshake::max_packet(at, mtu);
         let full = self.dialing.len() >= MAX_DIALING || self.open.len() >= MAX_SESSIONS;
         let token = self.take_token(at, now);
         let first = if let Some(token) = token {
@@ -458,7 +466,13 @@ impl Endpoint {
         let sessions = self.session_list();
         let helpers: Vec<u64> = sessions
             .iter()
-            .filter(|(_, router, _)| self.infos.get(router).is_some_and(super::peer_test::tests_others))
+            // Bob is asked over the family that is tested, and must help in it.
+            .filter(|(_, _, at)| at.is_ipv6() == tested.is_ipv6())
+            .filter(|(_, router, _)| {
+                self.infos
+                    .get(router)
+                    .is_some_and(|info| super::peer_test::tests_others(info, tested.is_ipv6()))
+            })
             .map(|(id, ..)| *id)
             .collect();
         let Some(&bob) = helpers.get(crate::crypto::random_below(helpers.len().max(1))) else { return false };
@@ -672,10 +686,7 @@ impl Endpoint {
             return;
         }
         let mut session = Session::new(keys, theirs_id, from, now);
-        let mtu = info.addresses().iter().find(|a| a.is_ssu2()).and_then(crate::data::Address::mtu);
-        if let Some(mtu) = mtu {
-            session.set_max_packet(mtu.saturating_sub(28));
-        }
+        session.set_max_packet(handshake::max_packet(from, ssu2_address(&info, from).and_then(Address::mtu)));
         session.confirmed(now);
         // A token for next time, so that Alice need not ask.
         let (token, expires) = self.issue_token(from, TOKEN_FOR.1, now);
@@ -957,4 +968,16 @@ impl Endpoint {
         }
         at
     }
+}
+
+/// The SSU2 address of a router that we reach at `at`: the one with that host, else one of the
+/// same family, else any, such as one with introducers.
+fn ssu2_address(info: &RouterInfo, at: SocketAddr) -> Option<&Address> {
+    let ssu2 = || info.addresses().iter().filter(|address| address.is_ssu2());
+    ssu2()
+        .find(|address| address.socket().is_some_and(|socket| socket.ip() == at.ip()))
+        .or_else(|| {
+            ssu2().find(|address| address.socket().is_some_and(|socket| socket.is_ipv4() == at.is_ipv4()))
+        })
+        .or_else(|| ssu2().next())
 }

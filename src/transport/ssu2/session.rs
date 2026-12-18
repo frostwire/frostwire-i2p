@@ -247,7 +247,7 @@ impl Session {
             keys,
             theirs_id,
             peer,
-            max_packet: MAX_PACKET,
+            max_packet: super::handshake::max_packet(peer, None),
             next: 0,
             top: None,
             below: u128x4::default(),
@@ -374,8 +374,12 @@ impl Session {
             let due = if immediate { now } else { now.saturating_add(self.ack_delay()) };
             self.ack_due = Some(self.ack_due.map_or(due, |at| at.min(due)));
         }
-        if from != self.peer && self.probe.as_ref().is_none_or(|probe| probe.at != from) {
-            // A new address: it must answer a challenge before we send there.
+        if from != self.peer
+            && from.is_ipv4() == self.peer.is_ipv4()
+            && self.probe.as_ref().is_none_or(|probe| probe.at != from)
+        {
+            // A new address: it must answer a challenge before we send there. A session stays in
+            // its address family, as the specification allows: packet sizes differ.
             let data = random::<16>().to_vec();
             self.probe = Some(Probe { at: from, data, deadline: now.saturating_add(PATH_FOR), next: now });
         }

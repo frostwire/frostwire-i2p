@@ -13,6 +13,10 @@
     firewalled publishes up to three introducers, through which others reach it; it reaches
     firewalled routers through theirs, with hole punching; and it introduces others when it
     can be reached.
+  - IPv6, for both transports, when the computer has a public IPv6 address (Config::ipv6,
+    on by default). Routers that publish only IPv6 addresses become reachable, peer tests run
+    over IPv6 too (Status::ipv6_reachability), and our IPv6 address is published once a test
+    finds that others reach it. SSU2 datagrams to IPv6 addresses are 20 bytes smaller.
   - A firewalled router looks for routers that could introduce it, every 30 seconds while it
     has fewer than three, and keeps their links open however idle. A router that ignores a tag
     request is not asked again in that session.

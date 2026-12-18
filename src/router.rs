@@ -25,7 +25,7 @@ use crate::netdb::NetDb;
 use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
 use crate::transport::ssu2::endpoint::{Endpoint, Output};
-use crate::transport::ssu2::peer_test::Reachability;
+use crate::transport::ssu2::peer_test::{Reachability, tests_others};
 use crate::transport::ssu2::relay::{Introducer, MAX_INTRODUCERS, introduces_others};
 use crate::upnp::{self, Gateway, Protocol};
 
@@ -47,6 +47,13 @@ const UNMAP_TIMEOUT: Duration = Duration::from_secs(2);
 /// which of our addresses faces the internet, and nothing is sent.
 const ROUTE_PROBE: SocketAddr =
     SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 9));
+/// The same in IPv6, a documentation address too.
+const ROUTE_PROBE_V6: SocketAddr = SocketAddr::V6(std::net::SocketAddrV6::new(
+    std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+    9,
+    0,
+    0,
+));
 /// Dialers whose handshake may be under way at the same time, in all and from one address.
 const MAX_GREETING: (usize, usize) = (64, 4);
 /// How long two routers may have taken to dial each other at once.
@@ -93,6 +100,7 @@ const MAX_OBSERVERS: usize = 32;
 /// assert_eq!(config.data_dir.to_str(), Some("/var/lib/example/i2p"));
 /// ```
 #[derive(Debug, Clone)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switches, each with its own builder")]
 pub struct Config {
     /// Where keys, known routers and the address book live. Created if missing.
     pub data_dir: PathBuf,
@@ -115,6 +123,12 @@ pub struct Config {
     /// KiB/s that tunnels of other routers may use through this one. Below 12 the router takes part
     /// in none.
     pub share: u32,
+    /// Whether to use IPv6 too, if this computer has a public IPv6 address: to dial routers that
+    /// publish one, and, once peer tests find that others reach it, to be dialed there.
+    pub ipv6: bool,
+    /// Our public IPv6 address, for tests; found on a network interface otherwise.
+    #[doc(hidden)]
+    pub ipv6_address: Option<IpAddr>,
     /// Where UPnP searches go; the SSDP multicast address unless a test says otherwise.
     #[doc(hidden)]
     pub ssdp: SocketAddr,
@@ -139,6 +153,8 @@ impl Config {
             port: 0,
             upnp: true,
             share: DEFAULT_SHARE,
+            ipv6: true,
+            ipv6_address: None,
             ssdp: upnp::SSDP,
         }
     }
@@ -232,6 +248,27 @@ impl Config {
         self
     }
 
+    /// Turns IPv6 on or off. On by default; it is used only if this computer has a public IPv6
+    /// address.
+    ///
+    /// ```
+    /// let config = i2p::Config::new("i2p-data").ipv6(false);
+    /// assert!(!config.ipv6);
+    /// ```
+    #[must_use]
+    pub const fn ipv6(mut self, on: bool) -> Self {
+        self.ipv6 = on;
+        self
+    }
+
+    /// Takes this for our public IPv6 address, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn ipv6_address(mut self, ip: IpAddr) -> Self {
+        self.ipv6_address = Some(ip);
+        self
+    }
+
     /// Sends UPnP searches somewhere else, for tests.
     #[doc(hidden)]
     #[must_use]
@@ -294,6 +331,9 @@ pub struct Status {
     /// Whether others reach our UDP port, as the last peer test found; None before one ended.
     /// Other routers run the test for us, and it repeats every 20 minutes.
     pub udp_reachability: Option<Reachability>,
+    /// The same for our IPv6 address, if this computer has one and [`Config::ipv6`] is on. Only
+    /// an address found reachable is published.
+    pub ipv6_reachability: Option<Reachability>,
     /// The address others dial to reach us, once known; see [`Config::upnp`].
     pub public_address: Option<SocketAddr>,
     /// Tunnels of other routers that this one is a hop of now; see [`Config::share`].
@@ -336,6 +376,9 @@ pub struct Status {
     pub uptime: Duration,
     /// What went wrong last, for people to read.
     pub last_error: Option<String>,
+    /// Our router info as we publish it now, for tests.
+    #[doc(hidden)]
+    pub info: Option<RouterInfo>,
 }
 
 /// What the public handle and the driver share.
@@ -642,6 +685,10 @@ struct Udp {
     socket: Option<Arc<UdpSocket>>,
     /// The socket until then.
     unstarted: Option<std::net::UdpSocket>,
+    /// The IPv6 socket on the same port, if this computer has a public IPv6 address.
+    socket6: Option<Arc<UdpSocket>>,
+    /// It until the driver runs.
+    unstarted6: Option<std::net::UdpSocket>,
     /// Its port.
     port: u16,
     /// The sessions.
@@ -699,10 +746,20 @@ struct Driver {
     observed: HashMap<Hash, SocketAddr>,
     /// The last peer test: the address, what it found, when.
     udp_tested: Option<(SocketAddr, Reachability, Instant)>,
+    /// Our public IPv6 address, if we use IPv6.
+    ipv6: Option<IpAddr>,
+    /// The last peer test of our IPv6 address.
+    udp6_tested: Option<(SocketAddr, Reachability, Instant)>,
+    /// The task that answers dialers over IPv6.
+    listener6: Option<AbortHandle>,
     /// When we last dialed routers that could introduce us.
     sought: Option<Instant>,
     /// Routers to dial over SSU2 whatever else they offer: those that could introduce us.
     over_udp: HashSet<Hash>,
+    /// Routers to dial over SSU2 and IPv6: those that could test our IPv6 address.
+    over_ipv6: HashSet<Hash>,
+    /// When we last dialed routers to test our IPv6 address.
+    sought6: Option<Instant>,
     /// When a dial over a transport to a router last failed.
     failed: HashMap<(Hash, Transport), Instant>,
 }
@@ -720,24 +777,38 @@ impl Driver {
         intro.copy_from_slice(&hkdf1(&transport.secret(), b"SSU2 intro key", "")[..]);
         let unstarted = bind_udp(&config);
         let udp_port = unstarted.as_ref().and_then(|socket| socket.local_addr().ok()).map(|at| at.port());
+        // IPv6 on the same port, if we have a public address; never with a fixed address of ours.
+        let ipv6 = config
+            .ipv6
+            .then(|| config.ipv6_address.or_else(route_address_v6))
+            .flatten()
+            .filter(|ip| ip.is_ipv6() && crate::data::is_public(*ip) && config.incoming.is_none());
+        let unstarted6 = ipv6.and(udp_port).and_then(bind_udp_v6);
+        let ipv6 = ipv6.filter(|_| unstarted6.is_some());
         let ssu2 = udp_port.map(|_| Ssu2Address {
             key: *ssu2_keys.public(),
             intro,
             public: config.incoming.map(|(_, public)| public),
             introducers: Vec::new(),
+            ipv6: None,
+            talks_ipv6: ipv6.is_some(),
         });
         let info = describe(&keys, &transport, public, &iv, false, config.share, ssu2.as_ref())?;
         let udp = unstarted.zip(udp_port).map(|(unstarted, port)| Udp {
             socket: None,
             unstarted: Some(unstarted),
+            socket6: None,
+            unstarted6,
             port,
             endpoint: {
                 let mut endpoint = Endpoint::new(keys.clone(), ssu2_keys, intro, info.clone());
                 endpoint.set_route(route.clone());
+                endpoint.set_ipv6(ipv6.is_some());
                 endpoint
             },
         });
         let mut netdb = NetDb::new(info.hash());
+        netdb.set_ipv6(ipv6.is_some());
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
         let mut core = Core::new(keys.clone(), info.clone(), netdb, now_ms());
         core.set_share(config.share);
@@ -764,8 +835,13 @@ impl Driver {
             udp_public: public.is_some(),
             observed: HashMap::new(),
             udp_tested: None,
+            ipv6,
+            udp6_tested: None,
+            listener6: None,
             sought: None,
             over_udp: HashSet::new(),
+            over_ipv6: HashSet::new(),
+            sought6: None,
             udp,
             failed: HashMap::new(),
         })
@@ -777,8 +853,8 @@ impl Driver {
         self.listener = listener
             .map(|listener| tokio::spawn(listen(listener, self.door.clone(), events.clone())).abort_handle());
         let mut slow = tokio::time::interval(Duration::from_secs(1));
-        let socket = self.start_udp();
-        let mut datagram = vec![0; 2048];
+        let (socket, socket6) = self.start_udp();
+        let (mut datagram, mut datagram6) = (vec![0; 2048], vec![0; 2048]);
         loop {
             let mut pace = Duration::from_millis(if self.core.busy() { 50 } else { 1000 });
             if let Some(udp) = &self.udp {
@@ -801,6 +877,11 @@ impl Driver {
                         }
                     }
                 }
+                received = receive(socket6.as_deref(), &mut datagram6) => {
+                    if let Ok((len, from)) = received {
+                        self.datagram(from, datagram6.get(..len).unwrap_or_default());
+                    }
+                }
                 _ = slow.tick() => self.housekeeping(&events),
                 () = tokio::time::sleep(pace) => {}
                 Some(_) = self.tasks.join_next() => {}
@@ -809,7 +890,8 @@ impl Driver {
             self.act(&events);
             self.udp_out();
         }
-        for task in [self.listener.take(), self.reaching.take()].into_iter().flatten() {
+        for task in [self.listener.take(), self.listener6.take(), self.reaching.take()].into_iter().flatten()
+        {
             task.abort();
         }
         if let Some((gateway, port, udp)) = self.mapping.take() {
@@ -941,8 +1023,19 @@ impl Driver {
         let failed =
             |transport| self.failed.get(&(router, transport)).is_some_and(|at| at.elapsed() < FAILED_FOR);
         let forced = self.over_udp.remove(&router);
-        let udp = self.udp.is_some() && (info.ssu2().is_some() || info.introduced().is_some());
-        let by_udp = match (info.ntcp2().is_some(), udp) {
+        let ipv6 = self.ipv6.is_some();
+        // A helper for an IPv6 peer test must be reached over IPv6.
+        let over_ipv6 = self.over_ipv6.remove(&router).then(|| ssu2_v6(info)).flatten();
+        if let (Some(at), Some(udp)) = (over_ipv6, &mut self.udp) {
+            self.generation += 1;
+            let id = udp.endpoint.dial(info, (self.route)(at), now_ms());
+            let way = Way::Udp { id, up: false };
+            self.links
+                .insert(router, LinkTask { generation: self.generation, way, dialed: Some(Instant::now()) });
+            return;
+        }
+        let udp = self.udp.is_some() && (info.ssu2_on(ipv6).is_some() || info.introduced().is_some());
+        let by_udp = match (info.ntcp2_on(ipv6).is_some(), udp) {
             (_, false) => false,
             (false, true) => true,
             (true, true) if forced => true,
@@ -951,7 +1044,7 @@ impl Driver {
             (true, true) => crate::crypto::random_below(2) == 0,
         };
         if by_udp
-            && let Some(at) = info.ssu2().and_then(Address::socket)
+            && let Some(at) = info.ssu2_on(ipv6).and_then(Address::socket)
             && let Some(udp) = &mut self.udp
         {
             self.generation += 1;
@@ -982,7 +1075,7 @@ impl Driver {
         }
         self.generation += 1;
         let generation = self.generation;
-        let target = info.ntcp2().and_then(|address| {
+        let target = info.ntcp2_on(ipv6).and_then(|address| {
             let peer = Peer { hash: router, static_key: address.static_key()?, iv: address.iv()? };
             Some(((self.route)(address.socket()?), peer))
         });
@@ -1049,15 +1142,24 @@ impl Driver {
             .insert(router, LinkTask { generation, way: Way::Tcp { queue: None, abort }, dialed: None });
     }
 
-    /// Makes the UDP socket a Tokio one, now that the runtime runs. Returns it.
-    fn start_udp(&mut self) -> Option<Arc<UdpSocket>> {
-        let udp = self.udp.as_mut()?;
-        let socket = udp.unstarted.take().and_then(|socket| UdpSocket::from_std(socket).ok()).map(Arc::new);
+    /// Makes the UDP sockets Tokio ones, now that the runtime runs. Returns them, IPv4 first.
+    fn start_udp(&mut self) -> (Option<Arc<UdpSocket>>, Option<Arc<UdpSocket>>) {
+        let Some(udp) = self.udp.as_mut() else { return (None, None) };
+        let start = |socket: Option<std::net::UdpSocket>| {
+            socket.and_then(|socket| UdpSocket::from_std(socket).ok()).map(Arc::new)
+        };
+        let (socket, socket6) = (start(udp.unstarted.take()), start(udp.unstarted6.take()));
         udp.socket.clone_from(&socket);
+        udp.socket6.clone_from(&socket6);
+        if socket6.is_none() {
+            udp.endpoint.set_ipv6(false);
+            self.core.netdb.set_ipv6(false);
+            self.ipv6 = None;
+        }
         if socket.is_none() {
             self.udp = None;
         }
-        socket
+        (socket, socket6)
     }
 
     /// Takes a datagram.
@@ -1077,19 +1179,19 @@ impl Driver {
             if outputs.is_empty() {
                 return;
             }
-            let socket = udp.socket.clone();
-            self.udp_outputs(outputs, socket.as_deref());
+            let sockets = (udp.socket.clone(), udp.socket6.clone());
+            self.udp_outputs(outputs, (sockets.0.as_deref(), sockets.1.as_deref()));
         }
     }
 
     /// Passes on what SSU2 reported.
-    fn udp_outputs(&mut self, outputs: Vec<Output>, socket: Option<&UdpSocket>) {
+    fn udp_outputs(&mut self, outputs: Vec<Output>, sockets: (Option<&UdpSocket>, Option<&UdpSocket>)) {
         let now = now_ms();
         for output in outputs {
             match output {
                 Output::Send(at, packet) => {
                     // A full socket buffer loses the datagram, which SSU2 sends again.
-                    if let Some(socket) = socket
+                    if let Some(socket) = if at.is_ipv4() { sockets.0 } else { sockets.1 }
                         && socket.try_send_to(&packet, at).is_ok()
                     {
                         self.shared
@@ -1140,6 +1242,13 @@ impl Driver {
                 Output::Observed(router, at) => {
                     if self.observed.len() < MAX_OBSERVERS || self.observed.contains_key(&router) {
                         self.observed.insert(router, at);
+                    }
+                }
+                Output::Tested(outcome) if outcome.tested.is_ipv6() => {
+                    let before = self.udp6_published();
+                    self.udp6_tested = Some((outcome.tested, outcome.result, Instant::now()));
+                    if self.udp6_published() != before {
+                        self.renew();
                     }
                 }
                 Output::Tested(outcome) => {
@@ -1200,6 +1309,19 @@ impl Driver {
         }
     }
 
+    /// Our IPv6 address with the UDP port, if we use IPv6: there is no NAT to find it through.
+    fn udp6_candidate(&self) -> Option<SocketAddr> {
+        Some(SocketAddr::new(self.ipv6?, self.udp.as_ref()?.port))
+    }
+
+    /// The IPv6 address we publish, for both transports: only once a peer test found it reachable.
+    fn udp6_published(&self) -> Option<SocketAddr> {
+        let candidate = self.udp6_candidate()?;
+        self.udp6_tested
+            .filter(|(at, result, _)| *at == candidate && *result == Reachability::Reachable)
+            .map(|_| candidate)
+    }
+
     /// Behind a firewall with fewer than three introducers, dials routers that could be ones:
     /// once linked, they are asked for a tag.
     fn seek_introducers(&mut self) {
@@ -1225,15 +1347,42 @@ impl Driver {
         }
     }
 
-    /// Asks others whether they reach our UDP port, when it is time to.
+    /// Asks others whether they reach our UDP port, over IPv4 and IPv6, when it is time to. One
+    /// test runs at a time.
     fn peer_test(&mut self) {
-        let Some(candidate) = self.udp_candidate() else { return };
-        let due = self.udp_tested.is_none_or(|(at, result, when)| {
-            let again = if result == Reachability::Unknown { RETEST_UNKNOWN } else { RETEST };
-            at != candidate || when.elapsed() >= again
+        let due = |candidate: SocketAddr, tested: Option<(SocketAddr, Reachability, Instant)>| {
+            tested.is_none_or(|(at, result, when)| {
+                let again = if result == Reachability::Unknown { RETEST_UNKNOWN } else { RETEST };
+                at != candidate || when.elapsed() >= again
+            })
+        };
+        let tests = [(self.udp_candidate(), self.udp_tested), (self.udp6_candidate(), self.udp6_tested)];
+        for (candidate, tested) in tests {
+            let Some(candidate) = candidate.filter(|candidate| due(*candidate, tested)) else { continue };
+            let Some(udp) = &mut self.udp else { return };
+            if udp.endpoint.peer_test(candidate, now_ms()) {
+                return;
+            }
+            if candidate.is_ipv6() && !udp.endpoint.testing() {
+                self.seek_ipv6_helpers();
+            }
+        }
+    }
+
+    /// Dials, over IPv6, routers that help test IPv6 addresses: we dial most routers over IPv4,
+    /// and an IPv6 address is tested only through a router that we reach over IPv6.
+    fn seek_ipv6_helpers(&mut self) {
+        if self.sought6.is_some_and(|at| at.elapsed() < SEEK_INTRODUCERS) {
+            return;
+        }
+        self.sought6 = Some(Instant::now());
+        let links = &self.links;
+        let found = self.core.netdb.pick(2, now_ms(), |info| {
+            tests_others(info, true) && ssu2_v6(info).is_some() && !links.contains_key(&info.hash())
         });
-        if due && let Some(udp) = &mut self.udp {
-            udp.endpoint.peer_test(candidate, now_ms());
+        for router in found {
+            self.over_ipv6.insert(router);
+            self.core.want_link(router, now_ms());
         }
     }
 
@@ -1246,6 +1395,8 @@ impl Driver {
             intro: *udp.endpoint.intro_key(),
             public: self.udp_published(),
             introducers: udp.endpoint.introducers(),
+            ipv6: self.udp6_published().filter(|_| self.listener6.is_some()),
+            talks_ipv6: self.ipv6.is_some(),
         });
         if let Ok(info) =
             describe(&self.keys, &self.door.keys, public, &self.door.iv, reached, share, ssu2.as_ref())
@@ -1265,6 +1416,8 @@ impl Driver {
         let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.public);
         let ssu2_links = self.udp.as_ref().map_or(0, |udp| udp.endpoint.sessions());
         let udp_reachability = self.udp_tested.map(|(_, result, _)| result);
+        let ipv6_reachability = self.udp6_tested.map(|(_, result, _)| result);
+        let info = self.info.clone();
         let candidate = self.udp_candidate();
         if let Some(udp) = &mut self.udp {
             udp.endpoint.set_address(candidate);
@@ -1284,7 +1437,9 @@ impl Driver {
             status.links_accepted = accepted;
             status.ssu2_links = ssu2_links;
             status.udp_reachability = udp_reachability;
+            status.ipv6_reachability = ipv6_reachability;
             status.public_address = public;
+            status.info = Some(info);
             status.transit_tunnels = counters.transit.tunnels;
             status.transit_accepted = counters.transit.accepted;
             status.transit_refused = counters.transit.refused;
@@ -1335,6 +1490,13 @@ impl Driver {
         let Ok(port) = listener.local_addr().map(|at| at.port()) else { return };
         let task = tokio::spawn(listen(listener, self.door.clone(), events.clone()));
         self.listener = Some(task.abort_handle());
+        // Over IPv6 on the same port, published once peer tests find the address reachable.
+        if self.ipv6.is_some()
+            && let Some(listener6) = bind_tcp_v6(port)
+        {
+            self.listener6 =
+                Some(tokio::spawn(listen(listener6, self.door.clone(), events.clone())).abort_handle());
+        }
         if self.config.upnp {
             let (ssdp, events) = (self.config.ssdp, events.clone());
             // UDP is forwarded only if it is on the same port, which is how routers publish it.
@@ -1526,6 +1688,45 @@ async fn reach(port: u16, udp: bool, ssdp: SocketAddr, events: mpsc::Sender<Even
     }
 }
 
+/// The public IPv6 address of a router's SSU2, if it has one we can dial.
+fn ssu2_v6(info: &RouterInfo) -> Option<SocketAddr> {
+    info.addresses()
+        .iter()
+        .filter(|address| address.dialable_ssu2_on(true))
+        .filter_map(Address::socket)
+        .find(SocketAddr::is_ipv6)
+}
+
+/// Our IPv6 address on the way to the internet, if any. Finding it sends nothing.
+fn route_address_v6() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(ROUTE_PROBE_V6).ok()?;
+    socket.local_addr().ok().map(|at| at.ip())
+}
+
+/// A socket of `kind` for IPv6 only, bound to `port` on every address, so that the IPv4 socket
+/// of the same port stays apart on every system.
+fn bind_v6(kind: socket2::Type, port: u16) -> Option<socket2::Socket> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, kind, None).ok()?;
+    socket.set_only_v6(true).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    let at = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port);
+    socket.bind(&at.into()).ok()?;
+    Some(socket)
+}
+
+/// The UDP socket for SSU2 over IPv6.
+fn bind_udp_v6(port: u16) -> Option<std::net::UdpSocket> {
+    bind_v6(socket2::Type::DGRAM, port).map(Into::into)
+}
+
+/// The port for links from others over IPv6.
+fn bind_tcp_v6(port: u16) -> Option<TcpListener> {
+    let socket = bind_v6(socket2::Type::STREAM, port)?;
+    socket.listen(128).ok()?;
+    TcpListener::from_std(socket.into()).ok()
+}
+
 /// Our address on the way to the internet. Finding it sends nothing.
 fn route_address() -> Option<IpAddr> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
@@ -1612,6 +1813,11 @@ struct Ssu2Address {
     public: Option<SocketAddr>,
     /// The routers that introduce us, if others cannot reach us.
     introducers: Vec<Introducer>,
+    /// Our IPv6 address and port, for SSU2 and NTCP2 both, once others are known to reach it.
+    ipv6: Option<SocketAddr>,
+    /// Whether we talk IPv6 at all: addresses without a host then say so, caps `46`, or routers
+    /// refuse our handshakes over IPv6.
+    talks_ipv6: bool,
 }
 
 /// Signs a router info that says what we are: where to dial us, whether that has worked, and what
@@ -1625,7 +1831,7 @@ fn describe(
     share: u32,
     ssu2: Option<&Ssu2Address>,
 ) -> Result<RouterInfo> {
-    let reachable = public.is_some() || ssu2.is_some_and(|ssu2| ssu2.public.is_some());
+    let reachable = public.is_some() || ssu2.is_some_and(|ssu2| ssu2.public.is_some() || ssu2.ipv6.is_some());
     let caps = caps(share, reachable, reached);
     let options = Mapping::of(&[("caps", &*caps), ("netId", "2"), ("router.version", ROUTER_VERSION)]);
     let key = base64_encode(transport.public());
@@ -1635,7 +1841,7 @@ fn describe(
         Address { cost: 8, style: "NTCP2".to_owned(), options: Mapping::of(&options) }
     } else {
         // Without host and port: we can dial, but nobody can dial us.
-        let options = Mapping::of(&[("caps", "4"), ("s", &key), ("v", "2")]);
+        let options = Mapping::of(&[("caps", families(ssu2)), ("s", &key), ("v", "2")]);
         Address { cost: 14, style: "NTCP2".to_owned(), options }
     };
     let mut addresses = vec![address];
@@ -1655,7 +1861,7 @@ fn describe(
             Address { cost: 8, style: "SSU2".to_owned(), options: Mapping::of(&options) }
         } else {
             let mut options: Vec<(String, String)> =
-                [("caps", "4"), ("i", &*intro), ("s", &*key), ("v", "2")]
+                [("caps", families(Some(ssu2))), ("i", &*intro), ("s", &*key), ("v", "2")]
                     .map(|(k, v)| (k.to_owned(), v.to_owned()))
                     .into();
             for (n, introducer) in ssu2.introducers.iter().enumerate() {
@@ -1668,8 +1874,30 @@ fn describe(
             let cost = if ssu2.introducers.is_empty() { 14 } else { 11 };
             Address { cost, style: "SSU2".to_owned(), options: Mapping::of(&options) }
         });
+        if let Some(at) = ssu2.ipv6 {
+            let (host, port) = (at.ip().to_string(), at.port().to_string());
+            let (ssu2_key, ntcp2_key) = (base64_encode(&ssu2.key), base64_encode(transport.public()));
+            let (intro, iv) = (base64_encode(&ssu2.intro), base64_encode(iv));
+            // B: we help others test IPv6 addresses. Introductions stay in IPv4.
+            let udp = [
+                ("caps", "B"),
+                ("host", &*host),
+                ("i", &*intro),
+                ("port", &*port),
+                ("s", &*ssu2_key),
+                ("v", "2"),
+            ];
+            let tcp = [("host", &*host), ("i", &*iv), ("port", &*port), ("s", &*ntcp2_key), ("v", "2")];
+            addresses.push(Address { cost: 9, style: "NTCP2".to_owned(), options: Mapping::of(&tcp) });
+            addresses.push(Address { cost: 9, style: "SSU2".to_owned(), options: Mapping::of(&udp) });
+        }
     }
     RouterInfo::create(keys, now_ms(), &addresses, &options)
+}
+
+/// What an address without a host says we talk: IPv4, and IPv6 too if we use it.
+fn families(ssu2: Option<&Ssu2Address>) -> &'static str {
+    if ssu2.is_some_and(|ssu2| ssu2.talks_ipv6) { "46" } else { "4" }
 }
 
 /// Loads the router's keys, or makes new ones the first time.

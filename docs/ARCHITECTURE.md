@@ -38,6 +38,14 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
   address (capability `C`), for at most 256 routers. Alice asks one introducer, one she has a
   session with if she can; a router that is introduced is never a hop of our tunnels, only a
   router we pass messages to.
+- **IPv6 next to IPv4, never instead.** Each transport gets a second socket on the same port, IPv6
+  only (`socket2`), so that the IPv4 one stays as it was on every system. A router with both is
+  dialed over IPv4; IPv6 serves routers that have nothing else, and peer tests of our IPv6 address,
+  which go through a Bob that we reach over IPv6. Our IPv6 address is published, for both
+  transports, only once a test finds it reachable: home gateways commonly filter IPv6. Addresses
+  without a host say `caps=46` when we use IPv6: Java routers refuse a handshake over IPv6 from a
+  router whose addresses say it talks IPv4 only. A session stays in its family, because datagram
+  sizes differ (1452 bytes in IPv6, 1472 in IPv4).
 - **A type byte is never trusted alone.** Unmasked with the wrong key, a packet's type is random:
   one in 256 matches. Whatever decides which handshake message a packet is also checks the
   version and network bytes, or the connection IDs.

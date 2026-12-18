@@ -6,7 +6,8 @@
 
 mod common;
 
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -191,7 +192,7 @@ fn test_a_router_links_to_others_talks_and_says_goodbye() {
     let seen = Arc::new(Seen::default());
     let (dir, _served) = surrounded("links", &runtime, &seen);
     // It listens once it has links, but without UPnP nobody learns where.
-    let router = Router::start_via(Config::new(&dir).reseed(false).upnp(false), home).unwrap();
+    let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false).upnp(false), home).unwrap();
     let status =
         wait(&router, |s| s.peers > 0 && s.builds_sent > 0 && s.bytes_sent > 0 && s.bytes_received > 0);
     assert_eq!((status.state, status.known_routers, status.floodfills), (State::Started, 12, 6));
@@ -223,7 +224,7 @@ fn test_a_router_links_over_ssu2_to_routers_that_have_only_that() {
         assert!(netdb.add(runtime.block_on(serve_udp(number, seen.clone())), now_ms()));
     }
     netdb.save(&dir.join("netdb.dat")).unwrap();
-    let router = Router::start_via(Config::new(&dir).reseed(false).upnp(false), home).unwrap();
+    let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false).upnp(false), home).unwrap();
     let status = wait(&router, |s| s.ssu2_links > 0 && s.peers > 0 && s.bytes_received > 0);
     assert_eq!(status.state, State::Started);
     let end = Instant::now() + Duration::from_secs(30);
@@ -257,7 +258,7 @@ fn test_a_router_asks_others_whether_they_reach_its_udp_port() {
     // The routers that help see us on loopback, not at the address we publish: Bob refuses, and
     // the test tells nothing, so the address stays published.
     let (listen, public) = ("127.0.0.1:0".parse().unwrap(), "11.99.0.1:9111".parse().unwrap());
-    let config = Config::new(&dir).reseed(false).upnp(false).incoming(listen, public);
+    let config = Config::new(&dir).ipv6(false).reseed(false).upnp(false).incoming(listen, public);
     let router = Router::start_via(config, home).unwrap();
     let status = wait(&router, |s| s.udp_reachability.is_some());
     assert_eq!(status.udp_reachability, Some(i2p::Reachability::Unknown));
@@ -266,6 +267,160 @@ fn test_a_router_asks_others_whether_they_reach_its_udp_port() {
     assert_eq!((ssu2.socket(), ssu2.options.get("caps")), (Some(public), Some("BC")));
     // Reachable, so no U; nobody dialed us yet, so no R.
     assert_eq!(dialers.last().unwrap().caps(), "M");
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Where the helpers of [`cast`] see us, in each family.
+const US: [&str; 2] = ["11.99.0.1", "2a00::99"];
+
+/// Routers on loopback that behave as if on the internet, to test peer tests and introductions
+/// for real, one for each of `caps`: `B` helps test, `C` introduces. Each has sessions with the
+/// others. They see senders on loopback at public addresses: one another at those they publish,
+/// us at [`US`]. With `firewall`, they play the NAT in front of us: nothing of theirs reaches us
+/// before we sent them something.
+fn cast(runtime: &Runtime, caps: &[&str], ipv6: bool, firewall: bool) -> Vec<RouterInfo> {
+    use i2p::transport::ssu2::endpoint::{Endpoint, Output};
+    let loopback = if ipv6 { IpAddr::V6(Ipv6Addr::LOCALHOST) } else { IpAddr::V4(Ipv4Addr::LOCALHOST) };
+    let us = SocketAddr::new(US[usize::from(ipv6)].parse().unwrap(), 0);
+    let (mut helpers, mut public) = (Vec::new(), HashMap::new());
+    for (number, caps) in caps.iter().enumerate() {
+        let socket = std::net::UdpSocket::bind((loopback, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let host = if ipv6 { format!("2a00::8:{number}") } else { format!("11.{number}.8.8") };
+        public.insert(port, SocketAddr::new(host.parse().unwrap(), port));
+        let (keys, transport, intro) = (Keys::router(), KeyPair::generate(), random::<32>());
+        let (key, intro64, port) =
+            (base64_encode(transport.public()), base64_encode(&intro), port.to_string());
+        let options =
+            [("caps", *caps), ("host", &*host), ("port", &*port), ("s", &*key), ("i", &*intro64), ("v", "2")];
+        let address = Address { cost: 10, style: "SSU2".into(), options: Mapping::of(&options) };
+        let options = Mapping::of(&[("caps", "XfR"), ("netId", "2"), ("router.version", "0.9.71")]);
+        let info = RouterInfo::create(&keys, now_ms(), &[address], &options).unwrap();
+        let mut endpoint = Endpoint::new(keys, transport, intro, info.clone());
+        endpoint.set_ipv6(ipv6);
+        helpers.push((socket, endpoint, info));
+    }
+    let infos: Vec<RouterInfo> = helpers.iter().map(|(.., info)| info.clone()).collect();
+    for (number, (socket, mut endpoint, _)) in helpers.into_iter().enumerate() {
+        let (public, others) = (public.clone(), infos[..number].to_vec());
+        runtime.spawn(async move {
+            socket.set_nonblocking(true).unwrap();
+            let socket = tokio::net::UdpSocket::from_std(socket).unwrap();
+            for other in &others {
+                endpoint.dial(other, other.ssu2_on(true).and_then(Address::socket).unwrap(), now_ms());
+            }
+            let (mut heard, mut buffer) = (HashSet::new(), vec![0; 2048]);
+            loop {
+                tokio::select! {
+                    received = socket.recv_from(&mut buffer) => {
+                        let Ok((len, from)) = received else { return };
+                        let from = public.get(&from.port()).copied().unwrap_or(SocketAddr::new(us.ip(), from.port()));
+                        heard.insert(from);
+                        endpoint.receive(from, &buffer[..len], now_ms());
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                for output in endpoint.poll(now_ms()) {
+                    if let Output::Send(to, packet) = output {
+                        let to_us = !public.values().any(|at| *at == to);
+                        if !(firewall && to_us && !heard.contains(&to)) {
+                            drop(socket.send_to(&packet, SocketAddr::new(loopback, to.port())).await);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    infos
+}
+
+/// A router among the routers of [`cast`].
+fn among(name: &str, infos: Vec<RouterInfo>, config: impl FnOnce(Config) -> Config) -> (Router, PathBuf) {
+    let (dir, mut netdb) = (data_dir(name), NetDb::default());
+    for info in infos {
+        assert!(netdb.add(info, now_ms()));
+    }
+    netdb.save(&dir.join("netdb.dat")).unwrap();
+    let home = |at: SocketAddr| {
+        let loopback =
+            if at.is_ipv4() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) };
+        SocketAddr::new(loopback, at.port())
+    };
+    let config = config(Config::new(&dir).reseed(false).upnp(false));
+    (Router::start_via(config, home).unwrap(), dir)
+}
+
+#[test]
+fn test_a_firewalled_router_finds_so_and_publishes_introducers() {
+    let runtime = Runtime::new().unwrap();
+    // We know a Bob and two more that introduce; the Charlies we do not know, or they would refuse
+    // to test a router they have a session with.
+    let cast = cast(&runtime, &["BC", "C", "C", "B", "B"], false, true);
+    let (router, dir) = among("introduced", cast[..3].to_vec(), |config| config.ipv6(false));
+    // The helpers see us at the same address: it is our candidate, and the test says firewalled.
+    let status = wait(&router, |s| s.udp_reachability.is_some_and(|r| r != i2p::Reachability::Unknown));
+    assert_eq!(status.udp_reachability, Some(i2p::Reachability::Firewalled));
+    // Then we ask them for relay tags, and publish them: no host, introducers instead.
+    let status = wait(&router, |s| {
+        s.info
+            .as_ref()
+            .and_then(RouterInfo::introduced)
+            .is_some_and(|address| address.introducers().len() == 3)
+    });
+    let info = status.info.unwrap();
+    assert!(info.ssu2().is_none() && info.caps().contains('U'));
+    assert_eq!(info.introduced().unwrap().options.get("caps"), Some("4"));
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_router_publishes_its_ipv6_address_once_others_reach_it() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("no IPv6 loopback here");
+        return;
+    }
+    let runtime = Runtime::new().unwrap();
+    let cast = cast(&runtime, &["B", "B", "B"], true, false);
+    // Only over IPv6 can we reach them. We know only Bob.
+    assert!(cast.iter().all(|info| !info.dialable() && info.dialable_on(true)));
+    let (router, dir) =
+        among("ipv6", cast[..1].to_vec(), |config| config.ipv6_address(US[1].parse().unwrap()));
+    let status = wait(&router, |s| s.ipv6_reachability.is_some());
+    assert_eq!(status.ipv6_reachability, Some(i2p::Reachability::Reachable));
+    // Both transports, on the IPv6 address; our addresses without a host say we talk IPv6.
+    let status = wait(&router, |s| s.info.as_ref().is_some_and(|info| info.ssu2_on(true).is_some()));
+    let info = status.info.unwrap();
+    let (ssu2, ntcp2) = (info.ssu2_on(true).unwrap(), info.ntcp2_on(true).unwrap());
+    assert_eq!(ssu2.socket(), ntcp2.socket());
+    assert_eq!(ssu2.socket().unwrap().ip().to_string(), US[1]);
+    assert_eq!(ssu2.options.get("caps"), Some("B"));
+    assert!(
+        info.addresses().iter().filter(|a| a.socket().is_none()).all(|a| a.options.get("caps") == Some("46"))
+    );
+    assert!(info.caps().contains('R') || !info.caps().contains('U'));
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_router_without_ipv6_says_so_and_leaves_ipv6_routers_alone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let seen = Arc::new(Seen::default());
+    let (dir, mut netdb) = (data_dir("no-ipv6"), NetDb::default());
+    for number in 0..4 {
+        assert!(netdb.add(runtime.block_on(serve_udp(number, seen.clone())), now_ms()));
+    }
+    netdb.save(&dir.join("netdb.dat")).unwrap();
+    let config =
+        Config::new(&dir).ipv6(false).ipv6_address("2a00::99".parse().unwrap()).reseed(false).upnp(false);
+    let router = Router::start_via(config, home).unwrap();
+    let status = wait(&router, |s| s.ssu2_links > 0);
+    assert_eq!(status.ipv6_reachability, None, "never tested");
+    let dialers = seen.dialers.lock().unwrap().clone();
+    let ssu2 = dialers.last().unwrap().addresses().iter().find(|a| a.style == "SSU2").unwrap().clone();
+    assert_eq!(ssu2.options.get("caps"), Some("4"));
     router.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -287,7 +442,7 @@ fn test_a_router_whose_ssu2_address_is_dead_is_reached_over_ntcp2() {
         assert!(netdb.add(one.info, now_ms()));
     }
     netdb.save(&dir.join("netdb.dat")).unwrap();
-    let router = Router::start_via(Config::new(&dir).reseed(false).upnp(false), home).unwrap();
+    let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false).upnp(false), home).unwrap();
     // Dials over SSU2 fail after 15 s; the router then takes NTCP2 to the same routers.
     let end = Instant::now() + Duration::from_secs(90);
     while router.status().peers < 6 {
@@ -315,7 +470,7 @@ fn test_routers_that_cannot_be_dialed_leave_us_starting() {
         count.fetch_add(1, Ordering::Relaxed);
         SocketAddr::new("127.0.0.1".parse().unwrap(), at.port())
     };
-    let router = Router::start_via(Config::new(&dir).reseed(false), home).unwrap();
+    let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false), home).unwrap();
     let status = wait(&router, |status| dialed.load(Ordering::Relaxed) > 1 && status.uptime.as_secs() > 1);
     assert_eq!((status.state, status.peers, status.bytes_sent), (State::Starting, 0, 0));
     router.stop();
@@ -363,7 +518,8 @@ fn open_router(
     let (dir, served) = surrounded(name, runtime, seen);
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let public = SocketAddr::new("11.77.7.7".parse().unwrap(), free.port());
-    let router = Router::start_via(Config::new(&dir).reseed(false).incoming(free, public), home).unwrap();
+    let router =
+        Router::start_via(Config::new(&dir).ipv6(false).reseed(false).incoming(free, public), home).unwrap();
     until(|| !seen.dialers.lock().unwrap().is_empty(), "it dials nobody");
     let info = seen.dialers.lock().unwrap()[0].clone();
     assert_eq!((info.caps(), info.ntcp2().unwrap().socket()), ("M", Some(public)));
@@ -477,7 +633,7 @@ fn test_a_router_opens_its_port_at_the_gateway_and_closes_it_when_it_stops() {
     // The port chosen at an earlier start, kept in the data directory.
     let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
     std::fs::write(dir.join("router.port"), format!("{port}\n")).unwrap();
-    let router = Router::start_via(Config::new(&dir).reseed(false).ssdp(ssdp), home).unwrap();
+    let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false).ssdp(ssdp), home).unwrap();
     let status = wait(&router, |status| status.public_address.is_some());
     assert_eq!(status.public_address, Some(SocketAddr::new("11.22.33.44".parse().unwrap(), port)));
     // It listens there, on every interface, for TCP and UDP both.
@@ -506,7 +662,7 @@ fn test_a_gateway_without_a_public_address_leaves_the_router_firewalled() {
     let asked = Arc::new(Asked::default());
     let ssdp = runtime.block_on(gateway("100.64.1.2", asked.clone()));
     let (dir, _served) = surrounded("cgnat", &runtime, &seen);
-    let router = Router::start_via(Config::new(&dir).reseed(false).ssdp(ssdp), home).unwrap();
+    let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false).ssdp(ssdp), home).unwrap();
     let status = wait(&router, |status| status.last_error.is_some());
     assert_eq!(status.public_address, None);
     assert_eq!(status.last_error.as_deref(), Some("UPnP: the gateway has no public address"));
@@ -525,7 +681,8 @@ fn test_a_gateway_that_forwards_nothing_is_reported_and_the_port_is_ours() {
     let ssdp = runtime.block_on(refusing_gateway("11.22.33.44", asked.clone()));
     let (dir, _served) = surrounded("refusing", &runtime, &seen);
     let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
-    let router = Router::start_via(Config::new(&dir).reseed(false).port(port).ssdp(ssdp), home).unwrap();
+    let router =
+        Router::start_via(Config::new(&dir).ipv6(false).reseed(false).port(port).ssdp(ssdp), home).unwrap();
     let status = wait(&router, |status| status.last_error.is_some());
     assert!(status.last_error.unwrap().contains("718"));
     assert_eq!(status.public_address, None);
@@ -539,7 +696,7 @@ fn test_a_gateway_that_forwards_nothing_is_reported_and_the_port_is_ours() {
 fn test_a_router_that_shares_nothing_says_so() {
     let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
     let (dir, _served) = surrounded("selfish", &runtime, &seen);
-    let config = Config::new(&dir).reseed(false).listen(false).share(0);
+    let config = Config::new(&dir).ipv6(false).reseed(false).listen(false).share(0);
     let router = Router::start_via(config, home).unwrap();
     until(|| !seen.dialers.lock().unwrap().is_empty(), "it dials nobody");
     assert_eq!(seen.dialers.lock().unwrap()[0].caps(), "KUG");
@@ -558,7 +715,8 @@ fn test_addresses_that_nobody_can_dial_are_refused() {
     }
     let taken = std::net::TcpListener::bind(here).unwrap();
     let dir = data_dir("refused");
-    let config = Config::new(&dir).incoming(taken.local_addr().unwrap(), "11.1.1.1:9000".parse().unwrap());
+    let config =
+        Config::new(&dir).ipv6(false).incoming(taken.local_addr().unwrap(), "11.1.1.1:9000".parse().unwrap());
     assert!(matches!(Router::start(config.reseed(false)), Err(Error::Io(_))));
     std::fs::remove_dir_all(dir).unwrap();
 }

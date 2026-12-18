@@ -26,6 +26,16 @@ const PROTOCOL: &str = "Noise_XKchaobfse+hs1+hs2+hs3_25519_ChaChaPoly_SHA256";
 pub const MAX_SKEW: u32 = 120;
 /// The largest UDP payload we send over IPv4 with a 1500-byte MTU.
 pub const MAX_PACKET: usize = 1472;
+
+/// The largest UDP payload we send over IPv6 with a 1500-byte MTU: its header is 20 bytes longer.
+pub const MAX_PACKET_V6: usize = 1452;
+
+/// The largest UDP payload for an address: what its MTU leaves after the IP and UDP headers, if
+/// it publishes one, and never more than a 1500-byte MTU allows.
+pub fn max_packet(at: std::net::SocketAddr, mtu: Option<usize>) -> usize {
+    let (most, headers) = if at.is_ipv4() { (MAX_PACKET, 28) } else { (MAX_PACKET_V6, 48) };
+    mtu.map_or(most, |mtu| mtu.saturating_sub(headers).min(most))
+}
 /// The most fragments of a Session Confirmed.
 const MAX_FRAGMENTS: usize = 15;
 /// The most padding in a handshake message.

@@ -494,7 +494,9 @@ impl Relays {
                 8,
             );
         // Charlie may sit behind a NAT that gave the Hole Punch another port than he thinks.
-        let at = punched.filter(|at| testable(*at)).or(response.charlie.filter(|at| testable(*at)));
+        // Introductions stay in IPv4.
+        let usable = |at: &SocketAddr| at.is_ipv4() && testable(*at);
+        let at = punched.filter(usable).or(response.charlie.filter(usable));
         let (Some(at), Some(token), true) = (at, response.token, agreed) else {
             self.alice.remove(&response.nonce);
             return vec![Act::Failed(id, charlie)];
@@ -524,13 +526,13 @@ impl Relays {
             return Vec::new();
         };
         let info = context.infos.get(&alice);
-        let intro = info.and_then(ssu2_of).map(|(_, intro)| intro);
+        let intro = info.and_then(|info| ssu2_of(info, false)).map(|(_, intro)| intro);
         let ours = self.ours.iter().find(|ours| ours.session == bob);
         let message =
             signed_message(REQUEST, &bob_hash, Some(&context.us), data.get(..request.signed).unwrap_or(&[]));
         let result = if info.is_none() || intro.is_none() {
             code::UNKNOWN
-        } else if !testable(request.alice) {
+        } else if !request.alice.is_ipv4() || !testable(request.alice) {
             code::CHARLIE_ADDRESS
         } else if !info.is_some_and(|info| verified(info, &message, data, request.signed, 0))
             || request.time.abs_diff(seconds(context.now)) > MAX_SKEW
