@@ -1,5 +1,13 @@
 0.1.5 2026-12-18
 
+  - SSU2 validates a new peer address with a path challenge before moving the session.
+    After a failed dial the router prefers the other transport for ten minutes.
+  - Dual-stack routers advertise both address families on hostless addresses (caps=46)
+    so Java routers accept IPv6 sessions. Tunnel hops use distinct /16 networks for IPv4
+    and /32 networks for IPv6.
+  - The router example reports UDP links and peer tests for both address families.
+    New fuzz targets cover SSU2 packets and blocks, including relay and peer test data.
+    The fuzz lockfile follows the router version and includes socket2.
   - Config::listen(false) keeps both transports outbound-only, even when peers see a public port.
   - Inconclusive peer tests keep the previous decision and introducers for the same address.
   - Republish changed addresses and relay tags to floodfills within a minute when ready.
@@ -14,7 +22,9 @@
     UDP too. Status::ssu2_links counts the links over it.
   - SSU2 peer tests, in all three roles. The router asks others every 20 minutes whether
     they reach its UDP port, at the address UPnP gave or the one two routers or more say
-    they see; it publishes that address only if they do, and helps others test theirs.
+    they see. An observed address needs a successful test before publication. A configured
+    or mapped port is advertised until a test finds it unreachable. The router also helps
+    others test their addresses.
     Status::udp_reachability says what the last test found.
   - SSU2 relays and introducers, in all three roles. A router that peer tests find
     firewalled publishes up to three introducers, through which others reach it; it reaches

@@ -235,11 +235,13 @@
 //! own ([`Config::listen`], [`Config::port`]) and finds out where others can dial it
 //! ([`Config::upnp`]): at its own address if that is public, or at the home gateway's, which it asks
 //! with UPnP to forward the port, and to stop again when the router stops. Behind a gateway without
-//! UPnP, or behind a provider's NAT, nobody can dial it, and it says so; forward the port by hand
-//! and give it to [`Config::incoming`] in that case.
+//! UPnP, you can forward the port by hand and give it to [`Config::incoming`].
 //!
-//! Over UDP, the router also asks other routers every 20 minutes whether they reach it, and publishes
-//! its UDP address only if they do; [`Status::udp_reachability`] says what they found.
+//! Over UDP, a configured or mapped address is advertised until a test finds it unreachable.
+//! Addresses learned from other routers and IPv6 addresses require a successful test first.
+//! A firewalled router can publish IPv4 introducers. [`Status::udp_reachability`] reports
+//! the last test. Inconclusive tests retry in a minute and keep the previous decision for
+//! that address. Turn off [`Config::listen`] to keep both transports outbound-only.
 //!
 //! [`Status::public_address`] says where others dial, [`Status::transit_tunnels`] and
 //! [`Status::transit_bytes`] what the router carries. Tunnels last ten minutes, and those that run
