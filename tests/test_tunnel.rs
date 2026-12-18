@@ -166,3 +166,85 @@ fn test_assembler_rejects_bad_checksums_and_forgets_stale_fragments() {
     packer.push(Delivery::Local, b"still alive").unwrap();
     assert_eq!(assembler.push(&packer.finish()[0], 60_000).unwrap()[0].1, b"still alive");
 }
+
+/// Seals a record of our own making to `pair`, as a creator would.
+fn sealed_record(router: Hash, pair: &KeyPair, plain: &[u8]) -> [u8; 218] {
+    use i2p::crypto::Noise;
+    let mut noise = Noise::new("Noise_N_25519_ChaChaPoly_SHA256", pair.public());
+    let ephemeral = KeyPair::generate();
+    noise.mix_hash(ephemeral.public());
+    let key = noise.mix_key(&ephemeral.dh(pair.public()).unwrap());
+    let sealed = noise.seal(&key, 0, plain);
+    let mut record = [0; 218];
+    record[..16].copy_from_slice(&router.0[..16]);
+    record[16..48].copy_from_slice(ephemeral.public());
+    record[48..].copy_from_slice(&sealed);
+    record
+}
+
+/// A record's plaintext: flags, layer encryption and the length of the options as given.
+fn request_plain(flags: u8, layer: u8, options: u16) -> Vec<u8> {
+    use i2p::wire::Put;
+    let mut plain = Vec::new();
+    plain.put_u32(5);
+    plain.put_u32(6);
+    plain.put(&[9; 32]);
+    plain.put(&[flags, 0, 0, layer]);
+    plain.put_u32(NOW / 60);
+    plain.put_u32(600);
+    plain.put_u32(42);
+    plain.put_u16(options);
+    plain.resize(154, 0);
+    plain
+}
+
+#[test]
+fn test_hops_read_what_the_creator_wrote_and_the_creator_reads_their_answers() {
+    use i2p::tunnel::hop::{Role, answer, open_request};
+    for (direction, roles) in [
+        (
+            Direction::Outbound { reply_gateway: Hash(random()), reply_tunnel: 3 },
+            [Role::Participant, Role::Participant, Role::Endpoint],
+        ),
+        (
+            Direction::Inbound { us: Hash(random()), tunnel: 4 },
+            [Role::Gateway, Role::Participant, Role::Participant],
+        ),
+    ] {
+        for refusing in [None, Some(1)] {
+            let (pairs, hops) = hops(3);
+            let build = Build::new(&hops, direction, NOW).unwrap();
+            let mut records = build.records.clone();
+            let mut receive = build.first_tunnel;
+            for (at, (pair, hop)) in pairs.iter().zip(&hops).enumerate() {
+                let request = open_request(&hop.router, pair, &records).unwrap();
+                assert_eq!((request.role, request.receive_tunnel), (roles[at], receive));
+                assert_eq!((request.minutes, request.lifetime), (NOW / 60, 600));
+                assert_eq!(request.keys.garlic.is_some(), roles[at] == Role::Endpoint);
+                receive = request.next_tunnel;
+                answer(&request, &mut records, if refusing == Some(at) { 30 } else { 0 });
+            }
+            let joined = build.read_replies(&records).unwrap();
+            let expected: Vec<bool> = (0..3).map(|at| refusing != Some(at)).collect();
+            assert_eq!(joined, expected);
+        }
+    }
+}
+
+#[test]
+fn test_hops_reject_records_that_break_the_rules() {
+    use i2p::tunnel::hop::{Role, open_request};
+    let (pair, us) = (KeyPair::generate(), Hash(random()));
+    let read = |plain: &[u8]| open_request(&us, &pair, &[sealed_record(us, &pair, plain)]);
+    let gateway = read(&request_plain(0x80, 0, 0)).unwrap();
+    assert_eq!((gateway.role, gateway.next_router, gateway.next_message), (Role::Gateway, Hash([9; 32]), 42));
+    assert!(matches!(read(&request_plain(0xc0, 0, 0)), Err(Error::Invalid(_))));
+    assert!(matches!(read(&request_plain(0, 1, 0)), Err(Error::Unsupported(_))));
+    assert!(read(&request_plain(0, 0, 0xffff)).is_err(), "options longer than the record");
+    // Not for us, or not for our key.
+    assert!(
+        open_request(&Hash(random()), &pair, &[sealed_record(us, &pair, &request_plain(0, 0, 0))]).is_err()
+    );
+    let other = KeyPair::generate();
+    assert!(open_request(&us, &other, &[sealed_record(us, &pair, &request_plain(0, 0, 0))]).is_err());
+}

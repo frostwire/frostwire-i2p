@@ -38,6 +38,8 @@ pub enum Command {
     Resolve(Hash, oneshot::Sender<Result<Destination>>),
     /// Describe all streams and tunnels, for measurements.
     Trace(oneshot::Sender<Vec<String>>),
+    /// Take no new tunnels of others, before stopping.
+    Drain,
     /// Stop the router.
     Stop,
 }
@@ -58,6 +60,7 @@ impl Command {
             Self::CloseStream(client, stream) => core.close_stream(client, stream, now),
             Self::Resolve(key, reply) => core.resolve(key, reply, now),
             Self::Trace(reply) => drop(reply.send(core.trace())),
+            Self::Drain => core.drain_transit(),
             Self::Stop => {}
         }
     }
@@ -111,6 +114,12 @@ impl Handle {
     pub fn stop(&self) {
         // Outside of the runtime, so blocking is fine; a closed queue means it has stopped.
         let _ = self.0.blocking_send(Command::Stop);
+    }
+
+    /// Takes no new tunnels of others, before stopping; from outside the runtime.
+    pub fn drain(&self) {
+        // A closed queue means it has stopped, and carries nothing.
+        let _ = self.0.blocking_send(Command::Drain);
     }
 
     /// Sends a command without waiting for room, for use in `drop`.

@@ -81,3 +81,10 @@ path = "fuzz_targets/sam_line.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "build_record"
+path = "fuzz_targets/build_record.rs"
+test = false
+doc = false
+bench = false

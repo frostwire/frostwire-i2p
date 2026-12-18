@@ -9,9 +9,11 @@
 
 mod client;
 mod lookups;
+mod transit;
 mod tunnels;
 
 pub use client::{ClientSettings, Inbound, StreamHandle};
+pub use transit::{MIN_SHARE, TransitStats};
 pub use tunnels::TunnelStats;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -27,6 +29,7 @@ use crate::netdb::NetDb;
 
 use client::Client;
 use lookups::Lookups;
+use transit::Transit;
 use tunnels::Tunnels;
 
 /// How long a message may travel, in milliseconds.
@@ -80,8 +83,12 @@ enum Via {
 
 /// A link to another router.
 struct Link {
-    /// Whether the other router dialed, and we did not choose it.
+    /// Whether the other router dialed.
     incoming: bool,
+    /// Whether we chose the router ourselves. Links that others dialed, or that their tunnels
+    /// made us open, never carry the last hop of our inbound tunnels: whoever wants to sit next to
+    /// us could simply knock, or ask us to be a hop.
+    chosen: bool,
     /// Whether the handshake is done.
     up: bool,
     /// When it last carried something, in milliseconds.
@@ -105,6 +112,8 @@ pub struct Counters {
     pub clients: usize,
     /// Open streams.
     pub streams: usize,
+    /// Traffic for others.
+    pub transit: TransitStats,
 }
 
 /// The router's state.
@@ -121,6 +130,8 @@ pub struct Core {
     links: HashMap<Hash, Link>,
     /// All tunnels and builds.
     tunnels: Tunnels,
+    /// Tunnels of others that we are a hop of.
+    transit: Transit,
     /// Keys of answers we expect: key, use and expiry.
     tags: HashMap<[u8; 8], (Key, TagUse, u64)>,
     /// Running NetDB searches.
@@ -135,6 +146,8 @@ pub struct Core {
     published: u64,
     /// When the last housekeeping was.
     housekeeping: u64,
+    /// The router whose message is being handled, if it came over a link.
+    sender: Option<Hash>,
 }
 
 impl Core {
@@ -147,6 +160,7 @@ impl Core {
             netdb,
             links: HashMap::new(),
             tunnels: Tunnels::default(),
+            transit: Transit::default(),
             tags: HashMap::new(),
             lookups: Lookups::default(),
             clients: HashMap::new(),
@@ -154,12 +168,23 @@ impl Core {
             actions: Vec::new(),
             published: 0,
             housekeeping: 0,
+            sender: None,
         }
     }
 
     /// Our router's hash.
     fn us(&self) -> Hash {
         self.info.hash()
+    }
+
+    /// Whether there is a link to a router, open or opening.
+    pub fn is_linked(&self, router: &Hash) -> bool {
+        self.links.contains_key(router)
+    }
+
+    /// Our own router info, as we publish it.
+    pub const fn router_info(&self) -> &RouterInfo {
+        &self.info
     }
 
     /// Takes what the driver must do.
@@ -192,6 +217,7 @@ impl Core {
             tunnels: self.tunnels.stats(),
             clients: self.clients.len(),
             streams: self.clients.values().map(Client::streams).sum(),
+            transit: self.transit_stats(),
         }
     }
 
@@ -221,7 +247,8 @@ impl Core {
         if router == self.us() || incoming >= MAX_INCOMING || self.links.len() >= MAX_LINKS {
             return false;
         }
-        self.links.insert(router, Link { incoming: true, up: false, used: now, waiting: VecDeque::new() });
+        let link = Link { incoming: true, chosen: false, up: false, used: now, waiting: VecDeque::new() };
+        self.links.insert(router, link);
         true
     }
 
@@ -236,8 +263,13 @@ impl Core {
         }
     }
 
-    /// Opens a link unless there is one.
+    /// Opens a link to a router we chose, unless there is one.
     fn connect(&mut self, router: Hash) -> bool {
+        self.open_link(router, true)
+    }
+
+    /// Opens a link unless there is one. `chosen` says whether we chose the router.
+    fn open_link(&mut self, router: Hash, chosen: bool) -> bool {
         if self.links.contains_key(&router) {
             return true;
         }
@@ -246,14 +278,24 @@ impl Core {
             return false;
         }
         self.actions.push(Action::Dial(info.clone()));
-        self.links
-            .insert(router, Link { incoming: false, up: false, used: self.now, waiting: VecDeque::new() });
+        let link = Link { incoming: false, chosen, up: false, used: self.now, waiting: VecDeque::new() };
+        self.links.insert(router, link);
         true
     }
 
     /// Sends a message to a router, opening a link first if need be.
     fn send(&mut self, router: Hash, message: Message) -> bool {
-        if !self.connect(router) {
+        self.deliver(router, message, true)
+    }
+
+    /// Sends a message for somebody else to a router that they chose.
+    fn send_unchosen(&mut self, router: Hash, message: Message) -> bool {
+        self.deliver(router, message, false)
+    }
+
+    /// Sends a message, opening a link first if need be; `chosen` as in [`Self::open_link`].
+    fn deliver(&mut self, router: Hash, message: Message, chosen: bool) -> bool {
+        if !self.open_link(router, chosen) {
             return false;
         }
         let now = self.now;
@@ -274,7 +316,8 @@ impl Core {
 
     /// Closes links that no tunnel needs.
     fn close_idle_links(&mut self) {
-        let needed = self.tunnels.adjacent();
+        let mut needed = self.tunnels.adjacent();
+        needed.extend(transit::transit_neighbours(&self.transit));
         let idle: Vec<_> = self
             .links
             .iter()
@@ -297,10 +340,14 @@ impl Core {
         if let Some(link) = self.links.get_mut(&from) {
             link.used = now;
         }
+        self.sender = Some(from);
         match message.body {
             Body::TunnelData { tunnel, data } => self.tunnel_data(from, tunnel, *data),
+            Body::TunnelGateway { tunnel, inner } => self.transit_gateway(tunnel, &inner),
+            Body::ShortBuild(records) => self.short_build(message.id, records),
             _ => self.handle(message, Via::Link),
         }
+        self.sender = None;
     }
 
     /// Handles a message for us: directly, or out of one of our tunnels.
@@ -344,8 +391,20 @@ impl Core {
                     self.search_reply(key, &peers, from);
                 }
                 (Target::Local, Body::DeliveryStatus { id, .. }) => self.delivered(id),
+                // The creator of an inbound tunnel hides from its gateway who asks.
+                (Target::Local, Body::ShortBuild(records)) => self.short_build(message.id, records),
                 _ => {}
             }
+        }
+    }
+
+    /// A build message from a router: the answers to one of our inbound builds, or a request to
+    /// be a hop of somebody else's tunnel.
+    fn short_build(&mut self, id: u32, records: Vec<crate::i2np::ShortRecord>) {
+        if self.tunnels.awaits(id) {
+            self.build_answered(id, &records);
+        } else {
+            self.build_requested(records);
         }
     }
 
@@ -397,6 +456,7 @@ impl Core {
         self.housekeeping = now;
         self.tags.retain(|_, (_, _, until)| *until > now);
         self.expire_tunnels();
+        self.tick_transit();
         self.fill_pools();
         self.tick_lookups();
         self.maintain_clients();

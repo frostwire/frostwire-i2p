@@ -85,4 +85,14 @@ fn main() {
     save("streaming", "stream", &packets);
     save("streaming", "message", &i2p::streaming::wrap(b"hello", 1, 2).unwrap());
     save("sam_line", "create", br#"SESSION CREATE STYLE=STREAM ID="a b" inbound.length=3 X="\"""#);
+    // A request to be the gateway of a tunnel, as the plaintext of its record.
+    let mut request = Vec::new();
+    for part in [&5u32.to_be_bytes()[..], &6u32.to_be_bytes(), &[9; 32], &[0x80, 0, 0, 0]] {
+        request.extend_from_slice(part);
+    }
+    for number in [NOW / 60, 600, 42] {
+        request.extend_from_slice(&number.to_be_bytes());
+    }
+    request.extend_from_slice(&[0, 0]);
+    save("build_record", "gateway", &request);
 }

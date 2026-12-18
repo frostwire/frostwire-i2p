@@ -106,6 +106,8 @@ pub enum Body {
     BuildReply(Vec<ShortRecord>),
     /// A type we do not handle, by number.
     Other(u8),
+    /// A message passed on for others without being read: its type number and payload.
+    Opaque(u8, Vec<u8>),
 }
 
 /// The payload of a [`Store`].
@@ -203,6 +205,22 @@ impl Message {
         Ok(Self { id, expires, body: Body::decode(kind, payload)? })
     }
 
+    /// Checks a message with the 16-byte header without reading its payload, which is kept as it
+    /// is ([`Body::Opaque`]). For messages that we pass on to others.
+    pub fn opaque_from_standard(data: &[u8]) -> Result<Self> {
+        let mut reader = Reader::new(data);
+        let kind = reader.u8()?;
+        let id = reader.u32()?;
+        let expires = reader.u64()?;
+        let len = usize::from(reader.u16()?);
+        let check = reader.u8()?;
+        let payload = reader.bytes(len)?;
+        if checksum(payload) != check {
+            return Err(Error::Invalid("I2NP checksum"));
+        }
+        Ok(Self { id, expires, body: Body::Opaque(kind, payload.to_vec()) })
+    }
+
     /// Parses a message with the 9-byte header.
     pub fn from_short(data: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(data);
@@ -280,6 +298,10 @@ impl Body {
                 BUILD_REPLY
             }
             Self::Other(kind) => *kind,
+            Self::Opaque(kind, payload) => {
+                out.put(payload);
+                *kind
+            }
         };
         (kind, out)
     }

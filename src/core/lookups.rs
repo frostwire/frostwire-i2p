@@ -368,6 +368,15 @@ impl Core {
         }
     }
 
+    /// Looks for the router info of a router that a tunnel of somebody else leads to.
+    pub(super) fn want_router(&mut self, key: Hash) {
+        let running =
+            self.lookups.searches.values().filter(|search| search.kind == LookupKind::Router).count();
+        if running < MAX_ROUTER_SEARCHES {
+            self.search(key, LookupKind::Router, None, None);
+        }
+    }
+
     /// Moves every search on.
     fn advance_searches(&mut self) {
         let keys: Vec<_> = self.lookups.searches.keys().copied().collect();

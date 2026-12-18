@@ -1,0 +1,439 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! Traffic for others: the tunnels of other routers that we are a hop of.
+//!
+//! A router that only takes from the network weakens it; one that carries traffic for others also
+//! hides its own among it. We accept builds while we have tunnels of our own, links to spare and
+//! room in the share of bandwidth that [`Core::set_share`] grants, and refuse with code 30, which
+//! the specification asks every refusal to use so that it tells nothing. Cells beyond the share are
+//! dropped, as a congested hop would.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use super::{Core, MAX_LINKS, Via};
+use crate::data::Hash;
+use crate::garlic::{Clove, seal_tagged};
+use crate::i2np::{Body, Message, ShortRecord, TUNNEL_DATA_LEN};
+use crate::tunnel::build::LIFETIME;
+use crate::tunnel::gateway::{Assembler, Delivery, Packer};
+use crate::tunnel::hop::{Request, Role, answer, open_request};
+use crate::tunnel::layer::{Cell, LayerKeys};
+
+/// The answer that accepts.
+const ACCEPT: u8 = 0;
+/// The answer for every refusal: "bandwidth", which says nothing about why.
+const REFUSE: u8 = 30;
+/// Below this share, in bytes per second, we take no part in tunnels; the network does not use
+/// slower routers.
+pub const MIN_SHARE: u64 = 12 * 1024;
+/// The most tunnels we are a hop of, whatever the share.
+const MAX_TUNNELS: usize = 1000;
+/// Tunnels per KiB/s of share: a tunnel carries a few cells a minute on average.
+const TUNNELS_PER_KIB: usize = 8;
+/// The most build requests for us that we decrypt in a second, from all routers. Each costs a
+/// Diffie-Hellman.
+const MAX_REQUESTS_PER_SECOND: u32 = 40;
+/// The same from one router, so that one cannot shut out the others.
+const MAX_REQUESTS_PER_SENDER: u32 = 8;
+/// How old a request may be, in minutes.
+const MAX_AGE_MINUTES: u32 = 8;
+/// How far ahead of our clock a request may be, in minutes.
+const MAX_FUTURE_MINUTES: u32 = 5;
+/// How long the ephemeral key of a request is remembered, in milliseconds: longer than a request
+/// stays acceptable.
+const SEEN_FOR: u64 = 15 * 60_000;
+/// The most ephemeral keys remembered: all that the request limit lets in during [`SEEN_FOR`].
+const MAX_SEEN: usize = 40 * 15 * 60;
+/// How long a tunnel is kept after its lifetime, for cells still on their way, in milliseconds.
+const GRACE: u64 = 10_000;
+/// Messages that may wait for the router info of where they go.
+const MAX_PARKED: usize = 64;
+/// Routers we look up for others at a time, so that our own lookups keep their room.
+const MAX_LOOKUPS: usize = 8;
+/// How long such a message waits, in milliseconds.
+const PARK_FOR: u64 = 15_000;
+/// Links left free for our own tunnels: nothing for others opens one below it.
+const LINKS_KEPT_FREE: usize = 8;
+/// The most links that we opened because tunnels of others lead there.
+const MAX_LINKS_FOR_OTHERS: usize = 48;
+/// What a cell costs on the wire: the cell, its tunnel ID, the I2NP and NTCP2 headers.
+const CELL_COST: u64 = TUNNEL_DATA_LEN as u64 + 4 + 16 + 3;
+/// The share may be saved up for this many seconds.
+const BURST_SECONDS: u64 = 2;
+/// How long a cell is remembered to catch it coming again, in milliseconds: two such periods
+/// cover a tunnel's life.
+const CELLS_FOR: u64 = 5 * 60_000;
+/// The most cells remembered in one period; a full period starts the next early.
+const MAX_CELLS: usize = 200_000;
+
+/// Totals for the status.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TransitStats {
+    /// Tunnels of others that we are a hop of now.
+    pub tunnels: usize,
+    /// Builds we accepted since the start.
+    pub accepted: u64,
+    /// Builds we refused since the start.
+    pub refused: u64,
+    /// Bytes of others' traffic we passed on.
+    pub bytes: u64,
+    /// Cells dropped because the share was used up, or because they came again.
+    pub dropped: u64,
+}
+
+/// A tunnel of somebody else, as one hop sees it.
+struct Participant {
+    /// Our place in it.
+    role: Role,
+    /// The router that sent us the build, and so the only one that may send cells; none for a
+    /// gateway, which takes messages from anyone.
+    previous: Option<Hash>,
+    /// Where cells go next.
+    next_router: Hash,
+    /// The tunnel ID there.
+    next_tunnel: u32,
+    /// Our layer.
+    layer: LayerKeys,
+    /// When we forget it, in milliseconds since the epoch.
+    expires: u64,
+    /// At an endpoint: puts messages together.
+    assembler: Assembler,
+}
+
+/// The tunnels we are a hop of.
+#[derive(Default)]
+pub(super) struct Transit {
+    /// The share of bandwidth, in bytes per second; below [`MIN_SHARE`] none.
+    share: u64,
+    /// Whether we are about to stop: no new tunnels, but those we have go on.
+    draining: bool,
+    /// Tunnels by the ID under which cells reach us.
+    tunnels: HashMap<u32, Participant>,
+    /// Ephemeral keys of requests seen, and when to forget each.
+    seen: HashMap<[u8; 32], u64>,
+    /// Cells seen in this period and the one before, by IV and first block.
+    cells: [HashSet<[u8; 16]>; 2],
+    /// When this period began, in milliseconds.
+    period: u64,
+    /// Bytes we may still pass on now.
+    tokens: u64,
+    /// When the tokens were last topped up, in milliseconds.
+    refilled: u64,
+    /// The second in which requests were last counted, how many came in it, and from whom.
+    requests: (u64, u32, HashMap<Hash, u32>),
+    /// Messages for routers whose router info is being looked up: router, message, deadline.
+    parked: VecDeque<(Hash, Message, u64)>,
+    /// Totals.
+    stats: TransitStats,
+}
+
+impl Transit {
+    /// Tops up the tokens for the time since the last top-up.
+    fn refill(&mut self, now: u64) {
+        let elapsed = now.saturating_sub(self.refilled);
+        self.refilled = now;
+        let earned = self.share.saturating_mul(elapsed) / 1000;
+        self.tokens = self.tokens.saturating_add(earned).min(self.share.saturating_mul(BURST_SECONDS));
+    }
+
+    /// Tops up the tokens and spends `bytes` if there are enough.
+    fn spend(&mut self, bytes: u64, now: u64) -> bool {
+        self.refill(now);
+        if self.tokens < bytes {
+            self.stats.dropped += 1;
+            return false;
+        }
+        self.tokens -= bytes;
+        self.stats.bytes = self.stats.bytes.saturating_add(bytes);
+        true
+    }
+
+    /// Whether another request from `sender` may be decrypted in the second of `now`.
+    fn may_read_request(&mut self, sender: Option<Hash>, now: u64) -> bool {
+        let second = now / 1000;
+        if self.requests.0 != second {
+            self.requests = (second, 0, HashMap::new());
+        }
+        self.requests.1 += 1;
+        let from_sender = sender.map_or(0, |sender| {
+            let count = self.requests.2.entry(sender).or_default();
+            *count += 1;
+            *count
+        });
+        self.requests.1 <= MAX_REQUESTS_PER_SECOND && from_sender <= MAX_REQUESTS_PER_SENDER
+    }
+
+    /// Whether a cell is new; remembers it. A cell that comes again is a replay, and passing it on
+    /// would let the hops around us tell that they are in the same tunnel.
+    fn first_time(&mut self, cell: &Cell, now: u64) -> bool {
+        if now.saturating_sub(self.period) >= CELLS_FOR || self.cells[0].len() >= MAX_CELLS {
+            self.period = now;
+            let [current, previous] = &mut self.cells;
+            std::mem::swap(current, previous);
+            current.clear();
+        }
+        let mut key = [0; 16];
+        for (at, byte) in key.iter_mut().enumerate() {
+            *byte = cell[at] ^ cell[16 + at];
+        }
+        if self.cells[1].contains(&key) || !self.cells[0].insert(key) {
+            self.stats.dropped += 1;
+            return false;
+        }
+        true
+    }
+
+    /// The most tunnels the share allows.
+    fn capacity(&self) -> usize {
+        let kib = usize::try_from(self.share / 1024).unwrap_or(usize::MAX);
+        kib.saturating_mul(TUNNELS_PER_KIB).min(MAX_TUNNELS)
+    }
+
+    /// Whether we take part in new tunnels.
+    const fn sharing(&self) -> bool {
+        self.share >= MIN_SHARE && !self.draining
+    }
+}
+
+impl Core {
+    /// Sets the share of bandwidth for others' tunnels, in KiB/s. Below 12 we take part in none.
+    pub fn set_share(&mut self, kib_per_second: u32) {
+        self.transit.share = u64::from(kib_per_second) * 1024;
+        // Start with a full bucket: a new tunnel should not wait for the share to build up.
+        self.transit.tokens = self.transit.share * BURST_SECONDS;
+        self.transit.refilled = self.now;
+    }
+
+    /// Takes no new tunnels of others, and carries on with those we have, so that they can end
+    /// before we stop.
+    pub fn drain_transit(&mut self) {
+        self.transit.draining = true;
+    }
+
+    /// Totals of the traffic for others.
+    pub(super) fn transit_stats(&self) -> TransitStats {
+        TransitStats { tunnels: self.transit.tunnels.len(), ..self.transit.stats }
+    }
+
+    /// A build message that is no answer to one of ours: somebody asks us to be a hop.
+    pub(super) fn build_requested(&mut self, mut records: Vec<ShortRecord>) {
+        let now = self.now;
+        // Records for others cost nothing, and do not count against those for us.
+        let us = self.us();
+        if !records.iter().any(|record| record[..16] == us.0[..16]) {
+            return;
+        }
+        if !self.transit.may_read_request(self.sender, now) || self.transit.seen.len() >= MAX_SEEN {
+            return;
+        }
+        let Some(keys) = self.keys.crypto() else { return };
+        let Ok(request) = open_request(&us, keys, &records) else { return };
+        // A replay gets no answer at all: the first one has had it.
+        if self.transit.seen.insert(request.ephemeral, now + SEEN_FOR).is_some() {
+            return;
+        }
+        // Somebody who names us as the next hop wants us to talk to ourselves.
+        if request.next_router == us {
+            self.transit.stats.refused += 1;
+            return;
+        }
+        self.transit.refill(now);
+        let accepted = self.may_join(&request);
+        answer(&request, &mut records, if accepted { ACCEPT } else { REFUSE });
+        if accepted {
+            self.transit.stats.accepted += 1;
+            let lifetime = u64::from(request.lifetime.min(LIFETIME)) * 1000;
+            let participant = Participant {
+                role: request.role,
+                previous: if request.role == Role::Gateway { None } else { self.sender },
+                next_router: request.next_router,
+                next_tunnel: request.next_tunnel,
+                layer: LayerKeys::new(&request.keys.layer, &request.keys.iv),
+                expires: now + lifetime + GRACE,
+                assembler: Assembler::default(),
+            };
+            self.transit.tunnels.insert(request.receive_tunnel, participant);
+        } else {
+            self.transit.stats.refused += 1;
+        }
+        self.pass_build_on(&request, records, accepted);
+    }
+
+    /// Whether we join the tunnel a request asks for.
+    fn may_join(&self, request: &Request) -> bool {
+        let minute = u32::try_from(self.now / 60_000).unwrap_or(u32::MAX);
+        let fresh = minute.saturating_sub(request.minutes) <= MAX_AGE_MINUTES
+            && request.minutes.saturating_sub(minute) <= MAX_FUTURE_MINUTES;
+        let sound = request.receive_tunnel != 0
+            && request.next_tunnel != 0
+            && (1..=LIFETIME).contains(&request.lifetime)
+            && !self.transit.tunnels.contains_key(&request.receive_tunnel)
+            && !self.tunnels.has_inbound(request.receive_tunnel);
+        let room = self.transit.tunnels.len() < self.transit.capacity()
+            && self.may_link_for_others(&request.next_router);
+        // Tokens below half a second of share mean that the share is in use already.
+        let idle_enough = self.transit.tokens >= self.transit.share / 2;
+        self.transit.sharing() && self.ready() && fresh && sound && room && idle_enough
+    }
+
+    /// Whether we may talk to a router for others: over a link we have, or a new one if links to
+    /// spare remain.
+    fn may_link_for_others(&self, router: &Hash) -> bool {
+        if self.links.contains_key(router) {
+            return true;
+        }
+        let for_others = self.links.values().filter(|link| !link.chosen && !link.incoming).count();
+        for_others < MAX_LINKS_FOR_OTHERS && self.links.len() + LINKS_KEPT_FREE < MAX_LINKS
+    }
+
+    /// Sends the build on: to the next hop, or from an endpoint back to the creator as a reply. A
+    /// next hop we do not know is looked up only for a tunnel we joined.
+    fn pass_build_on(&mut self, request: &Request, records: Vec<ShortRecord>, accepted: bool) {
+        let next = request.next_router;
+        let message = if request.role == Role::Endpoint {
+            let Some((key, tag)) = &request.keys.garlic else { return };
+            let reply = Message { id: request.next_message, ..self.message(Body::BuildReply(records)) };
+            let garlic = self.message(Body::Garlic(seal_tagged(key, tag, &[Clove::local(reply)])));
+            let inner = garlic.to_standard();
+            self.message(Body::TunnelGateway { tunnel: request.next_tunnel, inner })
+        } else {
+            Message { id: request.next_message, ..self.message(Body::ShortBuild(records)) }
+        };
+        self.send_for_others(next, message, accepted);
+    }
+
+    /// Sends a message for somebody else's tunnel. A router we know nothing of is looked up first
+    /// if `look_up`; the message waits for it a little.
+    fn send_for_others(&mut self, router: Hash, message: Message, look_up: bool) {
+        if router == self.us() || !self.may_link_for_others(&router) {
+            return;
+        }
+        if self.links.contains_key(&router) || self.netdb.get(&router).is_some() {
+            self.send_unchosen(router, message);
+            return;
+        }
+        let looking: HashSet<Hash> = self.transit.parked.iter().map(|(router, ..)| *router).collect();
+        let may_look = looking.contains(&router) || looking.len() < MAX_LOOKUPS;
+        if !look_up || !may_look || self.transit.parked.len() >= MAX_PARKED {
+            return;
+        }
+        self.transit.parked.push_back((router, message, self.now + PARK_FOR));
+        self.want_router(router);
+    }
+
+    /// A cell for a tunnel we are a hop of, from the router `from`. Returns false if we are none
+    /// of its hops.
+    pub(super) fn transit_data(&mut self, from: Hash, id: u32, mut cell: Cell) -> bool {
+        let now = self.now;
+        let Some(participant) = self.transit.tunnels.get(&id) else { return false };
+        // Only an inbound gateway takes whole messages; it makes its cells itself. Other hops take
+        // cells only from the hop before them.
+        if participant.role == Role::Gateway || participant.previous.is_some_and(|previous| previous != from)
+        {
+            return true;
+        }
+        if !self.transit.first_time(&cell, now) || !self.transit.spend(CELL_COST, now) {
+            return true;
+        }
+        let Some(participant) = self.transit.tunnels.get_mut(&id) else { return true };
+        participant.layer.encrypt(&mut cell);
+        let (next, tunnel) = (participant.next_router, participant.next_tunnel);
+        if participant.role == Role::Participant {
+            let message = self.message(Body::TunnelData { tunnel, data: Box::new(cell) });
+            self.send_for_others(next, message, false);
+            return true;
+        }
+        // The endpoint of an outbound tunnel: the creator took all layers off in advance.
+        let Ok(messages) = participant.assembler.push(&cell, now) else { return true };
+        let us = self.us();
+        for (delivery, raw) in messages {
+            match delivery {
+                // A tunnel whose gateway we are, or a message for us: as if it had come over a link.
+                Delivery::Tunnel(gateway, tunnel) if gateway == us => self.transit_gateway(tunnel, &raw),
+                Delivery::Router(router) if router == us => {
+                    if let Ok(message) = Message::from_standard(&raw)
+                        && message.expires > now
+                    {
+                        self.delivered_to_us(message);
+                    }
+                }
+                Delivery::Tunnel(gateway, tunnel) => {
+                    let message = self.message(Body::TunnelGateway { tunnel, inner: raw });
+                    self.send_for_others(gateway, message, true);
+                }
+                Delivery::Router(router) => {
+                    if let Ok(message) = Message::opaque_from_standard(&raw)
+                        && message.expires > now
+                    {
+                        self.send_for_others(router, message, true);
+                    }
+                }
+                // Nothing in an outbound tunnel is for the endpoint itself.
+                Delivery::Local => {}
+            }
+        }
+        true
+    }
+
+    /// A message that a tunnel we end delivered to us: requests to be a hop, and garlic for the
+    /// router. Nothing else is taken this way.
+    fn delivered_to_us(&mut self, message: Message) {
+        match message.body {
+            Body::ShortBuild(records) => self.build_requested(records),
+            Body::Garlic(data) => self.garlic(&data, Via::Link),
+            _ => {}
+        }
+    }
+
+    /// A whole message for an inbound tunnel whose gateway we are: cut it into cells, add our
+    /// layer, and send them down the tunnel.
+    pub(super) fn transit_gateway(&mut self, id: u32, inner: &[u8]) {
+        let Some(participant) = self.transit.tunnels.get(&id).filter(|it| it.role == Role::Gateway) else {
+            return;
+        };
+        let (next, tunnel) = (participant.next_router, participant.next_tunnel);
+        let mut packer = Packer::default();
+        if packer.push(Delivery::Local, inner).is_err() {
+            return;
+        }
+        let mut cells = packer.finish();
+        let cost = CELL_COST.saturating_mul(cells.len() as u64);
+        if !self.transit.spend(cost, self.now) {
+            return;
+        }
+        let Some(participant) = self.transit.tunnels.get(&id) else { return };
+        for cell in &mut cells {
+            participant.layer.encrypt(cell);
+        }
+        for cell in cells {
+            let message = self.message(Body::TunnelData { tunnel, data: Box::new(cell) });
+            self.send_for_others(next, message, false);
+        }
+    }
+
+    /// Forgets tunnels that are over and keys that are old, and sends or drops waiting messages.
+    pub(super) fn tick_transit(&mut self) {
+        let now = self.now;
+        self.transit.tunnels.retain(|_, participant| participant.expires > now);
+        self.transit.seen.retain(|_, until| *until > now);
+        let parked = std::mem::take(&mut self.transit.parked);
+        for (router, message, until) in parked {
+            if self.netdb.get(&router).is_some() {
+                self.send_unchosen(router, message);
+            } else if until > now {
+                self.transit.parked.push_back((router, message, until));
+            }
+        }
+    }
+
+    /// Whether we are a hop of somebody's tunnel.
+    pub fn carries_transit(&self) -> bool {
+        !self.transit.tunnels.is_empty()
+    }
+}
+
+/// The routers that tunnels of others lead to, so that their links stay open.
+pub(super) fn transit_neighbours(transit: &Transit) -> impl Iterator<Item = Hash> + '_ {
+    transit.tunnels.values().map(|participant| participant.next_router)
+}

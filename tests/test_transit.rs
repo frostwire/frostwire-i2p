@@ -1,0 +1,448 @@
+// Created by Angel Leon (@gubatron)
+// Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
+
+//! Traffic for others: a core asked to be a hop of tunnels that the test builds, as a creator on
+//! the live network would.
+#![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+
+mod common;
+
+use common::net::{Net, describe};
+use i2p::core::{Action, Core};
+use i2p::crypto::random;
+use i2p::data::{Hash, Keys};
+use i2p::garlic::open_tagged;
+use i2p::i2np::{Body, Message, seconds};
+use i2p::tunnel::build::{Build, Direction, Hop};
+use i2p::tunnel::gateway::{Assembler, Delivery, Packer};
+use i2p::tunnel::layer::{Cell, peel};
+
+/// A core whose own tunnels work, taken out of its network so that the test alone talks to it.
+struct Lone {
+    core: Core,
+    now: u64,
+    /// Routers it knows and has no link to. Its own traffic goes only over links it chose, so
+    /// whatever it sends them is for others.
+    others: Vec<Hash>,
+}
+
+impl Lone {
+    fn new(share: u32) -> Self {
+        Self::of(40, share)
+    }
+
+    /// A core among `relays` routers, all of which it knows.
+    fn of(relays: usize, share: u32) -> Self {
+        let mut net = Net::new(relays, 1, relays);
+        assert!(net.run(120, |net| net.cores[0].1.ready()), "the core never got tunnels");
+        let (_, mut core) = net.cores.pop().unwrap();
+        let others: Vec<Hash> = net.relays.keys().filter(|relay| !core.is_linked(relay)).copied().collect();
+        assert!(others.len() >= 10, "too few routers without a link");
+        core.set_share(share);
+        // Its own builds and lookups are of no interest here.
+        core.take_actions();
+        Self { core, now: net.now, others }
+    }
+
+    fn hop(&self) -> Hop {
+        let info = self.core.router_info();
+        Hop { router: info.hash(), key: *info.identity().x25519().unwrap() }
+    }
+
+    /// A hop for a router that the core knows.
+    fn other(&self, at: usize) -> Hop {
+        let info = self.core.netdb.get(&self.others[at]).unwrap();
+        Hop { router: info.hash(), key: *info.identity().x25519().unwrap() }
+    }
+
+    /// Hands a message to the core, opens whatever links it dials, and returns what it sends to
+    /// `to`.
+    fn send(&mut self, message: Message, to: Hash) -> Vec<Message> {
+        self.send_from(self.others[0], message, to)
+    }
+
+    /// The same, as if `from` had sent it.
+    fn send_from(&mut self, from: Hash, message: Message, to: Hash) -> Vec<Message> {
+        self.now += 10;
+        self.core.receive(from, message, self.now);
+        self.collect(to)
+    }
+
+    /// What the core sends to `to`, opening the links it dials.
+    fn collect(&mut self, to: Hash) -> Vec<Message> {
+        self.collect_all()
+            .into_iter()
+            .filter(|(router, _)| *router == to)
+            .map(|(_, message)| message)
+            .collect()
+    }
+
+    /// Everything the core sends, opening the links it dials.
+    fn collect_all(&mut self) -> Vec<(Hash, Message)> {
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            for action in self.core.take_actions() {
+                match action {
+                    Action::Dial(info) => self.core.link_up(info.hash(), self.now),
+                    Action::Send(router, message) => sent.push((router, message)),
+                    Action::Close(_) => {}
+                }
+            }
+        }
+        sent
+    }
+
+    fn build(&self, hops: &[Hop], direction: Direction) -> Build {
+        Build::new(hops, direction, seconds(self.now)).unwrap()
+    }
+
+    fn transit(&self) -> i2p::core::TransitStats {
+        self.core.counters().transit
+    }
+}
+
+/// The records a build message carries.
+fn records(message: &Message) -> Vec<[u8; 218]> {
+    match &message.body {
+        Body::ShortBuild(records) => records.clone(),
+        other => panic!("not a build: {other:?}"),
+    }
+}
+
+/// Sends a build for a one-hop outbound tunnel through the core; returns the answers.
+fn ask_endpoint(lone: &mut Lone) -> (Build, Option<Vec<bool>>, Hash) {
+    let reply_gateway = lone.others[1];
+    let direction = Direction::Outbound { reply_gateway, reply_tunnel: 77 };
+    let build = lone.build(&[lone.hop()], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    let sent = lone.send(message, reply_gateway);
+    let answers = sent.first().map(|reply| {
+        let Body::TunnelGateway { tunnel, inner } = &reply.body else { panic!("{reply:?}") };
+        assert_eq!(*tunnel, 77);
+        let Body::Garlic(garlic) = Message::from_standard(inner).unwrap().body else { panic!("no garlic") };
+        let (key, _) = build.reply_garlic.as_ref().unwrap();
+        let payload = open_tagged(key, &garlic).unwrap();
+        let reply = &payload.cloves[0].message;
+        assert_eq!(reply.id, build.reply_id);
+        let Body::BuildReply(records) = &reply.body else { panic!("{reply:?}") };
+        build.read_replies(records).unwrap()
+    });
+    (build, answers, reply_gateway)
+}
+
+/// One cell carrying `messages`, with the creator's layers taken off in advance.
+fn cells(build: Build, messages: &[(Delivery, Message)]) -> (u32, Vec<Cell>) {
+    let tunnel = build.first_tunnel;
+    let mut packer = Packer::default();
+    for (delivery, message) in messages {
+        packer.push(*delivery, &message.to_standard()).unwrap();
+    }
+    let layers = build.into_layers();
+    let mut cells = packer.finish();
+    for cell in &mut cells {
+        peel(&layers, cell);
+    }
+    (tunnel, cells)
+}
+
+#[test]
+fn test_an_endpoint_answers_through_the_reply_tunnel_and_delivers_to_routers() {
+    let mut lone = Lone::new(64);
+    let (build, answers, _) = ask_endpoint(&mut lone);
+    assert_eq!(answers, Some(vec![true]));
+    assert_eq!((lone.transit().tunnels, lone.transit().accepted), (1, 1));
+    assert!(lone.core.carries_transit());
+    // A message for a router, and one for another tunnel, leave the endpoint as they came in.
+    let (router, gateway) = (lone.others[2], lone.others[3]);
+    let status = Message::new(lone.now + 60_000, Body::DeliveryStatus { id: 5, time: 6 });
+    let messages =
+        [(Delivery::Router(router), status.clone()), (Delivery::Tunnel(gateway, 99), status.clone())];
+    let (tunnel, cells) = cells(build, &messages);
+    assert_eq!(cells.len(), 1);
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new(cells[0]) });
+    lone.core.receive(lone.others[0], data, lone.now);
+    let sent = lone.collect_all();
+    let to = |who: Hash| sent.iter().filter(move |(router, _)| *router == who).map(|(_, message)| message);
+    let delivered: Vec<_> = to(router).collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!((delivered[0].id, delivered[0].to_standard()), (status.id, status.to_standard()));
+    let forwarded: Vec<_> = to(gateway).collect();
+    let Body::TunnelGateway { tunnel: 99, inner } = &forwarded[0].body else { panic!("{forwarded:?}") };
+    assert_eq!(*inner, status.to_standard());
+    assert!(lone.transit().bytes > 0);
+}
+
+#[test]
+fn test_a_middle_hop_adds_its_layer_and_passes_cells_on() {
+    let mut lone = Lone::new(64);
+    let next = lone.other(4);
+    let direction = Direction::Outbound { reply_gateway: lone.others[5], reply_tunnel: 9 };
+    let build = lone.build(&[lone.hop(), next], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    let onward = lone.send(message, next.router);
+    assert_eq!(onward.len(), 1);
+    // Our answer is in its place already; the next hop's record is untouched but for our layer.
+    let forwarded = records(&onward[0]);
+    assert_eq!(forwarded.len(), build.records.len());
+    let tunnel = build.first_tunnel;
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new([7; 1024]) });
+    let passed = lone.send(data, next.router);
+    let Body::TunnelData { data, .. } = &passed[0].body else { panic!("{passed:?}") };
+    // Exactly our layer, as the creator computed it.
+    let mut expected: Cell = [7; 1024];
+    build.into_layers()[0].encrypt(&mut expected);
+    assert_eq!(**data, expected);
+    assert_eq!(lone.transit().accepted, 1);
+}
+
+#[test]
+fn test_an_inbound_gateway_cuts_messages_into_cells_for_the_next_hop() {
+    let mut lone = Lone::new(64);
+    let next = lone.other(6);
+    let direction = Direction::Inbound { us: lone.others[7], tunnel: 31 };
+    let build = lone.build(&[lone.hop(), next], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    assert_eq!(lone.send(message, next.router).len(), 1);
+    let tunnel = build.first_tunnel;
+    let layers = build.into_layers();
+    let inner = Message::new(lone.now + 60_000, Body::Data(vec![3; 3000])).to_standard();
+    let gateway = Message::new(lone.now + 60_000, Body::TunnelGateway { tunnel, inner: inner.clone() });
+    let cells = lone.send(gateway, next.router);
+    assert_eq!(cells.len(), 4, "3000 bytes take four cells");
+    let mut assembler = Assembler::default();
+    let mut whole = Vec::new();
+    for message in cells {
+        let Body::TunnelData { data, .. } = message.body else { panic!("not a cell") };
+        let mut cell = *data;
+        layers[0].decrypt(&mut cell);
+        whole.extend(assembler.push(&cell, lone.now).unwrap());
+    }
+    assert_eq!(whole, vec![(Delivery::Local, inner)]);
+}
+
+#[test]
+fn test_cells_for_a_gateway_or_an_unknown_tunnel_go_nowhere() {
+    let mut lone = Lone::new(64);
+    let next = lone.other(6);
+    let build = lone.build(&[lone.hop(), next], Direction::Inbound { us: lone.others[7], tunnel: 31 });
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    lone.send(message, next.router);
+    for tunnel in [build.first_tunnel, 12_345] {
+        let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new([1; 1024]) });
+        assert!(lone.send(data, next.router).is_empty());
+    }
+    let gateway = Message::new(lone.now + 60_000, Body::TunnelGateway { tunnel: 12_345, inner: vec![1; 40] });
+    assert!(lone.send(gateway, next.router).is_empty());
+    assert_eq!(lone.transit().bytes, 0);
+}
+
+#[test]
+fn test_a_router_without_a_share_refuses_but_passes_the_build_on() {
+    let mut lone = Lone::new(0);
+    let (_, answers, _) = ask_endpoint(&mut lone);
+    assert_eq!(answers, Some(vec![false]));
+    assert_eq!((lone.transit().tunnels, lone.transit().refused), (0, 1));
+    // With a share it joins.
+    lone.core.set_share(12);
+    assert_eq!(ask_endpoint(&mut lone).1, Some(vec![true]));
+}
+
+#[test]
+fn test_a_replayed_build_gets_no_answer() {
+    let mut lone = Lone::new(64);
+    let direction = Direction::Outbound { reply_gateway: lone.others[1], reply_tunnel: 77 };
+    let build = lone.build(&[lone.hop()], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    assert_eq!(lone.send(message.clone(), lone.others[1]).len(), 1);
+    assert!(lone.send(message, lone.others[1]).is_empty());
+    assert_eq!((lone.transit().accepted, lone.transit().refused), (1, 0));
+}
+
+#[test]
+fn test_builds_that_are_not_for_us_or_broken_are_dropped() {
+    let mut lone = Lone::new(64);
+    let to = lone.others[1];
+    let direction = Direction::Outbound { reply_gateway: to, reply_tunnel: 77 };
+    // Not ours: no record starts with our hash.
+    let build = lone.build(&[lone.other(2)], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    assert!(lone.send(message, to).is_empty());
+    // Ours, but damaged.
+    let mut damaged = lone.build(&[lone.hop()], direction).records;
+    let ours = lone.core.router_info().hash();
+    let slot = damaged.iter().position(|record| record[..16] == ours.0[..16]).unwrap();
+    damaged[slot][100] ^= 1;
+    assert!(lone.send(Message::new(lone.now + 60_000, Body::ShortBuild(damaged)), to).is_empty());
+    assert_eq!(lone.transit().accepted + lone.transit().refused, 0);
+}
+
+#[test]
+fn test_old_builds_and_loops_are_refused() {
+    let mut lone = Lone::new(64);
+    let to = lone.others[1];
+    let direction = Direction::Outbound { reply_gateway: to, reply_tunnel: 77 };
+    let old = Build::new(&[lone.hop()], direction, seconds(lone.now) - 20 * 60).unwrap();
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(old.records.clone()));
+    let sent = lone.send(message, to);
+    assert_eq!(sent.len(), 1, "a refusal goes back too");
+    assert_eq!(lone.transit().refused, 1);
+    // A tunnel whose next hop would be the core itself.
+    let us = lone.core.router_info().hash();
+    let build = lone.build(&[lone.hop()], Direction::Outbound { reply_gateway: us, reply_tunnel: 7 });
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    lone.send(message, us);
+    assert_eq!(lone.transit().refused, 2);
+}
+
+#[test]
+fn test_cells_beyond_the_share_are_dropped() {
+    let mut lone = Lone::new(12);
+    let (build, answers, _) = ask_endpoint(&mut lone);
+    assert_eq!(answers, Some(vec![true]));
+    let router = lone.others[2];
+    let status = Message::new(lone.now + 60_000, Body::DeliveryStatus { id: 5, time: 6 });
+    let (tunnel, cells) = cells(build, &[(Delivery::Router(router), status)]);
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new(cells[0]) });
+    // 12 KiB/s saved up for two seconds at most: a burst of 60 cells cannot all pass.
+    for _ in 0..60 {
+        lone.core.receive(lone.others[0], data.clone(), lone.now);
+    }
+    lone.collect(router);
+    let transit = lone.transit();
+    assert!(transit.dropped > 0 && transit.bytes > 0, "{transit:?}");
+}
+
+#[test]
+fn test_tunnels_of_others_end_after_ten_minutes() {
+    let mut lone = Lone::new(64);
+    let (build, ..) = ask_endpoint(&mut lone);
+    assert_eq!(lone.transit().tunnels, 1);
+    lone.now += 611_000;
+    lone.core.tick(lone.now);
+    assert_eq!(lone.transit().tunnels, 0);
+    let (tunnel, cells) = cells(build, &[]);
+    assert!(cells.is_empty());
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new([1; 1024]) });
+    // Without its own tunnels the core may send its builds anywhere now: count instead.
+    lone.send(data, lone.others[2]);
+    assert_eq!(lone.transit().bytes, 0);
+}
+
+#[test]
+fn test_a_next_hop_that_nobody_knows_is_looked_up_first() {
+    let mut lone = Lone::new(64);
+    let keys = Keys::router();
+    let stranger = describe(&keys, 150, "NR");
+    let hop = Hop { router: stranger.hash(), key: *stranger.identity().x25519().unwrap() };
+    let direction = Direction::Outbound { reply_gateway: lone.others[1], reply_tunnel: 77 };
+    let build = lone.build(&[lone.hop(), hop], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    assert!(lone.send(message, stranger.hash()).is_empty(), "nobody knows where it is yet");
+    // The lookup finds it.
+    lone.core.netdb.add(stranger.clone(), lone.now);
+    lone.now += 1_500;
+    lone.core.tick(lone.now);
+    let sent = lone.collect(stranger.hash());
+    assert!(sent.iter().any(|message| matches!(message.body, Body::ShortBuild(_))), "{sent:?}");
+    // One that never turns up is given up on.
+    let ghost = Hop { router: Hash(random()), key: random() };
+    let build = lone.build(&[lone.hop(), ghost], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    lone.send(message, ghost.router);
+    lone.now += 20_000;
+    lone.core.tick(lone.now);
+    assert!(lone.collect(ghost.router).is_empty());
+}
+
+#[test]
+fn test_builds_are_accepted_one_after_another() {
+    let mut lone = Lone::new(64);
+    for round in 1..=5 {
+        assert_eq!(ask_endpoint(&mut lone).1, Some(vec![true]), "build {round}");
+    }
+    assert_eq!((lone.transit().tunnels, lone.transit().refused), (5, 0));
+}
+
+#[test]
+fn test_cells_that_come_again_or_from_another_router_are_dropped() {
+    let mut lone = Lone::new(64);
+    let (build, ..) = ask_endpoint(&mut lone);
+    let router = lone.others[2];
+    let status = Message::new(lone.now + 60_000, Body::DeliveryStatus { id: 5, time: 6 });
+    let (tunnel, cells) = cells(build, &[(Delivery::Router(router), status)]);
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new(cells[0]) });
+    // Only the router that sent the build may send its cells.
+    assert!(lone.send_from(lone.others[9], data.clone(), router).is_empty());
+    assert_eq!(lone.send(data.clone(), router).len(), 1);
+    assert!(lone.send(data, router).is_empty(), "a replay");
+    assert_eq!(lone.transit().dropped, 1);
+}
+
+#[test]
+fn test_a_draining_router_refuses_new_tunnels_and_carries_the_old_ones() {
+    let mut lone = Lone::new(64);
+    let (build, ..) = ask_endpoint(&mut lone);
+    lone.core.drain_transit();
+    assert_eq!(ask_endpoint(&mut lone).1, Some(vec![false]));
+    let router = lone.others[2];
+    let status = Message::new(lone.now + 60_000, Body::DeliveryStatus { id: 5, time: 6 });
+    let (tunnel, cells) = cells(build, &[(Delivery::Router(router), status)]);
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new(cells[0]) });
+    assert_eq!(lone.send(data, router).len(), 1);
+}
+
+#[test]
+fn test_strangers_cannot_use_up_our_links() {
+    let mut lone = Lone::of(120, 0);
+    let targets = lone.others.clone();
+    for (at, target) in targets.iter().enumerate() {
+        let hop = lone.other(at);
+        let direction = Direction::Outbound { reply_gateway: *target, reply_tunnel: 77 };
+        let build = lone.build(&[lone.hop(), hop], direction);
+        let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+        // Many routers, slowly enough that no limit of requests applies.
+        lone.now += 40;
+        let sender = targets[at % 10];
+        lone.send_from(sender, message, *target);
+    }
+    assert_eq!(lone.transit().refused, targets.len() as u64);
+    let opened = targets.iter().filter(|router| lone.core.is_linked(router)).count();
+    assert!(opened <= 48, "{opened} links for others");
+    assert!(opened >= 40, "it should still pass refusals on: {opened}");
+}
+
+#[test]
+fn test_a_flood_of_requests_from_one_router_is_cut_short() {
+    let mut lone = Lone::new(64);
+    let to = lone.others[1];
+    for _ in 0..20 {
+        let direction = Direction::Outbound { reply_gateway: to, reply_tunnel: 77 };
+        let build = lone.build(&[lone.hop()], direction);
+        let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+        lone.core.receive(lone.others[0], message, lone.now);
+    }
+    // Eight a second from one router.
+    assert_eq!(lone.transit().accepted, 8);
+}
+
+#[test]
+fn test_an_endpoint_takes_what_its_tunnel_brings_for_its_own_router() {
+    let mut lone = Lone::new(64);
+    let (endpoint, ..) = ask_endpoint(&mut lone);
+    // A gateway tunnel of ours, asked for through the endpoint, as a creator hides who asks.
+    let us = lone.core.router_info().hash();
+    let next = lone.other(6);
+    let gateway = lone.build(&[lone.hop(), next], Direction::Inbound { us: lone.others[7], tunnel: 31 });
+    let request = Message::new(lone.now + 60_000, Body::ShortBuild(gateway.records.clone()));
+    let status = Message::new(lone.now + 60_000, Body::DeliveryStatus { id: 5, time: 6 });
+    let (tunnel, packed) = cells(endpoint, &[(Delivery::Router(us), request)]);
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new(packed[0]) });
+    assert_eq!(lone.send(data, next.router).len(), 1, "the gateway's build goes on");
+    assert_eq!(lone.transit().accepted, 2);
+    // Then a message for that gateway tunnel, through the endpoint tunnel of another creator.
+    let (endpoint, ..) = ask_endpoint(&mut lone);
+    let (tunnel, packed) = cells(endpoint, &[(Delivery::Tunnel(us, gateway.first_tunnel), status)]);
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new(packed[0]) });
+    let sent = lone.send(data, next.router);
+    assert!(matches!(sent[..], [Message { body: Body::TunnelData { .. }, .. }]), "{sent:?}");
+}

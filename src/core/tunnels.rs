@@ -165,6 +165,16 @@ impl Tunnels {
         first.chain(last).chain(building.flatten()).copied().collect()
     }
 
+    /// Whether one of our inbound tunnels ends under this ID.
+    pub fn has_inbound(&self, id: u32) -> bool {
+        self.inbound.contains_key(&id)
+    }
+
+    /// Whether answers to one of our builds come under this message ID.
+    pub fn awaits(&self, id: u32) -> bool {
+        self.pending.contains_key(&id)
+    }
+
     /// Whether somebody has tunnels both ways.
     pub fn has_pair(&self, owner: Owner) -> bool {
         self.inbound.values().any(|tunnel| tunnel.owner == owner)
@@ -233,7 +243,7 @@ impl Core {
     /// Opens links to routers that may become last hops of inbound tunnels: nobody can open one to
     /// us, so the last hop must be a router we already talk to.
     fn open_first_links(&mut self) {
-        let ours = || self.links.values().filter(|link| !link.incoming);
+        let ours = || self.links.values().filter(|link| link.chosen);
         let up = ours().filter(|link| link.up).count();
         let opening = ours().count() - up;
         for _ in opening..MAX_OPENING.min(WANTED_LINKS.saturating_sub(up)) {
@@ -246,7 +256,7 @@ impl Core {
     /// Chooses routers for a tunnel; from the gateway on.
     fn choose_hops(&self, inbound: bool, length: usize) -> Option<Vec<Hash>> {
         // Not those that dialed us: whoever wants to be next to us could simply knock.
-        let ours = self.links.iter().filter(|(_, link)| link.up && !link.incoming);
+        let ours = self.links.iter().filter(|(_, link)| link.up && link.chosen);
         let linked: Vec<Hash> = ours.map(|(router, _)| *router).collect();
         let mut skip = HashSet::from([self.us()]);
         let mut networks = HashSet::new();
@@ -625,7 +635,10 @@ impl Core {
 
     /// Handles a cell that arrived over a link.
     pub(super) fn tunnel_data(&mut self, from: Hash, id: u32, mut cell: Cell) {
-        let Some(tunnel) = self.tunnels.inbound.get_mut(&id) else { return };
+        let Some(tunnel) = self.tunnels.inbound.get_mut(&id) else {
+            self.transit_data(from, id, cell);
+            return;
+        };
         if tunnel.hops.last() != Some(&from) {
             return; // Only the last hop may speak into a tunnel.
         }
