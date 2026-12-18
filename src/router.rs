@@ -3,7 +3,7 @@
 
 //! The embeddable router: its settings, its status, and the threads that drive it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
 use crate::transport::ssu2::endpoint::{Endpoint, Output};
 use crate::transport::ssu2::peer_test::Reachability;
-use crate::transport::ssu2::relay::Introducer;
+use crate::transport::ssu2::relay::{Introducer, MAX_INTRODUCERS, introduces_others};
 use crate::upnp::{self, Gateway, Protocol};
 
 /// The protocol version we claim, because we behave like it.
@@ -81,6 +81,8 @@ const DATAGRAMS_AT_ONCE: usize = 64;
 const RETEST: Duration = Duration::from_mins(20);
 /// How soon a peer test that told nothing is tried again.
 const RETEST_UNKNOWN: Duration = Duration::from_mins(1);
+/// How often a firewalled router looks for more introducers, when it has fewer than three.
+const SEEK_INTRODUCERS: Duration = Duration::from_secs(30);
 /// Routers whose word on our address we keep.
 const MAX_OBSERVERS: usize = 32;
 
@@ -697,6 +699,10 @@ struct Driver {
     observed: HashMap<Hash, SocketAddr>,
     /// The last peer test: the address, what it found, when.
     udp_tested: Option<(SocketAddr, Reachability, Instant)>,
+    /// When we last dialed routers that could introduce us.
+    sought: Option<Instant>,
+    /// Routers to dial over SSU2 whatever else they offer: those that could introduce us.
+    over_udp: HashSet<Hash>,
     /// When a dial over a transport to a router last failed.
     failed: HashMap<(Hash, Transport), Instant>,
 }
@@ -758,6 +764,8 @@ impl Driver {
             udp_public: public.is_some(),
             observed: HashMap::new(),
             udp_tested: None,
+            sought: None,
+            over_udp: HashSet::new(),
             udp,
             failed: HashMap::new(),
         })
@@ -932,10 +940,12 @@ impl Driver {
         let router = info.hash();
         let failed =
             |transport| self.failed.get(&(router, transport)).is_some_and(|at| at.elapsed() < FAILED_FOR);
+        let forced = self.over_udp.remove(&router);
         let udp = self.udp.is_some() && (info.ssu2().is_some() || info.introduced().is_some());
         let by_udp = match (info.ntcp2().is_some(), udp) {
             (_, false) => false,
             (false, true) => true,
+            (true, true) if forced => true,
             (true, true) if failed(Transport::Ssu2) => false,
             (true, true) if failed(Transport::Ntcp2) => true,
             (true, true) => crate::crypto::random_below(2) == 0,
@@ -1144,7 +1154,12 @@ impl Driver {
                         self.renew();
                     }
                 }
-                Output::Introducers => self.renew(),
+                Output::Introducers => {
+                    // An introducer lives as long as its link.
+                    let kept = self.udp.as_ref().map_or_else(Vec::new, |udp| udp.endpoint.introducers());
+                    self.core.keep_links(kept.iter().map(|introducer| introducer.router).collect());
+                    self.renew();
+                }
                 Output::Block(..) => {}
             }
         }
@@ -1182,6 +1197,31 @@ impl Driver {
             Some(Reachability::Reachable) => Some(candidate),
             Some(Reachability::Firewalled | Reachability::SymmetricNat) => None,
             Some(Reachability::Unknown) | None => self.udp_public(),
+        }
+    }
+
+    /// Behind a firewall with fewer than three introducers, dials routers that could be ones:
+    /// once linked, they are asked for a tag.
+    fn seek_introducers(&mut self) {
+        let firewalled = self.udp_tested.is_some_and(|(_, result, _)| result == Reachability::Firewalled);
+        let Some(udp) = &self.udp else { return };
+        let missing = MAX_INTRODUCERS.saturating_sub(udp.endpoint.introducers().len());
+        if !firewalled
+            || !self.config.listen
+            || missing == 0
+            || self.sought.is_some_and(|at| at.elapsed() < SEEK_INTRODUCERS)
+        {
+            return;
+        }
+        self.sought = Some(Instant::now());
+        let links = &self.links;
+        let found = self
+            .core
+            .netdb
+            .pick(missing, now_ms(), |info| introduces_others(info) && !links.contains_key(&info.hash()));
+        for router in found {
+            self.over_udp.insert(router);
+            self.core.want_link(router, now_ms());
         }
     }
 
@@ -1230,6 +1270,7 @@ impl Driver {
             udp.endpoint.set_address(candidate);
         }
         self.peer_test();
+        self.seek_introducers();
         self.failed.retain(|_, at| at.elapsed() < FAILED_FOR);
         if counters.links > 0 {
             self.start_listening(events);

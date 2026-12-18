@@ -13,6 +13,12 @@
     firewalled publishes up to three introducers, through which others reach it; it reaches
     firewalled routers through theirs, with hole punching; and it introduces others when it
     can be reached.
+  - A firewalled router looks for routers that could introduce it, every 30 seconds while it
+    has fewer than three, and keeps their links open however idle. A router that ignores a tag
+    request is not asked again in that session.
+  - An SSU2 session that has heard nothing for a minute sends a path challenge with its
+    keepalive, so that a peer with nothing to say answers, and the session is not taken for
+    dead after five minutes.
   - Fix: about one SSU2 handshake in 256 stalled for a second, and one dial in 256 that got a
     Retry failed. A packet unmasked with the wrong key has a random type byte, which was
     trusted: Session Confirmed could read as a repeated Session Request, and a Retry as

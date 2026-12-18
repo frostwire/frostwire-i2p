@@ -12,7 +12,7 @@
 //! See the Relay Process section of <https://i2p.net/en/docs/specs/ssu2/>.
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
 use super::blocks::{self, Block};
@@ -287,6 +287,9 @@ pub struct Relays {
     ours: Vec<Ours>,
     /// Sessions we asked for a tag, and when.
     asked: HashMap<u64, u64>,
+    /// Sessions that did not answer when asked: a router may decline in silence, and is not asked
+    /// again in the same session.
+    silent: HashSet<u64>,
     /// Relay Intros waiting for Alice's router info.
     waiting: Vec<Waiting>,
     /// When we agreed to introductions lately, as Charlie.
@@ -599,6 +602,7 @@ impl Relays {
         self.tags.retain(|_, session| open(session));
         let before = self.ours.len();
         self.ours.retain(|ours| open(&ours.session));
+        self.silent.retain(open);
         let mut todo = if self.ours.len() == before { Vec::new() } else { vec![Act::Introducers] };
         let waiting = std::mem::take(&mut self.waiting);
         for (bob, alice, data, deadline) in waiting {
@@ -645,7 +649,14 @@ impl Relays {
     /// Charlie: asks routers that introduce others for tags, while we want more introducers.
     fn ask_for_tags(&mut self, context: &Context<'_>) -> Vec<Act> {
         let now = context.now;
-        self.asked.retain(|_, at| now.saturating_sub(*at) < ASK_FOR);
+        let silent = &mut self.silent;
+        self.asked.retain(|id, at| {
+            let waiting = now.saturating_sub(*at) < ASK_FOR;
+            if !waiting {
+                silent.insert(*id);
+            }
+            waiting
+        });
         let before = self.ours.len();
         self.ours.retain(|ours| now.saturating_sub(ours.since) < RENEW_AFTER);
         let mut todo = if self.ours.len() == before { Vec::new() } else { vec![Act::Introducers] };
@@ -657,7 +668,9 @@ impl Relays {
             if wanted == 0 {
                 break;
             }
-            let busy = self.asked.contains_key(id) || self.ours.iter().any(|ours| ours.session == *id);
+            let busy = self.asked.contains_key(id)
+                || self.silent.contains(id)
+                || self.ours.iter().any(|ours| ours.session == *id);
             if !busy && context.infos.get(router).is_some_and(introduces_others) {
                 self.asked.insert(*id, now);
                 todo.push(Act::Session(*id, vec![Block::RelayTagRequest]));

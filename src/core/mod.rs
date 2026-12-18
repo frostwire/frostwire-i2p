@@ -128,6 +128,8 @@ pub struct Core {
     pub netdb: NetDb,
     /// Links by router.
     links: HashMap<Hash, Link>,
+    /// Links that a transport needs kept open, such as those to our introducers.
+    kept: HashSet<Hash>,
     /// All tunnels and builds.
     tunnels: Tunnels,
     /// Tunnels of others that we are a hop of.
@@ -159,6 +161,7 @@ impl Core {
             info,
             netdb,
             links: HashMap::new(),
+            kept: HashSet::new(),
             tunnels: Tunnels::default(),
             transit: Transit::default(),
             tags: HashMap::new(),
@@ -252,6 +255,11 @@ impl Core {
         true
     }
 
+    /// Links that a transport needs kept open, however idle: those to our introducers.
+    pub fn keep_links(&mut self, routers: HashSet<Hash>) {
+        self.kept = routers;
+    }
+
     /// Opens a link that a transport needs, such as one to an introducer, unless there is one.
     /// False if the router is not known, or there is no room.
     pub fn want_link(&mut self, router: Hash, now: u64) -> bool {
@@ -325,6 +333,7 @@ impl Core {
     fn close_idle_links(&mut self) {
         let mut needed = self.tunnels.adjacent();
         needed.extend(transit::transit_neighbours(&self.transit));
+        needed.extend(self.kept.iter().copied());
         let idle: Vec<_> = self
             .links
             .iter()

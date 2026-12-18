@@ -61,6 +61,9 @@ const MAX_TIMEOUTS: u32 = 8;
 const SILENT_FOR: u64 = 5 * 60_000;
 /// Send something at least this often, so that NATs keep their mapping open, in ms.
 const KEEPALIVE: u64 = 20_000;
+/// How long without hearing anything before a keepalive asks for an answer, in ms. Otherwise a
+/// peer with nothing to say would stay silent, and the session would look dead.
+const PING_AFTER: u64 = 60_000;
 /// How long we wait before acknowledging, at most, in ms.
 const ACK_DELAY: u64 = 150;
 /// How long a path challenge to a new address may take, in ms.
@@ -752,10 +755,13 @@ impl Session {
             out.push((self.peer, packet));
         }
         if out.is_empty() && now.saturating_sub(self.last.0) >= KEEPALIVE && !self.closed {
-            // Keeps NAT mappings open; elicits nothing.
-            if let Some((packet, _)) =
-                self.packet(vec![Block::DateTime(crate::i2np::seconds(now))], false, now)
-            {
+            // Keeps NAT mappings open; elicits nothing, unless we have heard nothing for a while:
+            // then a path challenge asks for a path response.
+            let mut blocks = vec![Block::DateTime(crate::i2np::seconds(now))];
+            if now.saturating_sub(self.last.1) >= PING_AFTER {
+                blocks.push(Block::PathChallenge(random::<8>().to_vec()));
+            }
+            if let Some((packet, _)) = self.packet(blocks, false, now) {
                 out.push((self.peer, packet));
             }
         }

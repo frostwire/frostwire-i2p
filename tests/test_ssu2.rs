@@ -415,6 +415,34 @@ fn test_an_idle_session_keeps_the_nat_open_and_stays_alive() {
 }
 
 #[test]
+fn test_a_quiet_session_pings_a_peer_that_speaks_only_when_spoken_to() {
+    // Bob answers only pings: his own keepalives, and his answers to Alice's keepalives, are lost.
+    // A plain keepalive is a header, a DateTime block, padding to 8 bytes and a tag.
+    const KEEPALIVE: usize = 16 + 8 + 3 + 16;
+    let mut link = Link::new();
+    let end = link.now + 10 * 60_000;
+    let (mut pings, mut last) = (0, link.now);
+    while link.now < end {
+        for (_, mut packet) in link.alice.poll(link.now) {
+            // Acknowledgements of Bob's answers follow at once; a ping comes after a pause.
+            let ping = packet.len() > KEEPALIVE && link.now - last >= 1_000;
+            last = link.now;
+            pings += usize::from(ping);
+            connection_id(&mut packet, &link.intros.1).unwrap();
+            link.bob.receive(&mut packet, alice_at(), link.now).unwrap();
+            let answers = link.bob.poll(link.now);
+            for (_, mut answer) in answers.into_iter().filter(|_| ping) {
+                connection_id(&mut answer, &link.intros.0).unwrap();
+                link.alice.receive(&mut answer, bob_at(), link.now).unwrap();
+            }
+        }
+        link.now = link.alice.wakeup().max(link.now + 1).min(end);
+    }
+    assert!(!link.alice.is_dead(link.now), "the answers to pings keep the session alive");
+    assert!((8..=10).contains(&pings), "one ping a minute: {pings}");
+}
+
+#[test]
 fn test_closing_is_answered() {
     let mut link = Link::new();
     let packet = link.alice.close(3, link.now).unwrap();

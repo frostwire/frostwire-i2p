@@ -795,6 +795,35 @@ fn test_a_router_that_others_cannot_dial_gives_no_tags() {
 }
 
 #[test]
+fn test_a_router_that_ignores_a_tag_request_is_not_asked_again_in_that_session() {
+    use i2p::transport::ssu2::peer_test::Context;
+    use i2p::transport::ssu2::relay::{Act, Relays};
+    let (us, bob) = (Node::new(1), Node::with(public(2), &[("caps", "BC")], 0));
+    let infos = std::collections::HashMap::from([(bob.hash, bob.info.clone())]);
+    let mut relays = Relays::default();
+    relays.want_introducers(true);
+    let asks = |relays: &mut Relays, sessions: &[(u64, Hash, SocketAddr)], now: u64| {
+        let context = Context {
+            keys: &us.identity,
+            us: us.hash,
+            now,
+            sessions,
+            infos: &infos,
+            address: None,
+            reachable: false,
+        };
+        relays.poll(&context).iter().filter(|act| matches!(act, Act::Session(..))).count()
+    };
+    let session = [(7, bob.hash, bob.at)];
+    assert_eq!(asks(&mut relays, &session, NOW), 1);
+    // Bob says nothing, for many minutes.
+    let asked: usize = (1..=40).map(|i| asks(&mut relays, &session, NOW + i * 15_000)).sum();
+    assert_eq!(asked, 0);
+    // A new session with him may ask again.
+    assert_eq!(asks(&mut relays, &[(8, bob.hash, bob.at)], NOW + 11 * 60_000), 1);
+}
+
+#[test]
 fn test_relay_data_reads_back_and_refuses_what_is_malformed() {
     use i2p::transport::ssu2::peer_test::endpoint_bytes;
     use i2p::transport::ssu2::relay::{parse_request, parse_response};

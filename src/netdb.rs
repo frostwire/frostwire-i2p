@@ -187,6 +187,21 @@ impl NetDb {
             && !self.resting(&info.hash(), now)
     }
 
+    /// Up to `count` routers at random that `wanted` takes and that are not resting.
+    pub fn pick(&self, count: usize, now: u64, wanted: impl Fn(&RouterInfo) -> bool) -> Vec<Hash> {
+        let mut found: Vec<Hash> = self
+            .routers
+            .values()
+            .filter(|info| wanted(info) && !self.resting(&info.hash(), now))
+            .map(RouterInfo::hash)
+            .collect();
+        let mut picked = Vec::new();
+        while picked.len() < count && !found.is_empty() {
+            picked.push(found.swap_remove(random_below(found.len())));
+        }
+        picked
+    }
+
     /// Picks a hop at random, preferring routers that have served us, not from a network in
     /// `networks` and not in `skip`. With `only`, picks among those.
     pub fn pick_hop(

@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use common::net::Net;
@@ -440,4 +441,21 @@ fn test_a_router_that_knows_few_others_finds_what_only_four_floodfills_have() {
     let found =
         answers.iter_mut().map(oneshot::Receiver::try_recv).filter(|got| matches!(got, Ok(Ok(_)))).count();
     assert_eq!(found, 12, "of 12 within 30 seconds");
+}
+
+#[test]
+fn test_a_link_a_transport_needs_stays_open_however_idle() {
+    let mut net = Net::new(60, 1, 60);
+    assert!(net.run(30, |net| net.cores[0].1.ready()));
+    // A router that no tunnel goes through: an introducer, say.
+    let linked = net.linked(0);
+    let introducer = *net.relays.keys().find(|hash| !linked.contains(hash)).unwrap();
+    let now = net.now;
+    assert!(net.cores[0].1.want_link(introducer, now));
+    net.cores[0].1.keep_links(HashSet::from([introducer]));
+    assert!(net.run(5, |net| net.linked(0).contains(&introducer)));
+    net.run(10 * 60, |_| false);
+    assert!(net.linked(0).contains(&introducer), "kept");
+    net.cores[0].1.keep_links(HashSet::new());
+    assert!(net.run(10 * 60, |net| !net.linked(0).contains(&introducer)), "idle, and closed");
 }

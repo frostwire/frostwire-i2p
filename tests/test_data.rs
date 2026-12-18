@@ -353,3 +353,20 @@ fn test_addresses_need_whole_keys() {
     let bare = Address { cost: 1, style: "NTCP2".into(), options: Mapping::default() };
     assert!(bare.socket().is_none() && bare.static_key().is_none() && bare.iv().is_none());
 }
+
+#[test]
+fn test_netdb_picks_routers_at_random_among_those_wanted_and_not_resting() {
+    let mut netdb = NetDb::default();
+    for number in 0..20 {
+        netdb.add(describe(&Keys::router(), number, if number % 2 == 0 { "XfR" } else { "LR" }), NOW_MS);
+    }
+    let floodfill = |info: &RouterInfo| info.is_floodfill();
+    let picked = netdb.pick(4, NOW_MS, floodfill);
+    assert_eq!(picked.len(), 4);
+    assert_eq!(picked.iter().collect::<HashSet<_>>().len(), 4, "no repeats");
+    assert!(picked.iter().all(|hash| netdb.get(hash).is_some_and(RouterInfo::is_floodfill)));
+    assert_eq!(netdb.pick(50, NOW_MS, floodfill).len(), 10, "all there are");
+    netdb.failed(&picked[0], NOW_MS);
+    assert!(!netdb.pick(50, NOW_MS, floodfill).contains(&picked[0]), "it rests");
+    assert!(netdb.pick(5, NOW_MS, |_| false).is_empty());
+}
