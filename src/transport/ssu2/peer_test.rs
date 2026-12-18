@@ -93,6 +93,25 @@ pub struct Outcome {
     pub seen: Option<SocketAddr>,
 }
 
+/// Last conclusive peer test for one address family. A timeout changes the retry
+/// interval but gives us no reason to change what we publish for that address.
+#[derive(Default)]
+pub struct Verdict(Option<(SocketAddr, Reachability)>);
+
+impl Verdict {
+    /// Forget the old decision on an address change, even if the new test failed.
+    pub fn record(&mut self, outcome: Outcome) {
+        if outcome.result != Reachability::Unknown || self.at(outcome.tested).is_none() {
+            self.0 = Some((outcome.tested, outcome.result));
+        }
+    }
+
+    /// What we know about this particular IP and port.
+    pub fn at(&self, candidate: SocketAddr) -> Option<Reachability> {
+        self.0.filter(|(at, _)| *at == candidate).map(|(_, result)| result)
+    }
+}
+
 /// What the endpoint should do.
 #[derive(Debug)]
 pub enum Do {

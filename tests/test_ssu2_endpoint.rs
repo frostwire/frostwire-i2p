@@ -242,6 +242,26 @@ fn data(n: usize, fill: u8) -> Message {
 }
 
 #[test]
+fn test_inconclusive_retests_preserve_the_verdict_only_for_the_same_socket() {
+    use i2p::transport::ssu2::peer_test::{Outcome, Verdict};
+    for tested in [public(1), public6(1)] {
+        for result in [Reachability::Firewalled, Reachability::SymmetricNat, Reachability::Reachable] {
+            let mut verdict = Verdict::default();
+            let unknown = Outcome { result: Reachability::Unknown, tested, seen: None };
+            verdict.record(unknown);
+            assert_eq!(verdict.at(tested), Some(Reachability::Unknown));
+            verdict.record(Outcome { result, ..unknown });
+            verdict.record(unknown);
+            assert_eq!(verdict.at(tested), Some(result));
+            let changed = SocketAddr::new(tested.ip(), 9999);
+            verdict.record(Outcome { tested: changed, ..unknown });
+            assert_eq!(verdict.at(tested), None);
+            assert_eq!(verdict.at(changed), Some(Reachability::Unknown));
+        }
+    }
+}
+
+#[test]
 fn test_outbound_only_ignores_new_handshakes_but_can_still_dial() {
     let mut net = Net::new();
     net.nodes[1].endpoint.set_listening(false);

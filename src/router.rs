@@ -25,7 +25,7 @@ use crate::netdb::NetDb;
 use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
 use crate::transport::ssu2::endpoint::{Endpoint, Output};
-use crate::transport::ssu2::peer_test::{Reachability, tests_others};
+use crate::transport::ssu2::peer_test::{Reachability, Verdict, tests_others};
 use crate::transport::ssu2::relay::{Introducer, MAX_INTRODUCERS, introduces_others};
 use crate::upnp::{self, Gateway, Protocol};
 
@@ -747,6 +747,9 @@ struct Driver {
     observed: HashMap<Hash, SocketAddr>,
     /// The last peer test: the address, what it found, when.
     udp_tested: Option<(SocketAddr, Reachability, Instant)>,
+    /// Decisions for publication, independent of retry timers and diagnostic status.
+    decision: Verdict,
+    decision6: Verdict,
     /// Our public IPv6 address, if we use IPv6.
     ipv6: Option<IpAddr>,
     /// The last peer test of our IPv6 address.
@@ -837,6 +840,8 @@ impl Driver {
             udp_public: public.is_some(),
             observed: HashMap::new(),
             udp_tested: None,
+            decision: Verdict::default(),
+            decision6: Verdict::default(),
             ipv6,
             udp6_tested: None,
             listener6: None,
@@ -1248,6 +1253,7 @@ impl Driver {
                 }
                 Output::Tested(outcome) if outcome.tested.is_ipv6() => {
                     let before = self.udp6_published();
+                    self.decision6.record(outcome);
                     self.udp6_tested = Some((outcome.tested, outcome.result, Instant::now()));
                     if self.udp6_published() != before {
                         self.renew();
@@ -1255,9 +1261,10 @@ impl Driver {
                 }
                 Output::Tested(outcome) => {
                     let before = self.udp_published();
+                    self.decision.record(outcome);
                     self.udp_tested = Some((outcome.tested, outcome.result, Instant::now()));
                     // Behind a firewall, others reach us through introducers.
-                    let firewalled = outcome.result == Reachability::Firewalled;
+                    let firewalled = self.firewalled();
                     if let Some(udp) = &mut self.udp {
                         udp.endpoint.want_introducers(firewalled && self.config.listen, now);
                     }
@@ -1307,7 +1314,7 @@ impl Driver {
     /// one that UPnP or [`Config::incoming`] gave unless a test found it is not.
     fn udp_published(&self) -> Option<SocketAddr> {
         let candidate = self.udp_candidate()?;
-        match self.udp_tested.filter(|(at, ..)| *at == candidate).map(|(_, result, _)| result) {
+        match self.decision.at(candidate) {
             Some(Reachability::Reachable) => Some(candidate),
             Some(Reachability::Firewalled | Reachability::SymmetricNat) => None,
             Some(Reachability::Unknown) | None => self.udp_public(),
@@ -1325,15 +1332,17 @@ impl Driver {
     /// The IPv6 address we publish, for both transports: only once a peer test found it reachable.
     fn udp6_published(&self) -> Option<SocketAddr> {
         let candidate = self.udp6_candidate()?;
-        self.udp6_tested
-            .filter(|(at, result, _)| *at == candidate && *result == Reachability::Reachable)
-            .map(|_| candidate)
+        (self.decision6.at(candidate) == Some(Reachability::Reachable)).then_some(candidate)
+    }
+
+    fn firewalled(&self) -> bool {
+        self.udp_candidate().and_then(|at| self.decision.at(at)) == Some(Reachability::Firewalled)
     }
 
     /// Behind a firewall with fewer than three introducers, dials routers that could be ones:
     /// once linked, they are asked for a tag.
     fn seek_introducers(&mut self) {
-        let firewalled = self.udp_tested.is_some_and(|(_, result, _)| result == Reachability::Firewalled);
+        let firewalled = self.firewalled();
         let Some(udp) = &self.udp else { return };
         let missing = MAX_INTRODUCERS.saturating_sub(udp.endpoint.introducers().len());
         if !firewalled
