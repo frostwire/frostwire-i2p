@@ -116,16 +116,20 @@ pub struct Context<'a> {
     pub sessions: &'a [(u64, Hash, SocketAddr)],
     /// Router infos we know.
     pub infos: &'a HashMap<Hash, RouterInfo>,
+    /// Our address as others see it, if we know.
+    pub address: Option<SocketAddr>,
+    /// Whether others can dial us there.
+    pub reachable: bool,
 }
 
 impl Context<'_> {
     /// The router and address of a session.
-    fn session(&self, id: u64) -> Option<(Hash, SocketAddr)> {
+    pub fn session(&self, id: u64) -> Option<(Hash, SocketAddr)> {
         self.sessions.iter().find(|(ours, ..)| *ours == id).map(|(_, router, at)| (*router, *at))
     }
 
     /// The session with a router, if any.
-    fn session_with(&self, router: &Hash) -> Option<u64> {
+    pub fn session_with(&self, router: &Hash) -> Option<u64> {
         self.sessions.iter().find(|(_, theirs, _)| theirs == router).map(|(id, ..)| *id)
     }
 }
@@ -146,18 +150,37 @@ pub fn tests_others(info: &RouterInfo) -> bool {
     })
 }
 
+/// An address as peer tests and relays write it: its size (6 or 18), the port, the IP.
+pub fn endpoint_bytes(at: SocketAddr) -> Vec<u8> {
+    let ip = match at.ip() {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    };
+    let mut out = vec![if ip.len() == 4 { 6 } else { 18 }];
+    out.extend_from_slice(&at.port().to_be_bytes());
+    out.extend_from_slice(&ip);
+    out
+}
+
+/// Reads an address that [`endpoint_bytes`] wrote, at the start of `data`, and how many bytes
+/// it took.
+pub fn parse_endpoint(data: &[u8]) -> Option<(SocketAddr, usize)> {
+    let (&size, rest) = data.split_first()?;
+    let (port, rest) = rest.split_first_chunk::<2>()?;
+    let ip: IpAddr = match size {
+        6 => IpAddr::from(*rest.first_chunk::<4>()?),
+        18 => IpAddr::from(*rest.first_chunk::<16>()?),
+        _ => return None,
+    };
+    Some((SocketAddr::new(ip, u16::from_be_bytes(*port)), usize::from(size).saturating_add(1)))
+}
+
 /// The part of a Peer Test block that is signed: version, nonce, time and Alice's address.
 pub fn signed_part(nonce: u32, time: u32, alice: SocketAddr) -> Vec<u8> {
     let mut out = vec![2];
     out.extend_from_slice(&nonce.to_be_bytes());
     out.extend_from_slice(&time.to_be_bytes());
-    let ip = match alice.ip() {
-        IpAddr::V4(ip) => ip.octets().to_vec(),
-        IpAddr::V6(ip) => ip.octets().to_vec(),
-    };
-    out.push(u8::try_from(ip.len().saturating_add(2)).unwrap_or(6));
-    out.extend_from_slice(&alice.port().to_be_bytes());
-    out.extend_from_slice(&ip);
+    out.extend_from_slice(&endpoint_bytes(alice));
     out
 }
 
@@ -179,18 +202,12 @@ pub fn parse(data: &[u8]) -> Option<Parsed> {
     let (&version, rest) = data.split_first()?;
     let (nonce, rest) = rest.split_first_chunk::<4>()?;
     let (time, rest) = rest.split_first_chunk::<4>()?;
-    let (&size, rest) = rest.split_first()?;
-    let (port, rest) = rest.split_first_chunk::<2>()?;
-    let ip: IpAddr = match size {
-        6 => IpAddr::from(*rest.first_chunk::<4>()?),
-        18 => IpAddr::from(*rest.first_chunk::<16>()?),
-        _ => return None,
-    };
+    let (alice, read) = parse_endpoint(rest)?;
     (version == 2).then(|| Parsed {
         nonce: u32::from_be_bytes(*nonce),
         time: u32::from_be_bytes(*time),
-        alice: SocketAddr::new(ip, u16::from_be_bytes(*port)),
-        signed: usize::from(size).saturating_add(10),
+        alice,
+        signed: read.saturating_add(9),
     })
 }
 
@@ -219,8 +236,9 @@ fn verified(signer: &RouterInfo, bob: &Hash, alice: Option<&Hash>, data: &[u8], 
     !signature.is_empty() && signer.identity().verify(&signed_message(bob, alice, part), signature).is_ok()
 }
 
-/// Whether an address may be tested: IPv4, public, and a port that no well-known service uses.
-fn testable(at: SocketAddr) -> bool {
+/// Whether an address may be tested or introduced: IPv4, public, and a port that no well-known
+/// service uses.
+pub fn testable(at: SocketAddr) -> bool {
     at.is_ipv4() && at.port() >= 1024 && crate::data::is_public(at.ip())
 }
 

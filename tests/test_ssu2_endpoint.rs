@@ -443,17 +443,15 @@ fn test_a_router_that_dials_itself_gets_nowhere() {
 }
 
 #[test]
-fn test_blocks_for_the_machinery_tokens_and_infos_are_passed_on() {
+fn test_router_infos_and_addresses_are_passed_on() {
     use i2p::transport::ssu2::blocks::Block;
     let mut net = Net::new();
     let id = net.dial();
     net.run(1_000, |_| true);
     let theirs = net.nodes[1].accepted()[0].0;
-    net.nodes[0].endpoint.send_control(id, Block::RelayTagRequest);
     net.nodes[0].endpoint.send_control(id, Block::RouterInfo { data: vec![1, 2, 3], flood: false });
     net.nodes[1].endpoint.send_control(theirs, Block::Address(at(7)));
     net.run(1_000, |_| true);
-    assert!(net.nodes[1].got.iter().any(|o| matches!(o, Output::Block(_, Block::RelayTagRequest))));
     assert!(net.nodes[1].got.iter().any(|o| matches!(o, Output::Info(data) if data == &[1, 2, 3])));
     assert!(net.nodes[0].got.iter().any(|o| matches!(o, Output::Observed(_, seen) if *seen == at(7))));
     // Going away tells everybody.
@@ -617,4 +615,339 @@ fn test_peer_test_data_reads_back_and_refuses_what_is_malformed() {
     assert!(tests_others(&helper.info));
     assert_eq!(ssu2_of(&helper.info), Some((Some(public(2)), helper.intro)));
     assert!(!tests_others(&Node::with(public(4), &[], 0).info));
+}
+
+/// Charlie's router info once he has introducers: no host, and their hashes and tags.
+fn introduced(node: &Node, introducers: &[(Hash, u32)]) -> RouterInfo {
+    let (s, i) = (base64_encode(node.keys.public()), base64_encode(&node.intro));
+    let mut options: Vec<(String, String)> =
+        vec![("caps".into(), "4".into()), ("s".into(), s), ("i".into(), i), ("v".into(), "2".into())];
+    for (n, (router, tag)) in introducers.iter().enumerate() {
+        options.push((format!("ih{n}"), base64_encode(&router.0)));
+        options.push((format!("itag{n}"), tag.to_string()));
+        options.push((format!("iexp{n}"), (NOW / 1000 + 3600).to_string()));
+    }
+    let options: Vec<(&str, &str)> = options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let address = Address { cost: 11, style: "SSU2".into(), options: Mapping::of(&options) };
+    let ri = Mapping::of(&[("caps", "LU"), ("netId", "2"), ("router.version", "0.9.71")]);
+    RouterInfo::create(&node.identity, NOW, &[address], &ri).unwrap()
+}
+
+/// Alice (node 0), Bob (node 1), who introduces others, and Charlie (node 2) behind a firewall.
+/// Charlie gets a tag from Bob; returns the net and Charlie's router info as he publishes it.
+fn relay_net() -> (Net, RouterInfo) {
+    let mut charlie = Node::with(public(3), &[], 0);
+    charlie.firewall = Some(HashSet::new());
+    let mut net =
+        Net::of(vec![Node::with(public(1), &[], 0), Node::with(public(2), &[("caps", "BC")], 0), charlie]);
+    net.nodes[0].endpoint.set_address(Some(public(1)));
+    net.nodes[2].endpoint.set_address(Some(public(3)));
+    let now = net.now;
+    net.nodes[2].endpoint.want_introducers(true, now);
+    net.dial_between(2, 1);
+    net.run(2_000, |_| true);
+    let introducers = net.nodes[2].endpoint.introducers();
+    assert_eq!(introducers.len(), 1);
+    assert_eq!(introducers[0].router, net.nodes[1].hash);
+    assert!(net.nodes[2].got.iter().any(|o| matches!(o, Output::Introducers)));
+    let info = introduced(&net.nodes[2], &[(introducers[0].router, introducers[0].tag)]);
+    net.nodes[2].endpoint.set_info(info.clone());
+    (net, info)
+}
+
+#[test]
+fn test_a_router_behind_a_firewall_is_reached_through_its_introducer() {
+    let (mut net, charlie) = relay_net();
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let known = [net.nodes[1].info.clone()];
+    let (id, dial_first) = net.nodes[0].endpoint.introduce(&charlie, &known, net.now);
+    assert!(dial_first.is_none(), "Alice has a session with Bob");
+    net.run(5_000, |_| true);
+    assert!(net.nodes[0].ups().contains(&id), "{:?}", net.nodes[0].downs());
+    assert!(net.nodes[2].accepted().iter().any(|(_, hash)| *hash == net.nodes[0].hash));
+    let message = data(3000, 7);
+    net.nodes[0].endpoint.send(id, &message, net.now);
+    net.run(1_000, |_| true);
+    assert_eq!(net.nodes[2].messages(), vec![vec![7; 3000]]);
+}
+
+#[test]
+fn test_alice_dials_the_introducer_first_when_she_has_no_session_with_it() {
+    let (mut net, charlie) = relay_net();
+    let known = [net.nodes[1].info.clone()];
+    let (id, dial_first) = net.nodes[0].endpoint.introduce(&charlie, &known, net.now);
+    assert_eq!(dial_first.map(|info| info.hash()), Some(net.nodes[1].hash));
+    net.dial_between(0, 1);
+    net.run(5_000, |_| true);
+    assert!(net.nodes[0].ups().contains(&id));
+}
+
+#[test]
+fn test_bobs_answer_is_enough_when_the_hole_punch_is_lost() {
+    let (mut net, charlie) = relay_net();
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let known = [net.nodes[1].info.clone()];
+    let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &known, net.now);
+    // Charlie's first datagram to Alice, the Hole Punch, is lost.
+    let mut punched = false;
+    net.run_between(5_000, |_, from, to| {
+        let lost = from == 2 && to == 0 && !punched;
+        punched |= from == 2 && to == 0;
+        !lost
+    });
+    assert!(net.nodes[0].ups().contains(&id));
+}
+
+#[test]
+fn test_an_introduction_fails_without_a_usable_introducer() {
+    let (mut net, charlie) = relay_net();
+    // Alice knows no introducer and has no session with one.
+    let (id, dial_first) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+    assert!(dial_first.is_none());
+    net.run(100, |_| true);
+    assert_eq!(net.nodes[0].downs(), vec![id]);
+    // A router that names no introducer at all.
+    let plain = net.nodes[1].info.clone();
+    let (id, _) = net.nodes[0].endpoint.introduce(&plain, &[], net.now);
+    net.run(100, |_| true);
+    assert!(net.nodes[0].downs().contains(&id));
+}
+
+#[test]
+fn test_bob_refuses_a_tag_he_did_not_give() {
+    let (mut net, _) = relay_net();
+    let charlie = introduced(&net.nodes[2], &[(net.nodes[1].hash, 12345)]);
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+    net.run(5_000, |_| true);
+    assert_eq!(net.nodes[0].downs(), vec![id]);
+    assert!(net.nodes[2].accepted().is_empty());
+}
+
+#[test]
+fn test_bob_refuses_a_request_alice_did_not_sign() {
+    let (mut net, charlie) = relay_net();
+    let alice = &mut net.nodes[0];
+    alice.endpoint = Endpoint::new(Keys::router(), alice.keys.clone(), alice.intro, alice.info.clone());
+    alice.endpoint.set_address(Some(public(1)));
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+    net.run(5_000, |_| true);
+    assert_eq!(net.nodes[0].downs(), vec![id]);
+}
+
+#[test]
+fn test_charlie_refuses_an_introduction_to_a_router_he_is_linked_to() {
+    let (mut net, charlie) = relay_net();
+    net.dial_between(0, 1);
+    net.dial_between(2, 0);
+    net.run(1_000, |_| true);
+    let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+    net.run(5_000, |_| true);
+    assert!(net.nodes[0].downs().contains(&id));
+}
+
+#[test]
+fn test_an_introduction_with_no_answer_ends() {
+    let (mut net, charlie) = relay_net();
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+    // Bob never hears from Alice again.
+    net.run_between(40_000, |_, from, to| !(from == 0 && to == 1));
+    assert!(net.nodes[0].downs().contains(&id));
+}
+
+#[test]
+fn test_introducers_go_when_no_longer_wanted_or_when_their_session_ends() {
+    let (mut net, _) = relay_net();
+    let now = net.now;
+    net.nodes[2].got.clear();
+    net.nodes[2].endpoint.want_introducers(false, now);
+    net.run(100, |_| true);
+    assert!(net.nodes[2].endpoint.introducers().is_empty());
+    assert!(net.nodes[2].got.iter().any(|o| matches!(o, Output::Introducers)));
+    // Wanted again: the session with Bob is still there, so Bob is asked again.
+    net.nodes[2].endpoint.want_introducers(true, now);
+    net.run(2_000, |_| true);
+    assert_eq!(net.nodes[2].endpoint.introducers().len(), 1);
+    net.nodes[2].got.clear();
+    let session = net.nodes[1].accepted()[0].0;
+    net.nodes[1].endpoint.close(session, net.now);
+    net.run(2_000, |_| true);
+    assert!(net.nodes[2].endpoint.introducers().is_empty());
+    assert!(net.nodes[2].got.iter().any(|o| matches!(o, Output::Introducers)));
+}
+
+#[test]
+fn test_a_router_that_others_cannot_dial_gives_no_tags() {
+    // Bob says he introduces others, but publishes no host himself.
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::with(at(2), &[("caps", "BC")], 0)]);
+    let now = net.now;
+    net.nodes[0].endpoint.want_introducers(true, now);
+    net.dial_between(0, 1);
+    net.run(20_000, |_| true);
+    assert!(net.nodes[0].endpoint.introducers().is_empty());
+}
+
+#[test]
+fn test_relay_data_reads_back_and_refuses_what_is_malformed() {
+    use i2p::transport::ssu2::peer_test::endpoint_bytes;
+    use i2p::transport::ssu2::relay::{parse_request, parse_response};
+    let mut request = [1u32, 2, 3].iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+    request.push(2);
+    request.extend_from_slice(&endpoint_bytes(public(1)));
+    let parsed = parse_request(&request).unwrap();
+    assert_eq!(
+        (parsed.nonce, parsed.tag, parsed.time, parsed.alice, parsed.signed),
+        (1, 2, 3, public(1), 20)
+    );
+    assert!((0..request.len()).all(|cut| parse_request(&request[..cut]).is_none()));
+    request[12] = 1;
+    assert!(parse_request(&request).is_none(), "SSU 1");
+    // A refusal may stop after the nonce; an agreement needs an address, a signature and a token.
+    let refusal = parse_response(&7u32.to_be_bytes(), false).unwrap();
+    assert_eq!((refusal.nonce, refusal.charlie, refusal.token), (7, None, None));
+    let mut agreement = [7u32, 9].iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+    agreement.push(2);
+    agreement.extend_from_slice(&endpoint_bytes(public(3)));
+    assert!(parse_response(&agreement, true).is_none(), "no signature, no token");
+    agreement.extend_from_slice(&5u64.to_be_bytes());
+    assert!(parse_response(&agreement, true).is_none(), "a token, but no signature");
+    agreement.truncate(agreement.len() - 8);
+    agreement.extend_from_slice(&[0; 64]);
+    agreement.extend_from_slice(&5u64.to_be_bytes());
+    let parsed = parse_response(&agreement, true).unwrap();
+    assert_eq!(
+        (parsed.nonce, parsed.time, parsed.charlie, parsed.signed, parsed.token),
+        (7, 9, Some(public(3)), 16, Some(5))
+    );
+    let mut silent = [7u32, 9].iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+    silent.extend_from_slice(&[2, 0]);
+    assert!(parse_response(&silent, true).is_none(), "an agreement without Charlie's address");
+    assert_eq!(parse_response(&silent, false).unwrap().signed, 10);
+}
+
+#[test]
+fn test_charlie_waits_for_a_router_info_that_comes_as_a_message() {
+    // Alice's router info is too big for a block: Bob sends it as a DatabaseStore message, in
+    // fragments, which may come after his Relay Intro.
+    let mut charlie = Node::with(public(3), &[], 0);
+    charlie.firewall = Some(HashSet::new());
+    let alice = Node::with(public(1), &[], 12);
+    let mut net = Net::of(vec![alice, Node::with(public(2), &[("caps", "BC")], 0), charlie]);
+    net.nodes[0].endpoint.set_address(Some(public(1)));
+    net.nodes[2].endpoint.set_address(Some(public(3)));
+    let now = net.now;
+    net.nodes[2].endpoint.want_introducers(true, now);
+    net.dial_between(2, 1);
+    net.dial_between(0, 1);
+    net.run(2_000, |_| true);
+    let introducer = net.nodes[2].endpoint.introducers()[0];
+    let charlie = introduced(&net.nodes[2], &[(introducer.router, introducer.tag)]);
+    let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+    net.run(5_000, |_| true);
+    assert!(net.nodes[0].ups().contains(&id));
+}
+
+#[test]
+fn test_charlie_refuses_an_address_he_cannot_reach_or_when_he_does_not_know_his_own() {
+    for (alice_at, charlie_at) in [(at(1), Some(public(3))), (public(1), None)] {
+        let (mut net, charlie) = relay_net();
+        net.nodes[0].endpoint.set_address(Some(alice_at));
+        net.nodes[2].endpoint.set_address(charlie_at);
+        net.dial_between(0, 1);
+        net.run(1_000, |_| true);
+        let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+        net.run(5_000, |_| true);
+        assert_eq!(net.nodes[0].downs(), vec![id], "{alice_at} {charlie_at:?}");
+        assert!(net.nodes[2].accepted().is_empty(), "Charlie let Alice in");
+    }
+}
+
+#[test]
+fn test_a_tag_nobody_asked_for_is_ignored_and_bob_gives_none_unless_reachable() {
+    use i2p::transport::ssu2::blocks::Block;
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::with(public(2), &[("caps", "BC")], 0)]);
+    let id = net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let theirs = net.nodes[1].accepted()[0].0;
+    net.nodes[1].endpoint.send_control(theirs, Block::RelayTag(9));
+    net.run(1_000, |_| true);
+    assert!(net.nodes[0].endpoint.introducers().is_empty());
+    // Bob's own router info says nobody can dial him: he gives no tag, though others think so.
+    let hidden = Node::with(at(2), &[], 0).info;
+    net.nodes[1].endpoint.set_info(hidden);
+    let now = net.now;
+    net.nodes[0].endpoint.want_introducers(true, now);
+    net.run(20_000, |_| true);
+    assert!(net.nodes[0].endpoint.introducers().is_empty());
+    assert!(net.nodes[0].ups().contains(&id));
+}
+
+#[test]
+fn test_session_confirmed_is_never_taken_for_a_repeated_session_request() {
+    // Unmasked with Bob's intro key, the type byte of Session Confirmed is random: one in 256
+    // read as a Session Request, which Bob answered with Session Created again, dropping
+    // Session Confirmed until Alice sent it again.
+    for round in 0..2000 {
+        let mut net = Net::new();
+        let id = net.dial();
+        net.run(1_000, |_| true);
+        assert_eq!(net.nodes[0].ups(), vec![id], "round {round}");
+        assert_eq!(net.nodes[1].accepted().len(), 1, "round {round}");
+    }
+}
+
+#[test]
+fn test_a_retry_is_never_taken_for_session_created() {
+    // Unmasked with the key of Session Created, the type byte of a Retry is random: one in 256
+    // read as Session Created, which failed to decrypt and ended the dial.
+    for round in 0..2000 {
+        let mut net = Net::new();
+        net.dial();
+        net.run(1_000, |_| true);
+        // Bob forgets the token he gave, so the next dial gets a Retry.
+        net.nodes[1].restart();
+        let id = net.dial();
+        net.run(1_000, |_| true);
+        assert!(net.nodes[0].ups().contains(&id), "round {round}");
+    }
+}
+
+#[test]
+fn test_a_hole_punch_nobody_asked_for_does_nothing() {
+    use i2p::transport::ssu2::blocks::{Block, write};
+    use i2p::transport::ssu2::handshake::seal_long;
+    use i2p::transport::ssu2::header::{HOLE_PUNCH, Header, nonce_ids};
+    let (mut net, charlie) = relay_net();
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+    let intro = net.nodes[0].intro;
+    // Unknown nonces, a refusal, and no relay response at all.
+    for (nonce, blocks) in [
+        (5, vec![Block::RelayResponse { code: 0, data: 5u32.to_be_bytes().to_vec() }]),
+        (6, vec![Block::RelayResponse { code: 64, data: 6u32.to_be_bytes().to_vec() }]),
+        (7, vec![Block::DateTime(1), Block::Padding(10)]),
+    ] {
+        let (destination, source) = nonce_ids(nonce);
+        let header = Header::long(HOLE_PUNCH, destination, 1, source, 1);
+        let packet = seal_long(&header, &intro, &write(&blocks)).unwrap();
+        net.nodes[0].endpoint.receive(public(9), &packet, net.now);
+    }
+    assert!(
+        net.nodes[0]
+            .endpoint
+            .poll(net.now)
+            .iter()
+            .all(|o| !matches!(o, Output::Down { .. } | Output::Up { .. }))
+    );
+    // The real introduction still works.
+    net.run(5_000, |_| true);
+    assert!(net.nodes[0].ups().contains(&id));
 }

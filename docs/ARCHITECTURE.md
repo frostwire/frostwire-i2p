@@ -32,6 +32,15 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
   found it reachable, or, for an address from UPnP or `Config::incoming`, until a test finds it is
   not. A test that tells nothing changes nothing and runs again a minute later. We test one
   address at a time, and help others only from a public address (capability `B`).
+- **Introductions only when a test says firewalled.** We ask for relay tags, and publish
+  introducers instead of a host, only after a peer test found the UDP port firewalled: behind a
+  symmetric NAT the hole punch would open the wrong port. We introduce others only from a public
+  address (capability `C`), for at most 256 routers. Alice asks one introducer, one she has a
+  session with if she can; a router that is introduced is never a hop of our tunnels, only a
+  router we pass messages to.
+- **A type byte is never trusted alone.** Unmasked with the wrong key, a packet's type is random:
+  one in 256 matches. Whatever decides which handshake message a packet is also checks the
+  version and network bytes, or the connection IDs.
 - **Two routers that dial each other at once** both keep the link that the smaller hash dialed. If each
   chose for itself, they could close both. A second link later replaces the first: the other router
   would not dial if it still had it.

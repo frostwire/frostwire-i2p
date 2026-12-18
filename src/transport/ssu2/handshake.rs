@@ -233,9 +233,12 @@ impl Initiator {
     pub fn is_created(&self, packet: &[u8]) -> bool {
         let k2 = hkdf1(self.noise.chaining_key(), &[], "SessCreateHeader");
         let mut copy = packet.to_vec();
+        // A Retry, masked with another key, reads here as a random type: the version and network
+        // must match too.
         mask_rest(&mut copy, &k2).is_ok()
-            && Header::read_short(&copy)
-                .is_ok_and(|header| header.kind == SESSION_CREATED && header.destination == self.ours_id)
+            && Header::read_short(&copy).is_ok_and(|header| {
+                header.kind == SESSION_CREATED && header.is_ours() && header.destination == self.ours_id
+            })
     }
 
     /// Reads Session Created, whose connection ID is already unmasked with the router's intro key,

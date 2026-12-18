@@ -19,9 +19,10 @@ use super::handshake::{
     self, Initiator, MAX_PACKET, Peer, Responder, connection_id, open_long, peek, unmask_request,
 };
 use super::header::{
-    self, MIN_PACKET as SMALLEST, PEER_TEST, SESSION_CONFIRMED, SESSION_REQUEST, TOKEN_REQUEST,
+    self, HOLE_PUNCH, MIN_PACKET as SMALLEST, PEER_TEST, SESSION_CONFIRMED, SESSION_REQUEST, TOKEN_REQUEST,
 };
 use super::peer_test::{Context, Do, Outcome, PeerTests};
+use super::relay::{Act, Introducer, Relays};
 use super::session::{Event, Session};
 use crate::crypto::{Key, KeyPair, random};
 use crate::data::{Hash, Keys, RouterInfo};
@@ -89,10 +90,31 @@ pub enum Output {
     Info(Vec<u8>),
     /// A router told us the address it sees us at.
     Observed(Hash, SocketAddr),
-    /// A block for the relay machinery.
+    /// A block that no part of SSU2 takes.
     Block(Hash, Block),
     /// A peer test of ours ended.
     Tested(Outcome),
+    /// Our introducers changed: the router info should say so.
+    Introducers,
+}
+
+/// Where an address that a router told us really leads. Tests run routers on loopback that
+/// publish public addresses; everywhere else, an address leads where it says.
+pub type Route = std::sync::Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>;
+
+/// What the peer test and relay machinery see of the endpoint.
+macro_rules! context {
+    ($self:ident, $now:expr, $sessions:expr) => {
+        Context {
+            keys: &$self.identity,
+            us: $self.us,
+            now: $now,
+            sessions: $sessions,
+            infos: &$self.infos,
+            address: $self.address,
+            reachable: $self.reachable,
+        }
+    };
 }
 
 /// A dial in progress.
@@ -127,6 +149,8 @@ struct Answering {
     again: (u64, u64),
     /// When we give up.
     deadline: u64,
+    /// Whether Session Request asked us for a relay tag.
+    wants_tag: bool,
 }
 
 /// A session after its handshake.
@@ -177,6 +201,14 @@ pub struct Endpoint {
     infos: HashMap<Hash, RouterInfo>,
     /// Peer tests in every role.
     tests: PeerTests,
+    /// Introductions in every role.
+    relays: Relays,
+    /// Our address as others see it, if known.
+    address: Option<SocketAddr>,
+    /// Whether our router info says that others can dial us.
+    reachable: bool,
+    /// Where addresses from other routers lead.
+    route: Route,
     /// What happened.
     out: VecDeque<Output>,
 }
@@ -184,7 +216,7 @@ pub struct Endpoint {
 impl Endpoint {
     /// An endpoint with our router identity, SSU2 static key, intro key and router info.
     pub fn new(identity: Keys, keys: KeyPair, intro: [u8; 32], info: RouterInfo) -> Self {
-        let us = info.hash();
+        let (us, reachable) = (info.hash(), info.ssu2().is_some());
         Self {
             identity,
             keys,
@@ -198,6 +230,10 @@ impl Endpoint {
             kept: HashMap::new(),
             infos: HashMap::new(),
             tests: PeerTests::default(),
+            relays: Relays::default(),
+            address: None,
+            reachable,
+            route: std::sync::Arc::new(|at| at),
             out: VecDeque::new(),
         }
     }
@@ -243,7 +279,52 @@ impl Endpoint {
 
     /// A new router info of ours, for later handshakes.
     pub fn set_info(&mut self, info: RouterInfo) {
+        self.reachable = info.ssu2().is_some();
         self.info = info;
+    }
+
+    /// Where addresses that other routers tell us lead: those of peer tests and introductions.
+    /// Tests use it; by default an address leads where it says.
+    #[doc(hidden)]
+    pub fn set_route(&mut self, route: Route) {
+        self.route = route;
+    }
+
+    /// Tells where others see us, once known: peer tests and introductions need it.
+    pub fn set_address(&mut self, address: Option<SocketAddr>) {
+        self.address = address;
+    }
+
+    /// Whether to look for introducers, because nobody can dial us. Without, those we have go.
+    pub fn want_introducers(&mut self, wanted: bool, now: u64) {
+        let acts = self.relays.want_introducers(wanted);
+        self.act(acts, now);
+    }
+
+    /// Our introducers, to publish.
+    pub fn introducers(&self) -> Vec<Introducer> {
+        self.relays.introducers()
+    }
+
+    /// Reaches a router that nobody can dial, through one of its introducers: one we have a
+    /// session with, else one among `known` that we can dial. Returns the ID that names this
+    /// dial, as [`Endpoint::dial`] does, and the introducer to dial first, if any: the request
+    /// goes out once a session with it is open.
+    pub fn introduce(
+        &mut self,
+        info: &RouterInfo,
+        known: &[RouterInfo],
+        now: u64,
+    ) -> (u64, Option<RouterInfo>) {
+        let sessions = self.session_list();
+        let context = context!(self, now, &sessions);
+        let Some((id, bob)) = self.relays.introduce(&context, info, known) else {
+            let id = handshake::random_id();
+            self.out.push_back(Output::Down { id, router: info.hash() });
+            return (id, None);
+        };
+        self.learn(info.clone());
+        (id, bob)
     }
 
     /// Sessions open.
@@ -254,10 +335,15 @@ impl Endpoint {
     /// Dials a router at `at`, the place its SSU2 address names. Returns the ID that names this
     /// dial and its session; a failure, such as a router without SSU2, comes as [`Output::Down`].
     pub fn dial(&mut self, info: &RouterInfo, at: SocketAddr, now: u64) -> u64 {
+        self.dial_as(info, at, now, None)
+    }
+
+    /// [`Endpoint::dial`], as `id` if given: an introduction has promised that ID already.
+    fn dial_as(&mut self, info: &RouterInfo, at: SocketAddr, now: u64, id: Option<u64>) -> u64 {
         let router = info.hash();
         let address = info.addresses().iter().find(|address| address.is_ssu2());
         let Some((peer, mtu)) = address.and_then(|address| Some((Peer::of(address)?, address.mtu()))) else {
-            let id = handshake::random_id();
+            let id = id.unwrap_or_else(handshake::random_id);
             self.out.push_back(Output::Down { id, router });
             return id;
         };
@@ -266,9 +352,15 @@ impl Endpoint {
         let full = self.dialing.len() >= MAX_DIALING || self.open.len() >= MAX_SESSIONS;
         let token = self.take_token(at, now);
         let first = if let Some(token) = token {
-            Initiator::new(&self.keys, &self.intro, &peer, token, None, seconds(now), &[]).map(|initiator| {
-                (initiator.request.clone(), initiator.ours_id, initiator.theirs_id, Some(initiator))
-            })
+            let ours = id.unwrap_or_else(handshake::random_id);
+            let ids = Some((ours, handshake::random_id()));
+            // Looking for introducers, we ask a router that introduces others for a tag at once.
+            let ask = self.relays.ask_at_once(info, ours, now).then_some(Block::RelayTagRequest);
+            Initiator::new(&self.keys, &self.intro, &peer, token, ids, seconds(now), ask.as_slice()).map(
+                |initiator| {
+                    (initiator.request.clone(), initiator.ours_id, initiator.theirs_id, Some(initiator))
+                },
+            )
         } else {
             Initiator::token_request(&peer, seconds(now))
                 .map(|(packet, ours, theirs)| (packet, ours, theirs, None))
@@ -276,7 +368,7 @@ impl Endpoint {
         let Ok((packet, ours, theirs_id, initiator)) =
             first.map_err(|_| ()).and_then(|it| (!full).then_some(it).ok_or(()))
         else {
-            let id = handshake::random_id();
+            let id = id.unwrap_or_else(handshake::random_id);
             self.out.push_back(Output::Down { id, router });
             return id;
         };
@@ -318,16 +410,21 @@ impl Endpoint {
 
     /// Gives a token to an address.
     fn issue_token(&mut self, at: SocketAddr, lasts: u32, now: u64) -> (u64, u32) {
+        let token = u64::from_be_bytes(random()).max(1);
+        let expires = seconds(now).saturating_add(lasts);
+        self.issue(at, token, expires, now);
+        (token, expires)
+    }
+
+    /// Keeps a token we gave to an address, good until `expires`, in seconds.
+    fn issue(&mut self, at: SocketAddr, token: u64, expires: u32, now: u64) {
         if self.issued.len() >= MAX_ISSUED {
             let time = seconds(now);
             self.issued.retain(|_, (_, expires)| *expires > time);
         }
-        let token = u64::from_be_bytes(random()).max(1);
-        let expires = seconds(now).saturating_add(lasts);
         if self.issued.len() < MAX_ISSUED {
             self.issued.insert(at, (token, expires));
         }
-        (token, expires)
     }
 
     /// Whether a token is one we gave to this address and still good; it is used up.
@@ -365,8 +462,7 @@ impl Endpoint {
             .map(|(id, ..)| *id)
             .collect();
         let Some(&bob) = helpers.get(crate::crypto::random_below(helpers.len().max(1))) else { return false };
-        let context =
-            Context { keys: &self.identity, us: self.us, now, sessions: &sessions, infos: &self.infos };
+        let context = context!(self, now, &sessions);
         let Some(todo) = self.tests.start(&context, bob, tested) else { return false };
         self.apply(vec![todo], now);
         true
@@ -382,6 +478,24 @@ impl Endpoint {
         self.open.iter().map(|(id, open)| (*id, open.router, open.session.peer)).collect()
     }
 
+    /// Does what the relays ask.
+    fn act(&mut self, acts: Vec<Act>, now: u64) {
+        for act in acts {
+            match act {
+                Act::Session(id, blocks) => self.apply(vec![Do::Session(id, blocks)], now),
+                Act::Send(at, packet) => self.out.push_back(Output::Send((self.route)(at), packet)),
+                Act::Dial { id, info, at, token } => {
+                    let at = (self.route)(at);
+                    self.keep_token(at, token, seconds(now).saturating_add(60), now);
+                    self.dial_as(&info, at, now, Some(id));
+                }
+                Act::Failed(id, router) => self.out.push_back(Output::Down { id, router }),
+                Act::Issue(at, token, expires) => self.issue(at, token, expires, now),
+                Act::Introducers => self.out.push_back(Output::Introducers),
+            }
+        }
+    }
+
     /// Does what the peer tests ask.
     fn apply(&mut self, todo: Vec<Do>, now: u64) {
         for item in todo {
@@ -395,7 +509,7 @@ impl Endpoint {
                         }
                     }
                 }
-                Do::Send(at, packet) => self.out.push_back(Output::Send(at, packet)),
+                Do::Send(at, packet) => self.out.push_back(Output::Send((self.route)(at), packet)),
                 Do::Tested(outcome) => self.out.push_back(Output::Tested(outcome)),
             }
         }
@@ -439,6 +553,7 @@ impl Endpoint {
                 SESSION_REQUEST => self.on_request(from, &mut packet, now),
                 TOKEN_REQUEST => self.on_token_request(from, &mut packet, now),
                 PEER_TEST => self.on_peer_test(from, &mut packet, now),
+                HOLE_PUNCH => self.on_hole_punch(from, &mut packet, now),
                 _ => self.on_dialing(from, datagram, now),
             }
         } else {
@@ -498,15 +613,21 @@ impl Endpoint {
             }
             Event::Block(Block::PeerTest { number, code, hash, data }) => {
                 let sessions = self.session_list();
-                let context = Context {
-                    keys: &self.identity,
-                    us: self.us,
-                    now,
-                    sessions: &sessions,
-                    infos: &self.infos,
-                };
+                let context = context!(self, now, &sessions);
                 let todo = self.tests.in_session(&context, id, number, code, hash, data);
                 self.apply(todo, now);
+            }
+            Event::Block(
+                block @ (Block::RelayTagRequest
+                | Block::RelayTag(_)
+                | Block::RelayRequest(_)
+                | Block::RelayIntro { .. }
+                | Block::RelayResponse { .. }),
+            ) => {
+                let sessions = self.session_list();
+                let context = context!(self, now, &sessions);
+                let acts = self.relays.in_session(&context, id, block);
+                self.act(acts, now);
             }
             Event::Block(Block::NewToken { expires, token }) => {
                 if let Some(at) = self.open.get(&id).map(|open| open.session.peer) {
@@ -525,7 +646,14 @@ impl Endpoint {
         if from != answering.at {
             return;
         }
-        if peek(packet, &self.intro).is_some_and(|header| header.kind == SESSION_REQUEST) {
+        // Session Confirmed is masked with other keys: unmasked with ours, its type byte is
+        // random. Only a header that is ours, from Alice's connection, is her Session Request.
+        let mut copy = packet.to_vec();
+        let repeated = peek(packet, &self.intro)
+            .is_some_and(|header| header.is_ours() && header.kind == SESSION_REQUEST)
+            && unmask_request(&mut copy, &self.intro)
+                .is_ok_and(|header| header.source == answering.responder.theirs_id);
+        if repeated {
             // Our Session Created was lost.
             self.out.push_back(Output::Send(from, answering.responder.reply.clone()));
             return;
@@ -535,6 +663,7 @@ impl Endpoint {
             return;
         }
         let Some(answering) = self.answering.remove(&id) else { return };
+        let wants_tag = answering.wants_tag;
         let confirmed_k2 = answering.responder.confirmed_k2.clone();
         let theirs_id = answering.responder.theirs_id;
         let Ok((info, blocks, keys)) = answering.responder.confirm() else { return };
@@ -554,7 +683,8 @@ impl Endpoint {
         self.open.insert(id, Open { router, session, confirming: None, confirmed_k2 });
         self.learn(info.clone());
         self.out.push_back(Output::Accepted { id, info: Box::new(info) });
-        for block in blocks {
+        let asked = wants_tag.then_some(Block::RelayTagRequest);
+        for block in blocks.into_iter().chain(asked) {
             self.on_event(id, router, Event::Block(block), now);
         }
     }
@@ -563,10 +693,18 @@ impl Endpoint {
     fn on_peer_test(&mut self, from: SocketAddr, packet: &mut [u8], now: u64) {
         let Ok((_, read)) = open_long(packet, &self.intro) else { return };
         let sessions = self.session_list();
-        let context =
-            Context { keys: &self.identity, us: self.us, now, sessions: &sessions, infos: &self.infos };
+        let context = context!(self, now, &sessions);
         let todo = self.tests.out_of_session(&context, from, &read);
         self.apply(todo, now);
+    }
+
+    /// A Hole Punch: Charlie agreed to an introduction of ours, and opened his firewall to us.
+    fn on_hole_punch(&mut self, from: SocketAddr, packet: &mut [u8], now: u64) {
+        let Ok((_, read)) = open_long(packet, &self.intro) else { return };
+        let sessions = self.session_list();
+        let context = context!(self, now, &sessions);
+        let acts = self.relays.hole_punch(&context, from, &read);
+        self.act(acts, now);
     }
 
     /// A Token Request: we answer with a Retry that carries a token.
@@ -610,11 +748,13 @@ impl Endpoint {
         }
         let Ok(created) = responder.create(from, seconds(now), &[]) else { return };
         self.out.push_back(Output::Send(from, created));
+        let wants_tag = blocks.iter().any(|block| matches!(block, Block::RelayTagRequest));
         let answering = Answering {
             responder,
             at: from,
             again: (now.saturating_add(1_000), 2_000),
             deadline: now.saturating_add(HANDSHAKE.1),
+            wants_tag,
         };
         self.answering.insert(header.destination, answering);
     }
@@ -636,7 +776,7 @@ impl Endpoint {
                 self.on_created(ours, &mut packet, now);
                 return;
             }
-            if peek(&packet, &intro).is_some_and(|header| header.kind == header::RETRY) {
+            if peek(&packet, &intro).is_some_and(|header| header.is_ours() && header.kind == header::RETRY) {
                 self.on_retry(ours, &mut packet, now);
                 return;
             }
@@ -662,6 +802,8 @@ impl Endpoint {
             self.out.push_back(Output::Down { id: ours, router: dialing.router });
             return;
         }
+        let info = self.infos.get(&dialing.router).cloned();
+        let ask = info.is_some_and(|info| self.relays.ask_at_once(&info, ours, now));
         let Ok(initiator) = Initiator::new(
             &self.keys,
             &self.intro,
@@ -669,7 +811,7 @@ impl Endpoint {
             header.token,
             Some((ours, dialing.theirs_id)),
             seconds(now),
-            &[],
+            ask.then_some(Block::RelayTagRequest).as_slice(),
         ) else {
             self.out.push_back(Output::Down { id: ours, router: dialing.router });
             return;
@@ -713,8 +855,11 @@ impl Endpoint {
         self.open.insert(ours, Open { router, session, confirming, confirmed_k2: None });
         self.out.push_back(Output::Up { id: ours, router });
         for block in blocks {
-            if let Block::Address(at) = block {
-                self.out.push_back(Output::Observed(router, at));
+            match block {
+                Block::Address(at) => self.out.push_back(Output::Observed(router, at)),
+                // An introducer may answer our tag request right away.
+                block @ Block::RelayTag(_) => self.on_event(ours, router, Event::Block(block), now),
+                _ => {}
             }
         }
     }
@@ -723,10 +868,11 @@ impl Endpoint {
     pub fn poll(&mut self, now: u64) -> Vec<Output> {
         self.retransmit(now);
         let sessions = self.session_list();
-        let context =
-            Context { keys: &self.identity, us: self.us, now, sessions: &sessions, infos: &self.infos };
+        let context = context!(self, now, &sessions);
         let todo = self.tests.poll(&context);
+        let acts = self.relays.poll(&context);
         self.apply(todo, now);
+        self.act(acts, now);
         let mut dead = Vec::new();
         for (id, open) in &mut self.open {
             for (at, packet) in open.session.poll(now) {
@@ -802,6 +948,9 @@ impl Endpoint {
         }
         if let Some(test) = self.tests.wakeup(now) {
             at = at.min(test);
+        }
+        if let Some(relay) = self.relays.wakeup(now) {
+            at = at.min(relay);
         }
         if !self.out.is_empty() {
             at = now;

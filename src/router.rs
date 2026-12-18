@@ -26,6 +26,7 @@ use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
 use crate::transport::ssu2::endpoint::{Endpoint, Output};
 use crate::transport::ssu2::peer_test::Reachability;
+use crate::transport::ssu2::relay::Introducer;
 use crate::upnp::{self, Gateway, Protocol};
 
 /// The protocol version we claim, because we behave like it.
@@ -428,7 +429,7 @@ impl Router {
             Some((listen, _)) => Some(runtime.block_on(TcpListener::bind(listen))?),
             None => None,
         };
-        let driver = Driver::new(config, shared.clone(), Box::new(route))?;
+        let driver = Driver::new(config, shared.clone(), Arc::new(route))?;
         let watched = shared.clone();
         let driving = runtime.spawn(driver.run(receiver, listener));
         runtime.spawn(async move {
@@ -646,7 +647,7 @@ struct Udp {
 }
 
 /// Where a dialed address really leads.
-type Route = Box<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>;
+type Route = crate::transport::ssu2::endpoint::Route;
 
 /// Owns the sockets and the core.
 struct Driver {
@@ -717,13 +718,18 @@ impl Driver {
             key: *ssu2_keys.public(),
             intro,
             public: config.incoming.map(|(_, public)| public),
+            introducers: Vec::new(),
         });
         let info = describe(&keys, &transport, public, &iv, false, config.share, ssu2.as_ref())?;
         let udp = unstarted.zip(udp_port).map(|(unstarted, port)| Udp {
             socket: None,
             unstarted: Some(unstarted),
             port,
-            endpoint: Endpoint::new(keys.clone(), ssu2_keys, intro, info.clone()),
+            endpoint: {
+                let mut endpoint = Endpoint::new(keys.clone(), ssu2_keys, intro, info.clone());
+                endpoint.set_route(route.clone());
+                endpoint
+            },
         });
         let mut netdb = NetDb::new(info.hash());
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
@@ -926,7 +932,8 @@ impl Driver {
         let router = info.hash();
         let failed =
             |transport| self.failed.get(&(router, transport)).is_some_and(|at| at.elapsed() < FAILED_FOR);
-        let by_udp = match (info.ntcp2().is_some(), self.udp.is_some() && info.ssu2().is_some()) {
+        let udp = self.udp.is_some() && (info.ssu2().is_some() || info.introduced().is_some());
+        let by_udp = match (info.ntcp2().is_some(), udp) {
             (_, false) => false,
             (false, true) => true,
             (true, true) if failed(Transport::Ssu2) => false,
@@ -942,6 +949,25 @@ impl Driver {
             let way = Way::Udp { id, up: false };
             self.links
                 .insert(router, LinkTask { generation: self.generation, way, dialed: Some(Instant::now()) });
+            return;
+        }
+        if by_udp && let Some(udp) = &mut self.udp {
+            // Nobody can dial it: an introducer brings us together.
+            let known: Vec<RouterInfo> = info
+                .introduced()
+                .map_or_else(Vec::new, Address::introducers)
+                .iter()
+                .filter_map(|(introducer, ..)| self.core.netdb.get(introducer).cloned())
+                .collect();
+            self.generation += 1;
+            let (id, introducer) = udp.endpoint.introduce(info, &known, now_ms());
+            let way = Way::Udp { id, up: false };
+            self.links
+                .insert(router, LinkTask { generation: self.generation, way, dialed: Some(Instant::now()) });
+            if let Some(introducer) = introducer {
+                // The request goes out once the link is up.
+                self.core.want_link(introducer.hash(), now_ms());
+            }
             return;
         }
         self.generation += 1;
@@ -1109,10 +1135,16 @@ impl Driver {
                 Output::Tested(outcome) => {
                     let before = self.udp_published();
                     self.udp_tested = Some((outcome.tested, outcome.result, Instant::now()));
+                    // Behind a firewall, others reach us through introducers.
+                    let firewalled = outcome.result == Reachability::Firewalled;
+                    if let Some(udp) = &mut self.udp {
+                        udp.endpoint.want_introducers(firewalled && self.config.listen, now);
+                    }
                     if self.udp_published() != before {
                         self.renew();
                     }
                 }
+                Output::Introducers => self.renew(),
                 Output::Block(..) => {}
             }
         }
@@ -1173,6 +1205,7 @@ impl Driver {
             key: *udp.endpoint.static_key(),
             intro: *udp.endpoint.intro_key(),
             public: self.udp_published(),
+            introducers: udp.endpoint.introducers(),
         });
         if let Ok(info) =
             describe(&self.keys, &self.door.keys, public, &self.door.iv, reached, share, ssu2.as_ref())
@@ -1192,6 +1225,10 @@ impl Driver {
         let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.public);
         let ssu2_links = self.udp.as_ref().map_or(0, |udp| udp.endpoint.sessions());
         let udp_reachability = self.udp_tested.map(|(_, result, _)| result);
+        let candidate = self.udp_candidate();
+        if let Some(udp) = &mut self.udp {
+            udp.endpoint.set_address(candidate);
+        }
         self.peer_test();
         self.failed.retain(|_, at| at.elapsed() < FAILED_FOR);
         if counters.links > 0 {
@@ -1532,6 +1569,8 @@ struct Ssu2Address {
     intro: [u8; 32],
     /// Where others reach our UDP port, if they can.
     public: Option<SocketAddr>,
+    /// The routers that introduce us, if others cannot reach us.
+    introducers: Vec<Introducer>,
 }
 
 /// Signs a router info that says what we are: where to dial us, whether that has worked, and what
@@ -1563,13 +1602,30 @@ fn describe(
         let (key, intro) = (base64_encode(&ssu2.key), base64_encode(&ssu2.intro));
         addresses.push(if let Some(at) = ssu2.public {
             let (host, port) = (at.ip().to_string(), at.port().to_string());
-            // B: we help others test whether they can be reached.
-            let options =
-                [("caps", "B"), ("host", &*host), ("i", &*intro), ("port", &*port), ("s", &*key), ("v", "2")];
+            // B: we help others test whether they can be reached; C: we introduce them.
+            let options = [
+                ("caps", "BC"),
+                ("host", &*host),
+                ("i", &*intro),
+                ("port", &*port),
+                ("s", &*key),
+                ("v", "2"),
+            ];
             Address { cost: 8, style: "SSU2".to_owned(), options: Mapping::of(&options) }
         } else {
-            let options = Mapping::of(&[("caps", "4"), ("i", &intro), ("s", &key), ("v", "2")]);
-            Address { cost: 14, style: "SSU2".to_owned(), options }
+            let mut options: Vec<(String, String)> =
+                [("caps", "4"), ("i", &*intro), ("s", &*key), ("v", "2")]
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .into();
+            for (n, introducer) in ssu2.introducers.iter().enumerate() {
+                options.push((format!("ih{n}"), base64_encode(&introducer.router.0)));
+                options.push((format!("iexp{n}"), introducer.expires.to_string()));
+                options.push((format!("itag{n}"), introducer.tag.to_string()));
+            }
+            let options: Vec<(&str, &str)> = options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            // Through introducers, others reach us at a cost between a host and nothing.
+            let cost = if ssu2.introducers.is_empty() { 14 } else { 11 };
+            Address { cost, style: "SSU2".to_owned(), options: Mapping::of(&options) }
         });
     }
     RouterInfo::create(keys, now_ms(), &addresses, &options)

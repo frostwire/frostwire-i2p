@@ -9,6 +9,14 @@
     they reach its UDP port, at the address UPnP gave or the one two routers or more say
     they see; it publishes that address only if they do, and helps others test theirs.
     Status::udp_reachability says what the last test found.
+  - SSU2 relays and introducers, in all three roles. A router that peer tests find
+    firewalled publishes up to three introducers, through which others reach it; it reaches
+    firewalled routers through theirs, with hole punching; and it introduces others when it
+    can be reached.
+  - Fix: about one SSU2 handshake in 256 stalled for a second, and one dial in 256 that got a
+    Retry failed. A packet unmasked with the wrong key has a random type byte, which was
+    trusted: Session Confirmed could read as a repeated Session Request, and a Retry as
+    Session Created. The version and network bytes, and connection IDs, are checked now.
 
 0.1.4 2026-12-18
 

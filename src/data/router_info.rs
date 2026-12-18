@@ -72,6 +72,20 @@ impl Address {
         self.is_ssu2() && self.socket().is_some_and(|at| at.is_ipv4() && is_public(at.ip()))
     }
 
+    /// The introducers an SSU2 address names, for a router that nobody can dial: router, relay
+    /// tag, and when it expires in seconds, if it says. At most three.
+    pub fn introducers(&self) -> Vec<(Hash, u32, Option<u32>)> {
+        (0..3)
+            .filter_map(|n| {
+                let router: [u8; 32] =
+                    base64_decode(self.options.get(&format!("ih{n}"))?).ok()?.try_into().ok()?;
+                let tag = self.options.get(&format!("itag{n}"))?.parse().ok().filter(|tag| *tag != 0)?;
+                let expires = self.options.get(&format!("iexp{n}")).and_then(|expires| expires.parse().ok());
+                Some((Hash(router), tag, expires))
+            })
+            .collect()
+    }
+
     /// The MTU an address publishes, if it says.
     pub fn mtu(&self) -> Option<usize> {
         self.options.get("mtu")?.parse().ok()
@@ -230,6 +244,16 @@ impl RouterInfo {
     /// Whether we can dial this router over either transport.
     pub fn dialable(&self) -> bool {
         self.ntcp2().is_some() || self.ssu2().is_some()
+    }
+
+    /// An SSU2 address without a host but with introducers, through which to reach the router.
+    pub fn introduced(&self) -> Option<&Address> {
+        self.0.addresses.iter().find(|address| address.is_ssu2() && !address.introducers().is_empty())
+    }
+
+    /// Whether we can reach this router: by dialing it, or through an introducer.
+    pub fn reachable(&self) -> bool {
+        self.dialable() || self.introduced().is_some()
     }
 
     /// The /16 network of its dialable address, so a tunnel never takes two hops from one network.

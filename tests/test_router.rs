@@ -263,7 +263,7 @@ fn test_a_router_asks_others_whether_they_reach_its_udp_port() {
     assert_eq!(status.udp_reachability, Some(i2p::Reachability::Unknown));
     let dialers = seen.dialers.lock().unwrap().clone();
     let ssu2 = dialers.last().unwrap().ssu2().unwrap().clone();
-    assert_eq!((ssu2.socket(), ssu2.options.get("caps")), (Some(public), Some("B")));
+    assert_eq!((ssu2.socket(), ssu2.options.get("caps")), (Some(public), Some("BC")));
     // Reachable, so no U; nobody dialed us yet, so no R.
     assert_eq!(dialers.last().unwrap().caps(), "M");
     router.stop();

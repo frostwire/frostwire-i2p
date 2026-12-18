@@ -252,6 +252,13 @@ impl Core {
         true
     }
 
+    /// Opens a link that a transport needs, such as one to an introducer, unless there is one.
+    /// False if the router is not known, or there is no room.
+    pub fn want_link(&mut self, router: Hash, now: u64) -> bool {
+        self.now = now;
+        self.open_link(router, false)
+    }
+
     /// A link closed, or could not be opened.
     pub fn link_down(&mut self, router: Hash, now: u64) {
         self.now = now;
@@ -273,7 +280,7 @@ impl Core {
         if self.links.contains_key(&router) {
             return true;
         }
-        let Some(info) = self.netdb.get(&router).filter(|info| info.dialable()) else { return false };
+        let Some(info) = self.netdb.get(&router).filter(|info| info.reachable()) else { return false };
         if self.links.len() >= MAX_LINKS {
             return false;
         }
