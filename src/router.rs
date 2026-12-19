@@ -121,6 +121,8 @@ pub struct Config {
     /// KiB/s that tunnels of other routers may use through this one. Below 12 the router takes part
     /// in none.
     pub share: u32,
+    /// Maximum simultaneous transit tunnels, subject to bandwidth and safety limits.
+    pub transit_limit: usize,
     /// Whether to use IPv6 too, if this computer has a public IPv6 address: to dial routers that
     /// publish one, and, once peer tests find that others reach it, to be dialed there.
     pub ipv6: bool,
@@ -151,6 +153,7 @@ impl Config {
             port: 0,
             upnp: true,
             share: DEFAULT_SHARE,
+            transit_limit: 1000,
             ipv6: true,
             ipv6_address: None,
             ssdp: upnp::SSDP,
@@ -244,6 +247,27 @@ impl Config {
         self
     }
 
+    /// Limit simultaneous transit tunnels. Zero advertises rejection. The router also
+    /// enforces eight per KiB/s of share and a ceiling of 1,000.
+    /// ```
+    /// assert_eq!(i2p::Config::new("router").transit_limit(32).transit_limit, 32);
+    /// ```
+    #[must_use]
+    pub const fn transit_limit(mut self, tunnels: usize) -> Self {
+        self.transit_limit = tunnels;
+        self
+    }
+
+    /// Set the transit share to a percentage of a per-direction budget in KiB/s.
+    /// Values above 100 are clamped. This does not throttle local applications.
+    /// ```
+    /// assert_eq!(i2p::Config::new("router").transit_budget(512, 25).share, 128);
+    /// ```
+    #[must_use]
+    pub fn transit_budget(self, kib: u32, percent: u8) -> Self {
+        self.share(u32::try_from(u64::from(kib) * u64::from(percent.min(100)) / 100).unwrap_or(kib))
+    }
+
     /// Turns IPv6 on or off. On by default; it is used only if this computer has a public IPv6
     /// address.
     ///
@@ -334,6 +358,10 @@ pub struct Status {
     pub public_address: Option<SocketAddr>,
     /// Tunnels of other routers that this one is a hop of now; see [`Config::share`].
     pub transit_tunnels: usize,
+    /// Effective maximum number of simultaneous transit tunnels.
+    pub transit_limit: usize,
+    /// Estimated cells dropped for replay or insufficient transit budget.
+    pub transit_dropped: u64,
     /// Requests to be a hop that the router accepted since the start.
     pub transit_accepted: u64,
     /// Those that it refused: too busy, or not ready.
@@ -465,6 +493,10 @@ impl Router {
             .thread_name("i2p")
             .enable_all()
             .build()?;
+        let mut config = config;
+        if config.transit_limit == 0 {
+            config.share = 0;
+        }
         let shared = Arc::new(Shared::default());
         let (commands, receiver) = mpsc::channel(EVENT_QUEUE);
         let handle = Handle::new(commands);
@@ -820,6 +852,7 @@ impl Driver {
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
         let mut core = Core::new(keys.clone(), info.clone(), netdb, now_ms());
         core.set_share(config.share);
+        core.set_transit_limit(config.transit_limit);
         Ok(Self {
             route,
             config,
@@ -1447,6 +1480,8 @@ impl Driver {
             status.public_address = public;
             status.info = Some(info);
             status.transit_tunnels = counters.transit.tunnels;
+            status.transit_limit = counters.transit.limit;
+            status.transit_dropped = counters.transit.dropped;
             status.transit_accepted = counters.transit.accepted;
             status.transit_refused = counters.transit.refused;
             status.transit_bytes = counters.transit.bytes;

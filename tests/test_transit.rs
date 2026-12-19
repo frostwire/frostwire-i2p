@@ -491,3 +491,16 @@ fn test_build_failures_do_not_count_as_transport_admission() {
     assert_eq!(lone.transit().builds_queued, 0);
     assert_eq!(lone.transit().active_total, 0);
 }
+
+#[test]
+fn test_admission_limit_preserves_existing_tunnels() {
+    let mut lone = Lone::new(64);
+    assert_eq!(lone.transit().limit, 512);
+    lone.core.set_transit_limit(1);
+    assert_eq!(ask_endpoint(&mut lone).1, Some(vec![true]));
+    assert_eq!(ask_endpoint(&mut lone).1, Some(vec![false]));
+    lone.core.set_transit_limit(0);
+    assert_eq!(lone.transit().tunnels, 1);
+    assert_eq!(lone.transit().limit, 0);
+    assert_eq!(i2p::Config::new("unused").transit_budget(u32::MAX, 255).share, u32::MAX);
+}

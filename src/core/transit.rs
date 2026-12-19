@@ -72,6 +72,8 @@ const MAX_CELLS: usize = 200_000;
 pub struct TransitStats {
     /// Tunnels of others that we are a hop of now.
     pub tunnels: usize,
+    /// Effective limit after bandwidth and operator constraints.
+    pub limit: usize,
     /// Builds we accepted since the start.
     pub accepted: u64,
     /// Builds we refused since the start.
@@ -113,6 +115,7 @@ struct Participant {
 pub(super) struct Transit {
     /// The share of bandwidth, in bytes per second; below [`MIN_SHARE`] none.
     share: u64,
+    limit: Option<usize>,
     /// Whether we are about to stop: no new tunnels, but those we have go on.
     draining: bool,
     /// Tunnels by the ID under which cells reach us.
@@ -194,7 +197,7 @@ impl Transit {
     /// The most tunnels the share allows.
     fn capacity(&self) -> usize {
         let kib = usize::try_from(self.share / 1024).unwrap_or(usize::MAX);
-        kib.saturating_mul(TUNNELS_PER_KIB).min(MAX_TUNNELS)
+        kib.saturating_mul(TUNNELS_PER_KIB).min(MAX_TUNNELS).min(self.limit.unwrap_or(MAX_TUNNELS))
     }
 
     /// Whether we take part in new tunnels.
@@ -204,6 +207,11 @@ impl Transit {
 }
 
 impl Core {
+    /// Tighten the bandwidth-derived admission limit without dropping existing tunnels.
+    pub fn set_transit_limit(&mut self, limit: usize) {
+        self.transit.limit = Some(limit);
+    }
+
     /// Sets the share of bandwidth for others' tunnels, in KiB/s. Below 12 we take part in none.
     pub fn set_share(&mut self, kib_per_second: u32) {
         self.transit.share = u64::from(kib_per_second) * 1024;
@@ -220,7 +228,11 @@ impl Core {
 
     /// Totals of the traffic for others.
     pub(super) fn transit_stats(&self) -> TransitStats {
-        TransitStats { tunnels: self.transit.tunnels.len(), ..self.transit.stats }
+        TransitStats {
+            limit: if self.transit.sharing() { self.transit.capacity() } else { 0 },
+            tunnels: self.transit.tunnels.len(),
+            ..self.transit.stats
+        }
     }
 
     /// A build message that is no answer to one of ours: somebody asks us to be a hop.

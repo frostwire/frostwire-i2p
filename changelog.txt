@@ -1,5 +1,8 @@
 Unreleased
 
+  - Config::transit_limit and transit_budget cap new tunnels and allocate a percentage of
+    a bandwidth budget. Status reports the effective cap and dropped traffic.
+
   - Status and the router example now distinguish transit build responses queued, tunnels
     that admitted data and local forwarding failures. No peer identifiers are recorded.
 
