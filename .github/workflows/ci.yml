@@ -2,11 +2,11 @@ name: ci
 
 # Every step is a Makefile target, so `make <target>` reproduces it (docs/ENGINEERING.md).
 # Every push is tested on Linux, macOS and Windows. Every job has a time limit.
-# docs.frostwire.com builds the manual of this repository from `main` (frostwire-cloud, docs.yml);
+# docs.frostwire.com builds the manual of this repository from `master` (frostwire-cloud, docs.yml);
 # `make doc`, `make doc-coverage` and `make doc-examples` keep it complete here.
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 

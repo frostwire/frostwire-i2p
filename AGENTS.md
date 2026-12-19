@@ -19,4 +19,4 @@ you touch the real network.
 9. Release only with `make release VERSION=X.Y.Z` (the plan) and then `GO=1`, never step by step by
    hand: it publishes the crate, tags, creates the GitHub release, builds docs.frostwire.com, updates
    the frostwire.com downloads page and verifies each one live. Before it: dated changelog section,
-   Cargo.toml and the `src/lib.rs` install snippet bumped, `releases/X.Y.Z.md` written, pushed to main.
+   Cargo.toml and the `src/lib.rs` install snippet bumped, `releases/X.Y.Z.md` written, pushed to master.

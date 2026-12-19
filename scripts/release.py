@@ -13,7 +13,7 @@ drafts for the maintainer.
 
 Before running: date the changelog section (`X.Y.Z YYYY-MM-DD`), bump Cargo.toml and the install
 snippet in src/lib.rs, write releases/X.Y.Z.md (first line `# FrostWire I2P X.Y.Z — headline`,
-then the GitHub release notes) and push that commit to main.
+then the GitHub release notes) and push that commit to master.
 """
 
 import argparse
@@ -163,10 +163,10 @@ class Release:
         notes = ROOT / "releases" / f"{self.version}.md"
         require(notes.exists(), f"Write {notes.relative_to(ROOT)}")
         self.title, self.body = release_notes(notes.read_text(), self.version)
-        require(run("git", "branch", "--show-current") == "main", "Release from main")
+        require(run("git", "branch", "--show-current") == "master", "Release from master")
         require(not run("git", "status", "--porcelain", "--untracked-files=no"), "Commit or stash tracked changes")
-        run("git", "fetch", "-q", "origin", "main")
-        require(self.sha == run("git", "rev-parse", "origin/main"), "Push main, or pull it: HEAD must equal origin/main")
+        run("git", "fetch", "-q", "origin", "master")
+        require(self.sha == run("git", "rev-parse", "origin/master"), "Push master, or pull it: HEAD must equal origin/master")
         if date != datetime.date.today().isoformat() and not self.crate_published():
             print(f"note: the changelog is dated {date}, not today", file=sys.stderr)
         return None
