@@ -267,7 +267,7 @@ impl Core {
             && request.minutes.saturating_sub(minute) <= MAX_FUTURE_MINUTES;
         let sound = request.receive_tunnel != 0
             && request.next_tunnel != 0
-            && (1..=LIFETIME).contains(&request.lifetime)
+            && crate::tunnel::hop::valid_duration(request.minutes, request.lifetime)
             && !self.transit.tunnels.contains_key(&request.receive_tunnel)
             && !self.tunnels.has_inbound(request.receive_tunnel);
         let room = self.transit.tunnels.len() < self.transit.capacity()

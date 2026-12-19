@@ -1,3 +1,9 @@
+Unreleased
+
+  - Accept Emissary 0.4.0 short tunnel builds that put a Unix deadline in the duration
+    field. The normal ten-minute cap and freshness checks still apply. Added an offline
+    payload delivery test with both routers acting as creators and all three transit roles.
+
 0.1.5 2026-12-18
 
   - SSU2 validates a new peer address with a path challenge before moving the session.

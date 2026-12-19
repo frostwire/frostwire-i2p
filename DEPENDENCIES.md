@@ -32,3 +32,9 @@ we encode decode to themselves. The maintainer accepted it on 2026-12-16, for
 ## Licences
 
 `deny.toml` allows ISC and CDLA-Permissive-2.0 only for the crates behind HTTPS reseeding, by name.
+
+## Optional interoperability test
+
+`scripts/interop/run.sh` stages the checksum-pinned MIT crate `emissary-core` 0.4.0 in
+`target/`. Its private test fixture uses `rand` 0.10 with default features. Neither
+the fixture nor its dependencies are linked into the shipped router.

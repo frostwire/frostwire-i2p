@@ -23,3 +23,17 @@ and the tests on macOS and Windows too.
 - Speed: `I2P_TRACE=FILE` makes `examples/router.rs` write a line about each stream and tunnel every
   second. Single transfers differ by a factor of three, so compare several runs of both builds, made
   at the same time.
+
+## Transit interoperability
+
+Run `scripts/interop/run.sh` from the checkout. It fetches the pinned Emissary crate
+and Cargo dependencies on first use. Subsequent runs can use `CARGO_NET_OFFLINE=true`.
+The test itself uses no sockets. The script stages the crate under `target/interop`
+and registers our adapter inside its private test module. No production dependency
+or upstream protocol code changes are needed.
+
+Each creator builds a two-hop outbound tunnel and a one-hop inbound tunnel through
+the other implementation. A delivery status message travels through the middle hop,
+outbound endpoint and inbound gateway. Each creator checks the build replies and
+the full recovered I2NP frame. The harness supplies links and a reply path, so it
+does not verify transport negotiation, public reachability or live participation.

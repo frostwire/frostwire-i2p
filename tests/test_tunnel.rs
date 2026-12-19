@@ -248,3 +248,17 @@ fn test_hops_reject_records_that_break_the_rules() {
     let other = KeyPair::generate();
     assert!(open_request(&us, &other, &[sealed_record(us, &pair, &request_plain(0, 0, 0))]).is_err());
 }
+
+#[test]
+fn test_emissary_deadline_must_match_the_build_minute() {
+    use i2p::tunnel::hop::valid_duration;
+    let minutes = NOW / 60;
+    let start = minutes * 60;
+    for field in [1, 600, start + 10, start + 69] {
+        assert!(valid_duration(minutes, field));
+    }
+    for field in [0, 601, start - 1, start + 9, start + 70, u32::MAX] {
+        assert!(!valid_duration(minutes, field));
+    }
+    assert!(!valid_duration(u32::MAX, u32::MAX));
+}

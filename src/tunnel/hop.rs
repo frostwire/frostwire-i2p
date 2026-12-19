@@ -132,3 +132,11 @@ pub fn answer(request: &Request, records: &mut [ShortRecord], code: u8) {
         }
     }
 }
+
+/// Accept a bounded duration, or the Unix build deadline sent by Emissary 0.4.0.
+/// Its deadline is ten seconds after creation, whose exact second we do not know.
+/// The core still checks freshness and caps the installed lifetime at ten minutes.
+pub fn valid_duration(minutes: u32, field: u32) -> bool {
+    let offset = u64::from(field).checked_sub(u64::from(minutes) * 60);
+    (1..=super::build::LIFETIME).contains(&field) || matches!(offset, Some(10..=69))
+}
