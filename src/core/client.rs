@@ -71,6 +71,8 @@ pub struct StreamHandle {
     pub id: u32,
     /// The other side.
     pub peer: Destination,
+    /// Local and remote I2CP ports.
+    pub ports: (u16, u16),
     /// Received data; ends when the peer is done.
     pub incoming: mpsc::UnboundedReceiver<Vec<u8>>,
     /// How many received bytes wait to be read. The reader subtracts what it takes.
@@ -86,6 +88,7 @@ pub type Inbound = mpsc::Sender<StreamHandle>;
 
 /// A stream and its channels.
 struct Connection {
+    ports: (u16, u16),
     /// The protocol state.
     stream: Stream,
     /// The peer's hash.
@@ -108,12 +111,13 @@ struct Connection {
 
 impl Connection {
     /// Wraps a stream of a client and makes the handle for its user.
-    fn new(stream: Stream, client: ClientId) -> (Self, StreamHandle) {
+    fn new(stream: Stream, client: ClientId, ports: (u16, u16)) -> (Self, StreamHandle) {
         let (sender, incoming) = mpsc::unbounded_channel();
         let buffered = Arc::new(AtomicUsize::new(0));
         let permits = Arc::new(Semaphore::new(SEND_BUFFER));
         let broken = Arc::new(AtomicBool::new(false));
         let handle = StreamHandle {
+            ports,
             client,
             id: stream.id,
             peer: stream.peer.clone(),
@@ -126,6 +130,7 @@ impl Connection {
         let incoming = Some(sender);
         (
             Self {
+                ports,
                 stream,
                 peer,
                 key: None,
@@ -221,6 +226,7 @@ pub(super) struct Client {
     peers: HashMap<Hash, Peer>,
     /// Where incoming streams go.
     inbound: Inbound,
+    payloads: Option<mpsc::Sender<Vec<u8>>>,
     /// Its current lease set.
     lease_set: Option<LeaseSet>,
     /// Since when the lease set waits to be rebuilt, in milliseconds.
@@ -323,6 +329,7 @@ impl Core {
             streams: HashMap::new(),
             peers: HashMap::new(),
             inbound,
+            payloads: None,
             lease_set: None,
             changed: None,
             tokens: Vec::new(),
@@ -349,7 +356,9 @@ impl Core {
                 .map(|connection| (connection.peer, connection.stream.reset()))
                 .collect();
             for (peer, reset) in resets {
-                core.send_packets(client, peer, vec![reset]);
+                if let Ok(data) = wrap(&reset, 0, 0) {
+                    core.send_packets(client, peer, vec![data]);
+                }
             }
             for (_, connection) in client.streams.drain() {
                 connection.end(&Error::Stopped);
@@ -363,11 +372,47 @@ impl Core {
         self.forget_owner(id);
     }
 
+    /// Route complete I2CP payloads to a non-streaming session.
+    pub fn subscribe(&mut self, id: ClientId, tx: mpsc::Sender<Vec<u8>>) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.payloads = Some(tx);
+        }
+    }
+
+    /// Send an already framed payload, bounding queued traffic for offline destinations.
+    pub fn send_payload(&mut self, id: ClientId, to: Hash, data: Vec<u8>, now: u64) -> Result<()> {
+        self.now = now;
+        self.with_client(id, |core, c| {
+            if c.payloads.is_none()
+                || data.len() > 32768
+                || (c.peers.len() >= 256 && !c.peers.contains_key(&to))
+                || c.peers.values().map(|p| p.waiting.len()).sum::<usize>() >= 64
+            {
+                return Err(Error::Invalid("payload queue limit"));
+            }
+            core.send_packets(c, to, vec![data]);
+            Ok(())
+        })
+        .ok_or(Error::Stopped)?
+    }
+
     /// Opens a stream to another destination.
     pub fn connect_stream(
         &mut self,
         id: ClientId,
         to: Destination,
+        reply: oneshot::Sender<Result<StreamHandle>>,
+        now: u64,
+    ) {
+        self.connect_ports(id, to, (0, 0), reply, now);
+    }
+
+    /// Open a stream with local and remote I2CP ports.
+    pub fn connect_ports(
+        &mut self,
+        id: ClientId,
+        to: Destination,
+        ports: (u16, u16),
         reply: oneshot::Sender<Result<StreamHandle>>,
         now: u64,
     ) {
@@ -380,7 +425,8 @@ impl Core {
             drop(reply.send(Err(Error::Network("too many streams".into()))));
             return;
         }
-        let (mut connection, handle) = Connection::new(Stream::connect(client.keys.clone(), to, now), id);
+        let (mut connection, handle) =
+            Connection::new(Stream::connect(client.keys.clone(), to, now), id, ports);
         let number = connection.stream.id;
         connection.opening = Some((reply, handle));
         client.streams.insert(number, connection);
@@ -567,6 +613,7 @@ impl Core {
         let packets = connection.stream.poll(now);
         let peer = connection.peer;
         let over = connection.stream.is_over(now);
+        let (from, to) = connection.ports;
         let stuck = std::mem::take(&mut connection.stream.stuck);
         let silent = connection.stream.is_waiting();
         if (stuck || silent)
@@ -583,7 +630,11 @@ impl Core {
             }
         }
         if !packets.is_empty() {
-            self.send_packets(client, peer, packets);
+            self.send_packets(
+                client,
+                peer,
+                packets.into_iter().filter_map(|p| wrap(&p, from, to).ok()).collect(),
+            );
         }
         if over && let Some(connection) = client.streams.remove(&number) {
             connection.end(&Error::Timeout);
@@ -607,10 +658,11 @@ impl Core {
         let mut sealed = Vec::with_capacity(packets.len());
         let mut packets = packets.into_iter().peekable();
         while packets.peek().is_some() && !client.sessions.must_wait(&key, now) {
-            let bundle = if client.sessions.established(&key) { 1 } else { BUNDLE };
+            let bundle =
+                if client.payloads.is_some() || client.sessions.established(&key) { 1 } else { BUNDLE };
             let mut cloves: Vec<Clove> = client.lease_set_clove(&to, &key, now).into_iter().collect();
             for packet in packets.by_ref().take(bundle) {
-                let Ok(data) = wrap(&packet, 0, 0) else { continue };
+                let data = packet;
                 let message = Message::new(now + super::MESSAGE_LIFETIME, Body::Data(data));
                 cloves.push(Clove { target: Target::Destination(to), message });
             }
@@ -724,7 +776,13 @@ impl Core {
 
     /// Handles a data message: a packet of some stream.
     fn data(&mut self, client: &mut Client, key: Option<PeerKey>, data: &[u8]) {
-        let Ok((PROTOCOL, _, _, raw)) = unwrap(data) else { return };
+        if let Some(queue) = &client.payloads {
+            if data.len() <= 32768 {
+                let _ = queue.try_send(data.to_vec());
+            }
+            return;
+        }
+        let Ok((PROTOCOL, from, to, raw)) = unwrap(data) else { return };
         let Ok(packet) = Packet::decode(&raw, seconds(self.now)) else { return };
         if packet.has(ECHO) {
             return; // Nobody needs our pings answered.
@@ -734,7 +792,7 @@ impl Core {
         let number = if packet.to != 0 {
             packet.to
         } else if packet.has(SYN) {
-            let Some(number) = self.incoming_stream(client, &packet) else { return };
+            let Some(number) = self.incoming_stream(client, &packet, (to, from)) else { return };
             number
         } else {
             return;
@@ -779,7 +837,7 @@ impl Core {
 
     /// Accepts a stream somebody opened; returns our number for it. Repeated opening packets find
     /// the stream that the first one made.
-    fn incoming_stream(&self, client: &mut Client, packet: &Packet) -> Option<u32> {
+    fn incoming_stream(&self, client: &mut Client, packet: &Packet, ports: (u16, u16)) -> Option<u32> {
         let sender = packet.sender.as_ref()?;
         packet.verify(sender, None).ok()?;
         let for_us = Packet::receiver_nacks(&client.keys.public().hash());
@@ -799,7 +857,7 @@ impl Core {
         }
         let stream = Stream::accept(client.keys.clone(), sender.clone(), self.now);
         let number = stream.id;
-        let (connection, handle) = Connection::new(stream, client.id);
+        let (connection, handle) = Connection::new(stream, client.id, ports);
         client.inbound.try_send(handle).ok()?;
         client.streams.insert(number, connection);
         Some(number)

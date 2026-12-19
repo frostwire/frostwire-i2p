@@ -31,13 +31,16 @@ struct Bridge {
 
 impl Bridge {
     fn new(name: &str) -> Self {
+        Self::with_udp(name, None)
+    }
+    fn with_udp(name: &str, udp: Option<SocketAddr>) -> Self {
         let dir = std::env::temp_dir().join(format!("i2p-sam-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let runtime =
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (commands, mut receiver) = tokio::sync::mpsc::channel(1024);
         let at = "127.0.0.1:0".parse().unwrap();
-        let at = runtime.block_on(sam::listen(at, Handle::new(commands), &dir)).unwrap();
+        let at = runtime.block_on(sam::listen_udp(at, udp, Handle::new(commands), &dir)).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let driver = std::thread::spawn(move || {
@@ -186,7 +189,8 @@ fn test_names_come_from_the_address_book_or_the_network() {
 fn test_bad_commands_get_the_replies_the_protocol_names() {
     let bridge = Bridge::new("errors");
     for (hello, reply) in [
-        ("HELLO VERSION MIN=3.2 MAX=3.3", "HELLO REPLY RESULT=NOVERSION"),
+        ("HELLO VERSION MIN=3.2 MAX=3.3", "HELLO REPLY RESULT=OK VERSION=3.2"),
+        ("HELLO VERSION MIN=3.3 MAX=3.3", "HELLO REPLY RESULT=NOVERSION"),
         ("HELLO VERSION MIN=x", "HELLO REPLY RESULT=NOVERSION"),
         ("HELLO VERSION", "HELLO REPLY RESULT=OK VERSION=3.1"),
         ("HELLO VERSION MIN=3.0 MAX=3.0", "HELLO REPLY RESULT=OK VERSION=3.0"),
@@ -199,7 +203,7 @@ fn test_bad_commands_get_the_replies_the_protocol_names() {
     assert_eq!(client.ask("PING 123"), "PONG 123");
     for (options, result) in [
         ("STYLE=STREAM DESTINATION=TRANSIENT", "I2P_ERROR"),
-        ("STYLE=RAW ID=a DESTINATION=TRANSIENT", "I2P_ERROR"),
+        ("STYLE=INVALID ID=a DESTINATION=TRANSIENT", "I2P_ERROR"),
         ("STYLE=STREAM ID=a DESTINATION=TRANSIENT SIGNATURE_TYPE=1", "I2P_ERROR"),
         ("STYLE=STREAM ID=a DESTINATION=junk", "INVALID_KEY"),
         ("STYLE=STREAM ID=a", "INVALID_KEY"),
@@ -276,4 +280,71 @@ fn test_a_router_starts_keeps_its_identity_and_stops() {
     assert!(Router::start(config.clone()).is_err(), "never silently a new identity");
     assert!(Router::start(config.sam("0.0.0.0:0".parse().unwrap())).is_err(), "SAM has no passwords");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_signed_and_raw_datagrams_cross_the_network() {
+    let bridge = Bridge::new("datagrams");
+    for style in ["DATAGRAM", "RAW"] {
+        let open = |id: &str| {
+            let mut c = bridge.raw();
+            assert!(c.ask("HELLO VERSION MIN=3.2 MAX=3.2").ends_with("VERSION=3.2"));
+            let reply=c.ask(&format!("SESSION CREATE STYLE={style} ID={id}{style} DESTINATION=TRANSIENT inbound.quantity=1 outbound.quantity=1"));
+            assert!(reply.starts_with("SESSION STATUS RESULT=OK"), "{reply}");
+            let name = c.ask("NAMING LOOKUP NAME=ME");
+            (c, name.split_once("VALUE=").unwrap().1.to_string())
+        };
+        let (mut a, alice) = open("alice");
+        let (mut b, bob) = open("bob");
+        a.send(&format!("{style} SEND DESTINATION={bob} FROM_PORT=12 TO_PORT=34 SIZE=5"));
+        a.0.get_mut().write_all(b"a\n\0bc").unwrap();
+        let header = b.line();
+        assert!(header.starts_with(&format!("{style} RECEIVED")), "{header}");
+        assert!(header.contains("SIZE=5") && header.contains("FROM_PORT=12 TO_PORT=34"));
+        if style == "DATAGRAM" {
+            assert!(header.contains(&alice));
+        } else {
+            assert!(header.contains("PROTOCOL=18"));
+        }
+        let mut body = [0; 5];
+        b.0.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"a\n\0bc");
+    }
+}
+
+#[test]
+fn test_repliable_datagrams_verify_the_entire_body() {
+    let keys = Keys::destination();
+    let mut data = keys.public().as_bytes().to_vec();
+    data.extend(keys.sign(b"hi"));
+    data.extend(b"hi");
+    assert_eq!(sam::datagram::verify(&data).unwrap().1, b"hi");
+    data.push(1);
+    assert!(sam::datagram::verify(&data).is_err());
+    assert!(sam::datagram::verify(&data[..50]).is_err());
+}
+
+#[test]
+fn test_udp_forwarding_headers_and_binary_body() {
+    use std::net::UdpSocket;
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let at = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let bridge = Bridge::with_udp("samudp", Some(at));
+    let mut sender = bridge.client();
+    assert!(sender.ask("SESSION CREATE STYLE=DATAGRAM ID=send DESTINATION=TRANSIENT").contains("RESULT=OK"));
+    let mut receiver = bridge.raw();
+    receiver.ask("HELLO VERSION MAX=3.2");
+    let port = client.local_addr().unwrap().port();
+    assert!(
+        receiver
+            .ask(&format!("SESSION CREATE STYLE=DATAGRAM ID=recv PORT={port} DESTINATION=TRANSIENT"))
+            .contains("RESULT=OK")
+    );
+    let me = receiver.ask("NAMING LOOKUP NAME=ME");
+    let dest = me.split_once("VALUE=").unwrap().1;
+    client.send_to(format!("3.2 send {dest} FROM_PORT=123 TO_PORT=456\nHi!").as_bytes(), at).unwrap();
+    let mut bytes = [0; 1024];
+    let n = client.recv(&mut bytes).unwrap();
+    assert!(bytes[..n].ends_with(b" FROM_PORT=123 TO_PORT=456\nHi!"));
 }

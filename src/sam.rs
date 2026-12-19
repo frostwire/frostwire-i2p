@@ -3,10 +3,12 @@
 
 //! The SAM v3 bridge: how programs in other languages use the router.
 //!
-//! See <https://i2p.net/en/docs/api/samv3/>. Versions 3.0 and 3.1, streams only: what libtorrent
-//! needs.
+//! See <https://i2p.net/en/docs/api/samv3/>. Streams, Datagram1 and RAW with port headers through 3.2.
 
+pub mod datagram;
 mod line;
+use datagram::Mode;
+type Session = (Arc<Endpoint>, Option<Mode>);
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -45,17 +47,38 @@ struct Bridge {
     /// Reaches the router.
     handle: Handle,
     /// Sessions by ID.
-    sessions: Mutex<HashMap<String, Arc<Endpoint>>>,
+    sessions: Mutex<HashMap<String, Session>>,
+    udp: Option<Arc<tokio::net::UdpSocket>>,
     /// The address book: lines of `name=destination`.
     hosts: PathBuf,
 }
 
 /// Starts to listen and returns the real address. Ends with the runtime it runs in.
 pub async fn listen(at: SocketAddr, handle: Handle, data_dir: &Path) -> Result<SocketAddr> {
+    listen_udp(at, None, handle, data_dir).await
+}
+
+/// Start SAM with an optional loopback datagram port.
+pub async fn listen_udp(
+    at: SocketAddr,
+    udp: Option<SocketAddr>,
+    handle: Handle,
+    data_dir: &Path,
+) -> Result<SocketAddr> {
+    if !at.ip().is_loopback() || udp.is_some_and(|a| !a.ip().is_loopback()) {
+        return Err(Error::Invalid("SAM requires loopback"));
+    }
     let listener = TcpListener::bind(at).await?;
+    let udp = match udp {
+        Some(addr) => Some(Arc::new(tokio::net::UdpSocket::bind(addr).await?)),
+        None => None,
+    };
     let at = listener.local_addr()?;
     let sessions = Mutex::new(HashMap::new());
-    let bridge = Arc::new(Bridge { handle, sessions, hosts: data_dir.join("hosts.txt") });
+    let bridge = Arc::new(Bridge { handle, sessions, udp: udp.clone(), hosts: data_dir.join("hosts.txt") });
+    if let Some(socket) = udp {
+        tokio::spawn(datagram::udp(bridge.clone(), socket));
+    }
     let room = Arc::new(Semaphore::new(MAX_CLIENTS));
     tokio::spawn(async move {
         loop {
@@ -87,6 +110,9 @@ struct Client {
     from: Option<IpAddr>,
     /// The session this connection keeps open.
     session: Option<String>,
+    extended: bool,
+    partial: Vec<u8>,
+    incoming: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
 }
 
 impl Drop for Client {
@@ -103,14 +129,24 @@ impl Client {
         let from = socket.peer_addr().ok().map(|at| at.ip());
         let _ = socket.set_nodelay(true); // Only a matter of speed.
         let (reader, writer) = socket.into_split();
-        Self { bridge, reader: BufReader::new(reader), writer, from, session: None }
+        Self {
+            bridge,
+            reader: BufReader::new(reader),
+            writer,
+            from,
+            session: None,
+            extended: false,
+            partial: vec![],
+            incoming: None,
+        }
     }
 
     /// Reads one command; `None` when the client is gone.
     async fn command(&mut self) -> Result<Option<Line>> {
-        let mut raw = Vec::new();
+        let raw = &mut self.partial;
         let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX);
-        (&mut self.reader).take(limit).read_until(b'\n', &mut raw).await?;
+        (&mut self.reader).take(limit.saturating_sub(raw.len() as u64)).read_until(b'\n', raw).await?;
+        let raw = std::mem::take(raw);
         if raw.last() != Some(&b'\n') {
             return if raw.len() >= MAX_LINE {
                 Err(Error::Invalid("SAM command is too long"))
@@ -137,15 +173,60 @@ impl Client {
         let Some(version) = version(hello.get("MIN"), hello.get("MAX")) else {
             return self.reply("HELLO REPLY RESULT=NOVERSION").await;
         };
+        self.extended = version == "3.2";
         self.reply(&format!("HELLO REPLY RESULT=OK VERSION={version}")).await?;
         loop {
-            let line = if self.session.is_some() {
+            let line = if let Some(mut rx) = self.incoming.take() {
+                let event = tokio::select! {
+                    line=self.command()=>Ok(line?),
+                    frame=rx.recv()=>Err(frame.ok_or(Error::Stopped)?),
+                };
+                self.incoming = Some(rx);
+                match event {
+                    Ok(line) => line,
+                    Err(frame) => {
+                        let (_, Some(mode)) = self.own()? else { return Err(Error::Stopped) };
+                        if let Ok((target, packet)) = mode.receive(&frame) {
+                            if let Some(at) = target {
+                                if let Some(socket) = &self.bridge.udp {
+                                    let _ = socket.send_to(&packet, at).await;
+                                }
+                            } else {
+                                self.writer.write_all(&packet).await?;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            } else if self.session.is_some() {
                 self.command().await?
             } else {
                 tokio::time::timeout(COMMAND_TIMEOUT, self.command()).await.map_err(|_| Error::Timeout)??
             };
             let Some(line) = line else { return Ok(()) };
             match (line.verb.as_str(), line.action.as_str()) {
+                ("RAW" | "DATAGRAM", "SEND") => {
+                    let (ep, Some(mode)) = self.own()? else { return Err(Error::Invalid("session style")) };
+                    if mode.raw != (line.verb == "RAW") {
+                        return Err(Error::Invalid("session style"));
+                    }
+                    let len = line
+                        .get("SIZE")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .filter(|n| *n <= datagram::MAX)
+                        .ok_or(Error::Invalid("datagram size"))?;
+                    let mut bytes = vec![0; len];
+                    tokio::time::timeout(COMMAND_TIMEOUT, self.reader.read_exact(&mut bytes))
+                        .await
+                        .map_err(|_| Error::Timeout)??;
+                    mode.send(
+                        &ep,
+                        &line,
+                        line.get("DESTINATION").ok_or(Error::Invalid("destination"))?,
+                        &bytes,
+                    )
+                    .await?;
+                }
                 ("DEST", "GENERATE") => self.generate(&line).await?,
                 ("SESSION", "CREATE") => self.create_session(&line).await?,
                 ("NAMING", "LOOKUP") => self.lookup(&line).await?,
@@ -175,6 +256,10 @@ impl Client {
         self.reply(&text).await
     }
 
+    fn own(&self) -> Result<Session> {
+        self.session.as_deref().and_then(|s| self.bridge.entry(s)).ok_or(Error::Invalid("no session"))
+    }
+
     /// `SESSION CREATE`: answers once others can reach the destination.
     async fn create_session(&mut self, line: &Line) -> Result<()> {
         let refuse = |result: &str, why: &str| format!("SESSION STATUS RESULT={result} MESSAGE=\"{why}\"");
@@ -182,9 +267,20 @@ impl Client {
         if id.is_empty() || self.session.is_some() {
             return self.reply(&refuse("I2P_ERROR", "one session per connection, with an ID")).await;
         }
-        if !line.get("STYLE").is_some_and(|style| style.eq_ignore_ascii_case("STREAM")) {
-            return self.reply(&refuse("I2P_ERROR", "only STYLE=STREAM")).await;
-        }
+        let style = line.get("STYLE").unwrap_or_default().to_ascii_uppercase();
+        let mode = match style.as_str() {
+            "STREAM" => None,
+            "RAW" | "DATAGRAM" => {
+                if line.get("PORT").is_some() && self.bridge.udp.is_none() {
+                    return self.reply(&refuse("I2P_ERROR", "enable SAM UDP first")).await;
+                }
+                let Ok(mode) = Mode::new(line, style == "RAW", self.extended, self.from) else {
+                    return self.reply(&refuse("I2P_ERROR", "bad datagram options")).await;
+                };
+                Some(mode)
+            }
+            _ => return self.reply(&refuse("I2P_ERROR", "unsupported STYLE")).await,
+        };
         if self.bridge.session(&id).is_some() {
             return self.reply(&refuse("DUPLICATED_ID", "this ID is in use")).await;
         }
@@ -212,11 +308,14 @@ impl Client {
         };
         match opened {
             Ok(endpoint) => {
+                if mode.is_some() {
+                    self.incoming = Some(endpoint.subscribe().await?);
+                }
                 let added = {
                     let mut sessions = self.bridge.sessions.lock().unwrap_or_else(PoisonError::into_inner);
                     let free = !sessions.contains_key(&id);
                     if free {
-                        sessions.insert(id.clone(), Arc::new(endpoint));
+                        sessions.insert(id.clone(), (Arc::new(endpoint), mode));
                     }
                     free
                 };
@@ -253,7 +352,10 @@ impl Client {
 
     /// The session a command names, or a reply that there is none.
     async fn session_of(&mut self, line: &Line) -> Result<Option<Arc<Endpoint>>> {
-        let session = self.bridge.session(line.get("ID").unwrap_or_default());
+        let session = self
+            .bridge
+            .entry(line.get("ID").unwrap_or_default())
+            .and_then(|(ep, m)| m.is_none().then_some(ep));
         if session.is_none() {
             self.reply("STREAM STATUS RESULT=INVALID_ID MESSAGE=\"no such session\"").await?;
         }
@@ -266,7 +368,7 @@ impl Client {
         let silent = is_true(line.get("SILENT"));
         let opening = async {
             let to = self.bridge.find(line.get("DESTINATION").unwrap_or_default()).await?;
-            session.connect(to).await
+            session.connect_ports(to, datagram::ports(line, (0, 0))?).await
         };
         let opened = tokio::time::timeout(CONNECT_TIMEOUT, opening).await.unwrap_or(Err(Error::Timeout));
         drop(session);
@@ -306,7 +408,7 @@ impl Client {
         match stream {
             Ok(stream) => {
                 if !silent {
-                    let peer = stream.peer().to_base64();
+                    let peer = peer_label(&stream, self.extended);
                     self.reply(&peer).await?;
                 }
                 self.pipe(stream).await
@@ -333,12 +435,13 @@ impl Client {
         };
         self.reply("STREAM STATUS RESULT=OK").await?;
         let session = Arc::downgrade(&session);
+        let extended = self.extended;
         let serving = async {
             while let Ok(stream) = accept_weak(&session).await {
                 tokio::spawn(async move {
                     let mut socket = TcpStream::connect(target).await?;
                     if !silent {
-                        let line = format!("{}\n", stream.peer().to_base64());
+                        let line = format!("{}\n", peer_label(&stream, extended));
                         socket.write_all(line.as_bytes()).await?;
                     }
                     let (reader, writer) = socket.into_split();
@@ -399,9 +502,18 @@ async fn pipe(
     Ok(())
 }
 
+fn peer_label(stream: &StreamIo, extended: bool) -> String {
+    let peer = stream.peer().to_base64();
+    let (to, from) = stream.ports();
+    if extended { format!("{peer} FROM_PORT={from} TO_PORT={to}") } else { peer }
+}
+
 impl Bridge {
     /// A session by ID.
     fn session(&self, id: &str) -> Option<Arc<Endpoint>> {
+        self.entry(id).map(|s| s.0)
+    }
+    fn entry(&self, id: &str) -> Option<Session> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned()
     }
 
@@ -433,7 +545,7 @@ fn version(min: Option<&str>, max: Option<&str>) -> Option<&'static str> {
     };
     let min = min.map_or(Some((3, 0)), number)?;
     let max = max.map_or(Some((3, 1)), number)?;
-    [("3.1", (3, 1)), ("3.0", (3, 0))]
+    [("3.2", (3, 2)), ("3.1", (3, 1)), ("3.0", (3, 0))]
         .into_iter()
         .find(|(_, ours)| (min..=max).contains(ours))
         .map(|(name, _)| name)

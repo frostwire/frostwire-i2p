@@ -26,10 +26,14 @@ pub enum Command {
         /// Hears when others can reach it.
         ready: oneshot::Sender<Result<()>>,
     },
+    /// Receive complete non-streaming payloads.
+    Subscribe(ClientId, mpsc::Sender<Vec<u8>>),
+    /// Deliver complete I2CP data.
+    Payload(ClientId, Hash, Vec<u8>, oneshot::Sender<Result<()>>),
     /// Close a local destination.
     Close(ClientId),
     /// Open a stream.
-    Connect(ClientId, Destination, oneshot::Sender<Result<StreamHandle>>),
+    Connect(ClientId, Destination, (u16, u16), oneshot::Sender<Result<StreamHandle>>),
     /// Send data down a stream.
     Write(ClientId, u32, Vec<u8>),
     /// End our side of a stream.
@@ -55,7 +59,9 @@ impl Command {
                 }
             }
             Self::Close(client) => core.close_client(client),
-            Self::Connect(client, to, reply) => core.connect_stream(client, to, reply, now),
+            Self::Subscribe(id, tx) => core.subscribe(id, tx),
+            Self::Payload(id, to, data, reply) => drop(reply.send(core.send_payload(id, to, data, now))),
+            Self::Connect(client, to, ports, reply) => core.connect_ports(client, to, ports, reply, now),
             Self::Write(client, stream, data) => core.write(client, stream, &data, now),
             Self::CloseStream(client, stream) => core.close_stream(client, stream, now),
             Self::Resolve(key, reply) => core.resolve(key, reply, now),
@@ -150,11 +156,26 @@ pub struct Endpoint {
 impl Endpoint {
     /// Opens a stream.
     pub async fn connect(&self, to: Destination) -> Result<StreamIo> {
+        self.connect_ports(to, (0, 0)).await
+    }
+    /// Open a stream specifying the local and remote port.
+    pub async fn connect_ports(&self, to: Destination, ports: (u16, u16)) -> Result<StreamIo> {
         let (reply, answer) = oneshot::channel();
-        let stream = self.handle.call(Command::Connect(self.id, to, reply), answer).await??;
+        let stream = self.handle.call(Command::Connect(self.id, to, ports, reply), answer).await??;
         Ok(StreamIo { handle: self.handle.clone(), stream })
     }
 
+    /// Subscribe once before making the endpoint available to clients.
+    pub async fn subscribe(&self) -> Result<mpsc::Receiver<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel(32);
+        self.handle.0.send(Command::Subscribe(self.id, tx)).await.map_err(|_| Error::Stopped)?;
+        Ok(rx)
+    }
+    /// Send a framed packet to a destination.
+    pub async fn send_payload(&self, to: Hash, data: Vec<u8>) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.call(Command::Payload(self.id, to, data, tx), rx).await?
+    }
     /// Waits for a stream that somebody else opens.
     pub async fn accept(&self) -> Result<StreamIo> {
         let stream = self.incoming.lock().await.recv().await.ok_or(Error::Stopped)?;
@@ -182,6 +203,10 @@ impl StreamIo {
         &self.stream.peer
     }
 
+    /// Local and remote ports.
+    pub const fn ports(&self) -> (u16, u16) {
+        self.stream.ports
+    }
     /// Splits the stream into a side to read and a side to write.
     pub fn split(&mut self) -> (ReadSide<'_>, WriteSide<'_>) {
         let StreamHandle { client, id, incoming, buffered, permits, broken, .. } = &mut self.stream;

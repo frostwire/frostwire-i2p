@@ -1,5 +1,8 @@
 Unreleased
 
+  - SAM handles signed and RAW datagrams over TCP and optional loopback UDP, and
+    supports stream and datagram port headers with HELLO VERSION MAX=3.2.
+
   - Config::transit_limit and transit_budget cap new tunnels and allocate a percentage of
     a bandwidth budget. Status reports the effective cap and dropped traffic.
 

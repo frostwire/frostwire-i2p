@@ -105,6 +105,8 @@ pub struct Config {
     /// Where the SAM bridge listens; nowhere if `None`. Only loopback addresses are accepted: SAM
     /// has no passwords.
     pub sam: Option<SocketAddr>,
+    /// Optional loopback UDP port for SAM datagrams. Requires a SAM TCP listener.
+    pub sam_udp: Option<SocketAddr>,
     /// Whether to ask reseed hosts for routers when too few are known.
     pub reseed: bool,
     /// Where to accept links from other routers, and the public address that leads there, if you
@@ -147,6 +149,7 @@ impl Config {
         Self {
             data_dir: data_dir.into(),
             sam: None,
+            sam_udp: None,
             reseed: true,
             incoming: None,
             listen: true,
@@ -503,8 +506,16 @@ impl Router {
         let (done_sender, done) = std::sync::mpsc::channel();
 
         shared.update(|status| status.state = State::Starting);
+        if config.sam_udp.is_some() && config.sam.is_none() {
+            return Err(Error::Invalid("UDP requires SAM TCP"));
+        }
         let sam = match config.sam {
-            Some(at) => Some(runtime.block_on(crate::sam::listen(at, handle.clone(), &config.data_dir))?),
+            Some(at) => Some(runtime.block_on(crate::sam::listen_udp(
+                at,
+                config.sam_udp,
+                handle.clone(),
+                &config.data_dir,
+            ))?),
             None => None,
         };
         let listener = match config.incoming {

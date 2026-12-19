@@ -43,7 +43,7 @@ Experimental. Nobody has reviewed it for anonymity: do not rely on it where that
 | Streaming, both directions | works | yes |
 | SAM 3.0 and 3.1: `SESSION CREATE` (STREAM), `STREAM CONNECT`, `STREAM ACCEPT`, `NAMING LOOKUP`, `DEST GENERATE` | works | yes, except `DEST GENERATE` |
 | SAM `STREAM FORWARD` | works | yes |
-| SAM datagrams, 3.2 and later | missing | |
+| SAM Datagram1, RAW, optional UDP and 3.2 stream ports | tested over loopback and in-memory tunnels | no |
 | Traffic for others (transit): middle hop, inbound gateway, outbound endpoint, within `Config::share` (64 KiB/s unless set) | tested in both directions with Emissary 0.4.0 in memory | two builds accepted in six hours on 0.1.5, zero transit bytes |
 | Floodfill | missing | |
 | Post-quantum handshakes, encrypted lease sets, ECDSA P-521 and RSA identities | missing | |

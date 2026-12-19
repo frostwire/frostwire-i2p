@@ -196,7 +196,7 @@
 //!
 //! | Command | What it does here |
 //! |---|---|
-//! | `HELLO VERSION` | Agrees on 3.0 or 3.1. |
+//! | `HELLO VERSION` | Agrees on 3.0 through 3.2. Defaults to 3.1 without MAX. |
 //! | `DEST GENERATE` | Makes Ed25519 keys (`SIGNATURE_TYPE=7`, the only type we make). |
 //! | `SESSION CREATE STYLE=STREAM` | Opens a destination, `TRANSIENT` or from private keys. Replies once others can reach it. |
 //! | `STREAM CONNECT` | Connects to a `.b32.i2p` name, a name in `hosts.txt` or a whole destination. |
@@ -208,6 +208,13 @@
 //! `SESSION CREATE` understands `inbound.quantity` and `outbound.quantity` (tunnels each way, 1 to 6, 2
 //! unless given) and `inbound.length` and `outbound.length` (hops, 1 to 4, 3 unless given). The larger
 //! of the two counts for both directions. Other options are ignored.
+//!
+//! With STYLE=DATAGRAM or RAW, use DATAGRAM SEND or RAW SEND with DESTINATION,
+//! SIZE and exactly that many bytes after the newline. The limit is 30 KiB.
+//! DATAGRAM verifies the sender signature but does not prevent replay. RAW has no
+//! sender authentication. Use FROM_PORT and TO_PORT for stream and packet ports.
+//! Set [`Config::sam_udp`] to a fixed loopback address to enable UDP input and
+//! session PORT forwarding. Anyone on that computer can use the bridge.
 //!
 //! ## BitTorrent
 //!
@@ -311,7 +318,7 @@
 //! - It finds no path MTU: SSU2 datagrams are as large as a 1500-byte MTU allows, or as the other
 //!   router publishes.
 //! - It carries traffic for others, but keeps no part of the NetDB for them: it is never a floodfill.
-//! - SAM has streams only: no datagrams, and nothing from version 3.2 on.
+//! - SAM omits TLS, authentication, multisession, Datagram2 and Datagram3.
 //! - There are no encrypted lease sets (the long `.b32.i2p` names), no post-quantum handshakes, and no
 //!   subscriptions to address books.
 //! - Destinations of our own always use Ed25519 signatures.
