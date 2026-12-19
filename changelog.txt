@@ -1,10 +1,4 @@
-Unreleased
-
-  - Legacy I2CP destination lookups now keep active sessions open for both
-    successful and unsuccessful lookups.
-
-  - SAM honors session stream ports and mixed-case PING text. Long-running datagram
-    sessions replace idle peers as the bounded peer table fills.
+0.1.6 2026-12-19
 
   - Added optional loopback I2CP sessions with signed LeaseSet2, host lookups,
     X25519, send admission, queued and fast receive, and session teardown.
@@ -17,15 +11,21 @@ Unreleased
   - Config::transit_limit and transit_budget cap new tunnels and allocate a percentage of
     a bandwidth budget. Status reports the effective cap and dropped traffic.
 
-  - Status and the router example now distinguish transit build responses queued, tunnels
-    that admitted data and local forwarding failures. No peer identifiers are recorded.
-
-  - Added a CPU, peak RSS and verified payload throughput benchmark for inbound gateways
-    with matched bandwidth budgets in scripts/interop/run.sh bench.
-
   - Accept Emissary 0.4.0 short tunnel builds that put a Unix deadline in the duration
     field. The normal ten-minute cap and freshness checks still apply. Added an offline
     payload delivery test with both routers acting as creators and all three transit roles.
+
+  - Status and the router example now distinguish transit build responses queued, tunnels
+    that admitted data and local forwarding failures. No peer identifiers are recorded.
+
+  - SAM honors session stream ports and mixed-case PING text. Long-running datagram
+    sessions replace idle peers as the bounded peer table fills.
+
+  - Legacy I2CP destination lookups now keep active sessions open for both
+    successful and unsuccessful lookups.
+
+  - Added a CPU, peak RSS and verified payload throughput benchmark for inbound gateways
+    with matched bandwidth budgets in scripts/interop/run.sh bench.
 
 0.1.5 2026-12-18
 
