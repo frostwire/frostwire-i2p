@@ -216,6 +216,15 @@
 //! Set [`Config::sam_udp`] to a fixed loopback address to enable UDP input and
 //! session PORT forwarding. Anyone on that computer can use the bridge.
 //!
+//! ## Local proxies
+//!
+//! Set [`Config::http_proxy`] or [`Config::socks_proxy`] to a loopback socket address.
+//! Both default to off. Each listener shares one transient identity across connections.
+//! HTTP accepts absolute HTTP GET and HEAD requests, rebuilding the headers with only
+//! Host and Connection, and CONNECT tunnels. SOCKS5 supports unauthenticated CONNECT
+//! with a domain name (use socks5h). Only .i2p names resolve. There is no outproxy or
+//! system DNS fallback. Local programs can use the listeners without authentication.
+//!
 //! ## BitTorrent
 //!
 //! libtorrent brings its own SAM client: set `i2p_hostname` and `i2p_port` to

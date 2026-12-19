@@ -1,5 +1,7 @@
 Unreleased
 
+  - Optional HTTP and SOCKS5 proxies on loopback resolve only .i2p names.
+
   - SAM handles signed and RAW datagrams over TCP and optional loopback UDP, and
     supports stream and datagram port headers with HELLO VERSION MAX=3.2.
 

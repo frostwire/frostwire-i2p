@@ -22,11 +22,12 @@ use i2p::{Config, Router, State};
 
 /// A bridge on a network in memory whose clock runs fast.
 struct Bridge {
+    handle: Handle,
     at: SocketAddr,
     dir: PathBuf,
     stop: Arc<AtomicBool>,
     driver: Option<std::thread::JoinHandle<()>>,
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl Bridge {
@@ -40,7 +41,8 @@ impl Bridge {
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (commands, mut receiver) = tokio::sync::mpsc::channel(1024);
         let at = "127.0.0.1:0".parse().unwrap();
-        let at = runtime.block_on(sam::listen_udp(at, udp, Handle::new(commands), &dir)).unwrap();
+        let handle = Handle::new(commands);
+        let at = runtime.block_on(sam::listen_udp(at, udp, handle.clone(), &dir)).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let driver = std::thread::spawn(move || {
@@ -55,7 +57,7 @@ impl Bridge {
                 std::thread::sleep(Duration::from_micros(500));
             }
         });
-        Self { at, dir, stop, driver: Some(driver), _runtime: runtime }
+        Self { handle, at, dir, stop, driver: Some(driver), runtime }
     }
 
     fn client(&self) -> Client {
@@ -347,4 +349,63 @@ fn test_udp_forwarding_headers_and_binary_body() {
     let mut bytes = [0; 1024];
     let n = client.recv(&mut bytes).unwrap();
     assert!(bytes[..n].ends_with(b" FROM_PORT=123 TO_PORT=456\nHi!"));
+}
+
+#[test]
+fn test_proxies_exchange_data_with_a_sam_destination() {
+    let bridge = Bridge::new("proxies");
+    let (_server, address) = bridge.session("server");
+    std::fs::write(bridge.dir.join("hosts.txt"), format!("site.i2p={address}\n")).unwrap();
+    for mode in 0..3 {
+        let at = bridge
+            .runtime
+            .block_on(sam::proxy::listen(
+                "127.0.0.1:0".parse().unwrap(),
+                bridge.handle.clone(),
+                &bridge.dir,
+                mode == 2,
+            ))
+            .unwrap();
+        let mut accept = bridge.raw();
+        accept.ask("HELLO VERSION MAX=3.2");
+        assert_eq!(accept.ask("STREAM ACCEPT ID=server"), "STREAM STATUS RESULT=OK");
+        let mut socket = TcpStream::connect(at).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        if mode == 0 {
+            socket.write_all(b"GET http://site.i2p/page HTTP/1.1\r\nCookie: local\r\n\r\n").unwrap();
+        } else if mode == 1 {
+            socket.write_all(b"CONNECT site.i2p:80 HTTP/1.1\r\n\r\n").unwrap();
+            let mut reply = [0; 39];
+            socket.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        } else {
+            socket.write_all(b"\x05\x01\0\x05\x01\0\x03\x08site.i2p\0P").unwrap();
+            let mut reply = [0; 12];
+            socket.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply[..4], &[5, 0, 5, 0]);
+        }
+        assert!(accept.line().ends_with("FROM_PORT=0 TO_PORT=80"));
+        if mode != 0 {
+            socket.write_all(b"hello").unwrap();
+            socket.shutdown(Shutdown::Write).unwrap();
+        }
+        let request = accept.rest();
+        if mode == 0 {
+            assert_eq!(request, b"GET /page HTTP/1.0\r\nHost: site.i2p\r\nConnection: close\r\n\r\n");
+        } else {
+            assert_eq!(request, b"hello");
+        }
+        accept.0.get_mut().write_all(b"answer").unwrap();
+        accept.finish();
+        let mut answer = [0; 6];
+        socket.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"answer");
+    }
+}
+
+#[test]
+fn test_proxy_rejects_non_i2p_targets() {
+    for name in ["127.0.0.1", "example.com", "a@site.i2p", "site.i2p.example", "[::1]", "bad..i2p"] {
+        assert!(sam::proxy::http(&format!("CONNECT {name}:443 HTTP/1.1\r\n\r\n")).is_err());
+    }
 }

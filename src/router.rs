@@ -107,6 +107,10 @@ pub struct Config {
     pub sam: Option<SocketAddr>,
     /// Optional loopback UDP port for SAM datagrams. Requires a SAM TCP listener.
     pub sam_udp: Option<SocketAddr>,
+    /// Optional HTTP proxy on loopback, for I2P destinations only.
+    pub http_proxy: Option<SocketAddr>,
+    /// Optional SOCKS5 proxy on loopback, for I2P destinations only.
+    pub socks_proxy: Option<SocketAddr>,
     /// Whether to ask reseed hosts for routers when too few are known.
     pub reseed: bool,
     /// Where to accept links from other routers, and the public address that leads there, if you
@@ -150,6 +154,8 @@ impl Config {
             data_dir: data_dir.into(),
             sam: None,
             sam_udp: None,
+            http_proxy: None,
+            socks_proxy: None,
             reseed: true,
             incoming: None,
             listen: true,
@@ -454,6 +460,7 @@ pub struct Router {
     done: std::sync::mpsc::Receiver<()>,
     /// Where the SAM bridge listens.
     sam: Option<SocketAddr>,
+    proxies: (Option<SocketAddr>, Option<SocketAddr>),
 }
 
 impl Router {
@@ -518,6 +525,13 @@ impl Router {
             ))?),
             None => None,
         };
+        let proxy = |addr: Option<SocketAddr>, socks| {
+            addr.map(|at| {
+                runtime.block_on(crate::sam::proxy::listen(at, handle.clone(), &config.data_dir, socks))
+            })
+            .transpose()
+        };
+        let proxies = (proxy(config.http_proxy, false)?, proxy(config.socks_proxy, true)?);
         let listener = match config.incoming {
             Some((listen, _)) => Some(runtime.block_on(TcpListener::bind(listen))?),
             None => None,
@@ -534,7 +548,7 @@ impl Router {
             }
             drop(done_sender);
         });
-        Ok(Self { runtime: Some(runtime), handle, shared, done, sam })
+        Ok(Self { runtime: Some(runtime), handle, shared, done, sam, proxies })
     }
 
     /// What the router is doing: a snapshot, taken without waiting for the network.
@@ -582,6 +596,21 @@ impl Router {
     /// ```
     pub const fn sam_address(&self) -> Option<SocketAddr> {
         self.sam
+    }
+
+    /// Bound HTTP and SOCKS5 addresses, respectively.
+    /// ```
+    /// # use i2p::{Config,Router};
+    /// # let dir=std::env::temp_dir().join(format!("proxy-doc-{}",std::process::id()));
+    /// let mut config=Config::new(&dir).reseed(false).listen(false);
+    /// config.http_proxy=Some("127.0.0.1:0".parse().unwrap());
+    /// let router=Router::start(config).unwrap();
+    /// assert!(router.proxy_addresses().0.is_some());
+    /// router.stop();
+    /// # std::fs::remove_dir_all(dir).unwrap();
+    /// ```
+    pub const fn proxy_addresses(&self) -> (Option<SocketAddr>, Option<SocketAddr>) {
+        self.proxies
     }
 
     /// Stops the router: closes streams and links, saves the NetDB, and ends all its threads.

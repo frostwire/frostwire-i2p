@@ -7,6 +7,7 @@
 
 pub mod datagram;
 mod line;
+pub mod proxy;
 use datagram::Mode;
 type Session = (Arc<Endpoint>, Option<Mode>);
 

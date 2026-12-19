@@ -10,5 +10,6 @@ fuzz_target!(|data: &[u8]| {
     let _ = i2p::sam::datagram::verify(data);
     if let Ok(text) = std::str::from_utf8(data) {
         drop(i2p::sam::Line::parse(text));
+        drop(i2p::sam::proxy::http(text));
     }
 });
