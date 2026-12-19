@@ -1,5 +1,8 @@
 Unreleased
 
+  - Status and the router example now distinguish transit build responses queued, tunnels
+    that admitted data and local forwarding failures. No peer identifiers are recorded.
+
   - Accept Emissary 0.4.0 short tunnel builds that put a Unix deadline in the duration
     field. The normal ten-minute cap and freshness checks still apply. Added an offline
     payload delivery test with both routers acting as creators and all three transit roles.

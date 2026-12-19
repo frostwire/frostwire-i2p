@@ -159,7 +159,8 @@ impl Net {
             for action in self.cores[core].1.take_actions() {
                 match action {
                     Action::Dial(info) => self.dialing.push((now + 100, core, info.hash())),
-                    Action::Send(to, message) => {
+                    Action::Send(to, message, traffic) => {
+                        self.cores[core].1.transport_result(traffic, true);
                         assert!(self.links.contains(&(core, to)), "sent over a closed link");
                         self.send(us, to, &message);
                     }

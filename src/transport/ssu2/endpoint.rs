@@ -450,11 +450,9 @@ impl Endpoint {
             && self.issued.remove(&at).is_some()
     }
 
-    /// Queues a message for a session.
-    pub fn send(&mut self, id: u64, message: &Message, now: u64) {
-        if let Some(open) = self.open.get_mut(&id) {
-            open.session.send(message, now);
-        }
+    /// Returns whether an open session queued the message.
+    pub fn send(&mut self, id: u64, message: &Message, now: u64) -> bool {
+        self.open.get_mut(&id).is_some_and(|open| open.session.send(message, now))
     }
 
     /// Queues a block that must arrive, for the peer test and relay machinery.

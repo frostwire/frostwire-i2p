@@ -294,11 +294,11 @@ impl Session {
         self.ack_due = Some(now);
     }
 
-    /// Queues a message. A message beyond the queue's room is dropped.
-    pub fn send(&mut self, message: &Message, now: u64) {
+    /// Returns whether the message fit in the send queue.
+    pub fn send(&mut self, message: &Message, now: u64) -> bool {
         let short = message.to_short();
         if self.queued.saturating_add(short.len()) > MAX_QUEUED || short.len() > MAX_MESSAGE {
-            return;
+            return false;
         }
         let id = message.id;
         // Room for the block headers, the acknowledgement and small blocks.
@@ -316,7 +316,7 @@ impl Session {
             let parts: Vec<&[u8]> = rest.chunks(follow_data).collect();
             let count = parts.len();
             if count >= MAX_FRAGMENTS {
-                return;
+                return false;
             }
             for (number, part) in (1u8..).zip(parts) {
                 let last = usize::from(number) == count;
@@ -328,6 +328,7 @@ impl Session {
         self.queued = self.queued.saturating_add(fragments.iter().map(|f| f.block.size()).sum::<usize>());
         let expires = message.expires.max(now.saturating_add(1000));
         self.outgoing.push_back(Outgoing { id, fragments, expires });
+        true
     }
 
     /// Queues a block that must arrive, such as a relay or peer test block. One too big for a

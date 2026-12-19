@@ -244,7 +244,11 @@
 //! that address. Turn off [`Config::listen`] to keep both transports outbound-only.
 //!
 //! [`Status::public_address`] says where others dial, [`Status::transit_tunnels`] and
-//! [`Status::transit_bytes`] what the router carries. Tunnels last ten minutes, and those that run
+//! [`Status::transit_bytes`] show current tunnels and the bytes charged before forwarding.
+//! [`Status::transit_builds_queued`] counts build responses admitted by a transport,
+//! [`Status::transit_tunnels_used`] counts tunnels that admitted data at least once and
+//! [`Status::transit_forward_failures`] counts local send failures before queue admission.
+//! These local counters cannot confirm delivery at the next router. Tunnels last ten minutes, and those that run
 //! through a router break when it stops. [`Router::stop_gracefully`] lets them end first:
 //!
 //! ```

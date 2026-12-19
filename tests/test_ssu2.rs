@@ -745,12 +745,11 @@ fn test_more_messages_than_are_remembered_still_arrive_once() {
 fn test_the_queue_has_limits() {
     let mut link = Link::new();
     // Too big for any message.
-    link.alice.send(&data(70_000, 1), link.now);
+    assert!(!link.alice.send(&data(70_000, 1), link.now));
     assert_eq!(link.alice.backlog(), 0);
     // 512 KiB waits at most; the rest is dropped as a congested link would.
-    for i in 0..30 {
-        link.alice.send(&data(40_000, i), link.now);
-    }
+    let queued = (0..30).filter(|&i| link.alice.send(&data(40_000, i), link.now)).count();
+    assert_eq!(link.alice.backlog(), queued);
     assert!(link.alice.backlog() < 30 && link.alice.backlog() >= 12, "{}", link.alice.backlog());
 }
 

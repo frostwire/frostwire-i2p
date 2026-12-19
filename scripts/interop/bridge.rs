@@ -50,12 +50,13 @@ async fn emissary_builds_through_frostwire() {
         let c = &mut net.cores[i].1;
         c.receive(from, decode(msg), now);
         let mut sent = c.take_actions().into_iter().filter_map(|a| match a {
-            Action::Send(dest, msg) if dest == to => Some(msg),
+            Action::Send(dest, msg, traffic) if dest == to => Some((msg, traffic)),
             _ => None,
         });
         let out = sent.next().unwrap_or_else(|| panic!("hop {i} failed: {:?}", c.counters().transit));
         assert!(sent.next().is_none());
-        encode(out)
+        c.transport_result(out.1, true);
+        encode(out.0)
     };
     let (_tx, rx) = channel(8);
     let params = TunnelPoolBuildParameters::new(Default::default());
@@ -105,6 +106,7 @@ async fn emissary_builds_through_frostwire() {
     for (_, c) in net.cores {
         let stats = c.counters().transit;
         assert_eq!(stats.accepted, 1);
+        assert_eq!((stats.builds_queued, stats.active_total, stats.forward_failures), (1, 1, 0));
         assert!(stats.bytes > 0);
     }
 }

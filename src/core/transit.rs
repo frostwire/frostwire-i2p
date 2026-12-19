@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{Core, MAX_LINKS, Via};
+use super::{Core, MAX_LINKS, Traffic, Via};
 use crate::data::Hash;
 use crate::garlic::{Clove, seal_tagged};
 use crate::i2np::{Body, Message, ShortRecord, TUNNEL_DATA_LEN};
@@ -76,7 +76,13 @@ pub struct TransitStats {
     pub accepted: u64,
     /// Builds we refused since the start.
     pub refused: u64,
-    /// Bytes of others' traffic we passed on.
+    /// Build responses admitted to a transport queue, including refusals.
+    pub builds_queued: u64,
+    /// Tunnels on which at least one data cell was admitted.
+    pub active_total: u64,
+    /// Transit messages lost before or at transport queue admission.
+    pub forward_failures: u64,
+    /// Estimated wire bytes charged against our share before forwarding.
     pub bytes: u64,
     /// Cells dropped because the share was used up, or because they came again.
     pub dropped: u64,
@@ -86,6 +92,7 @@ pub struct TransitStats {
 struct Participant {
     /// Our place in it.
     role: Role,
+    saw_data: bool,
     /// The router that sent us the build, and so the only one that may send cells; none for a
     /// gateway, which takes messages from anyone.
     previous: Option<Hash>,
@@ -123,7 +130,7 @@ pub(super) struct Transit {
     /// The second in which requests were last counted, how many came in it, and from whom.
     requests: (u64, u32, HashMap<Hash, u32>),
     /// Messages for routers whose router info is being looked up: router, message, deadline.
-    parked: VecDeque<(Hash, Message, u64)>,
+    parked: VecDeque<(Hash, Message, u64, Traffic)>,
     /// Totals.
     stats: TransitStats,
 }
@@ -246,6 +253,7 @@ impl Core {
             let lifetime = u64::from(request.lifetime.min(LIFETIME)) * 1000;
             let participant = Participant {
                 role: request.role,
+                saw_data: false,
                 previous: if request.role == Role::Gateway { None } else { self.sender },
                 next_router: request.next_router,
                 next_tunnel: request.next_tunnel,
@@ -300,25 +308,42 @@ impl Core {
         } else {
             Message { id: request.next_message, ..self.message(Body::ShortBuild(records)) }
         };
-        self.send_for_others(next, message, accepted);
+        self.send_for_others(next, message, accepted, Traffic::Build);
+    }
+
+    /// Records local queue admission only. A remote delivery requires separate evidence.
+    pub fn transport_result(&mut self, traffic: Traffic, queued: bool) {
+        match (traffic, queued) {
+            (Traffic::Build, true) => self.transit.stats.builds_queued += 1,
+            (Traffic::Build | Traffic::Data, false) => self.transit.stats.forward_failures += 1,
+            _ => {}
+        }
+    }
+
+    fn forward(&mut self, router: Hash, message: Message, traffic: Traffic) {
+        if !self.deliver(router, message, traffic) {
+            self.transport_result(traffic, false);
+        }
     }
 
     /// Sends a message for somebody else's tunnel. A router we know nothing of is looked up first
     /// if `look_up`; the message waits for it a little.
-    fn send_for_others(&mut self, router: Hash, message: Message, look_up: bool) {
+    fn send_for_others(&mut self, router: Hash, message: Message, look_up: bool, traffic: Traffic) {
         if router == self.us() || !self.may_link_for_others(&router) {
+            self.transport_result(traffic, false);
             return;
         }
         if self.links.contains_key(&router) || self.netdb.get(&router).is_some() {
-            self.send_unchosen(router, message);
+            self.forward(router, message, traffic);
             return;
         }
         let looking: HashSet<Hash> = self.transit.parked.iter().map(|(router, ..)| *router).collect();
         let may_look = looking.contains(&router) || looking.len() < MAX_LOOKUPS;
         if !look_up || !may_look || self.transit.parked.len() >= MAX_PARKED {
+            self.transport_result(traffic, false);
             return;
         }
-        self.transit.parked.push_back((router, message, self.now + PARK_FOR));
+        self.transit.parked.push_back((router, message, self.now + PARK_FOR, traffic));
         self.want_router(router);
     }
 
@@ -337,11 +362,14 @@ impl Core {
             return true;
         }
         let Some(participant) = self.transit.tunnels.get_mut(&id) else { return true };
+        if !std::mem::replace(&mut participant.saw_data, true) {
+            self.transit.stats.active_total += 1;
+        }
         participant.layer.encrypt(&mut cell);
         let (next, tunnel) = (participant.next_router, participant.next_tunnel);
         if participant.role == Role::Participant {
             let message = self.message(Body::TunnelData { tunnel, data: Box::new(cell) });
-            self.send_for_others(next, message, false);
+            self.send_for_others(next, message, false, Traffic::Data);
             return true;
         }
         // The endpoint of an outbound tunnel: the creator took all layers off in advance.
@@ -360,13 +388,13 @@ impl Core {
                 }
                 Delivery::Tunnel(gateway, tunnel) => {
                     let message = self.message(Body::TunnelGateway { tunnel, inner: raw });
-                    self.send_for_others(gateway, message, true);
+                    self.send_for_others(gateway, message, true, Traffic::Data);
                 }
                 Delivery::Router(router) => {
                     if let Ok(message) = Message::opaque_from_standard(&raw)
                         && message.expires > now
                     {
-                        self.send_for_others(router, message, true);
+                        self.send_for_others(router, message, true, Traffic::Data);
                     }
                 }
                 // Nothing in an outbound tunnel is for the endpoint itself.
@@ -402,13 +430,16 @@ impl Core {
         if !self.transit.spend(cost, self.now) {
             return;
         }
-        let Some(participant) = self.transit.tunnels.get(&id) else { return };
+        let Some(participant) = self.transit.tunnels.get_mut(&id) else { return };
+        if !std::mem::replace(&mut participant.saw_data, true) {
+            self.transit.stats.active_total += 1;
+        }
         for cell in &mut cells {
             participant.layer.encrypt(cell);
         }
         for cell in cells {
             let message = self.message(Body::TunnelData { tunnel, data: Box::new(cell) });
-            self.send_for_others(next, message, false);
+            self.send_for_others(next, message, false, Traffic::Data);
         }
     }
 
@@ -418,11 +449,13 @@ impl Core {
         self.transit.tunnels.retain(|_, participant| participant.expires > now);
         self.transit.seen.retain(|_, until| *until > now);
         let parked = std::mem::take(&mut self.transit.parked);
-        for (router, message, until) in parked {
-            if self.netdb.get(&router).is_some() {
-                self.send_unchosen(router, message);
-            } else if until > now {
-                self.transit.parked.push_back((router, message, until));
+        for (router, message, until, traffic) in parked {
+            if until <= now {
+                self.transport_result(traffic, false);
+            } else if self.netdb.get(&router).is_some() {
+                self.forward(router, message, traffic);
+            } else {
+                self.transit.parked.push_back((router, message, until, traffic));
             }
         }
     }

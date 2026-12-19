@@ -84,7 +84,10 @@ impl Lone {
             for action in self.core.take_actions() {
                 match action {
                     Action::Dial(info) => self.core.link_up(info.hash(), self.now),
-                    Action::Send(router, message) => sent.push((router, message)),
+                    Action::Send(router, message, traffic) => {
+                        self.core.transport_result(traffic, true);
+                        sent.push((router, message));
+                    }
                     Action::Close(_) => {}
                 }
             }
@@ -209,6 +212,9 @@ fn test_an_inbound_gateway_cuts_messages_into_cells_for_the_next_hop() {
     let gateway = Message::new(lone.now + 60_000, Body::TunnelGateway { tunnel, inner: inner.clone() });
     let cells = lone.send(gateway, next.router);
     assert_eq!(cells.len(), 4, "3000 bytes take four cells");
+    assert_eq!(lone.transit().active_total, 1);
+    assert_eq!(lone.transit().builds_queued, 1);
+    assert_eq!(lone.transit().forward_failures, 0);
     let mut assembler = Assembler::default();
     let mut whole = Vec::new();
     for message in cells {
@@ -352,6 +358,9 @@ fn test_a_next_hop_that_nobody_knows_is_looked_up_first() {
     lone.now += 20_000;
     lone.core.tick(lone.now);
     assert!(lone.collect(ghost.router).is_empty());
+    assert_eq!(lone.transit().builds_queued, 1);
+    assert_eq!(lone.transit().forward_failures, 1);
+    assert_eq!(lone.transit().active_total, 0);
 }
 
 #[test]
@@ -445,4 +454,40 @@ fn test_an_endpoint_takes_what_its_tunnel_brings_for_its_own_router() {
     let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new(packed[0]) });
     let sent = lone.send(data, next.router);
     assert!(matches!(sent[..], [Message { body: Body::TunnelData { .. }, .. }]), "{sent:?}");
+}
+
+#[test]
+fn test_build_failures_do_not_count_as_transport_admission() {
+    use i2p::core::Traffic;
+    let mut lone = Lone::new(64);
+    for (index, dial_ok) in [(1, false), (2, true)] {
+        let to = lone.others[index];
+        let direction = Direction::Outbound { reply_gateway: to, reply_tunnel: 77 };
+        let build = lone.build(&[lone.hop()], direction);
+        let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records));
+        lone.core.receive(lone.others[0], message, lone.now);
+        assert!(
+            lone.core.take_actions().iter().any(|a| matches!(a, Action::Dial(info) if info.hash() == to))
+        );
+        if dial_ok {
+            lone.core.link_up(to, lone.now);
+            let actions = lone.core.take_actions();
+            let traffic = actions
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::Send(dest, _, traffic) if dest == to => Some(traffic),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(traffic, Traffic::Build);
+            lone.core.transport_result(traffic, false);
+        } else {
+            lone.core.link_down(to, lone.now);
+        }
+    }
+    lone.core.transport_result(Traffic::Own, false);
+    assert_eq!(lone.transit().accepted, 2);
+    assert_eq!(lone.transit().forward_failures, 2);
+    assert_eq!(lone.transit().builds_queued, 0);
+    assert_eq!(lone.transit().active_total, 0);
 }

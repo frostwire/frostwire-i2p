@@ -338,7 +338,13 @@ pub struct Status {
     pub transit_accepted: u64,
     /// Those that it refused: too busy, or not ready.
     pub transit_refused: u64,
-    /// Bytes of other routers' traffic passed on since the start.
+    /// Transit build responses queued locally, including refusals. No remote acknowledgement is implied.
+    pub transit_builds_queued: u64,
+    /// Distinct transit tunnels that admitted data since startup, including expired tunnels.
+    pub transit_tunnels_used: u64,
+    /// Transit sends lost during routing, lookup, dialing or transport queue admission.
+    pub transit_forward_failures: u64,
+    /// Estimated bytes charged to the transit share before forwarding.
     pub transit_bytes: u64,
     /// Routers in the NetDB.
     pub known_routers: usize,
@@ -983,16 +989,16 @@ impl Driver {
         for action in self.core.take_actions() {
             match action {
                 Action::Dial(info) => self.dial(&info, events),
-                Action::Send(router, message) => match self.links.get(&router).map(|link| &link.way) {
-                    // A full queue drops the message, as any congested network would.
-                    Some(Way::Tcp { queue: Some(queue), .. }) => drop(queue.try_send(message)),
-                    Some(Way::Udp { id, up: true }) => {
-                        if let Some(udp) = &mut self.udp {
-                            udp.endpoint.send(*id, &message, now_ms());
+                Action::Send(router, message, traffic) => {
+                    let queued = match self.links.get(&router).map(|link| &link.way) {
+                        Some(Way::Tcp { queue: Some(queue), .. }) => queue.try_send(message).is_ok(),
+                        Some(Way::Udp { id, up: true }) => {
+                            self.udp.as_mut().is_some_and(|udp| udp.endpoint.send(*id, &message, now_ms()))
                         }
-                    }
-                    _ => {}
-                },
+                        _ => false,
+                    };
+                    self.core.transport_result(traffic, queued);
+                }
                 Action::Close(router) => {
                     if let Some(link) = self.links.remove(&router) {
                         self.end(link);
@@ -1444,6 +1450,9 @@ impl Driver {
             status.transit_accepted = counters.transit.accepted;
             status.transit_refused = counters.transit.refused;
             status.transit_bytes = counters.transit.bytes;
+            status.transit_builds_queued = counters.transit.builds_queued;
+            status.transit_tunnels_used = counters.transit.active_total;
+            status.transit_forward_failures = counters.transit.forward_failures;
             status.known_routers = counters.routers;
             status.floodfills = counters.floodfills;
             status.inbound_tunnels = counters.tunnels.inbound;

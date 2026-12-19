@@ -49,13 +49,24 @@ const PUBLISH_EVERY: u64 = 30 * 60_000;
 /// Coalesce changes to addresses and relay tags rather than flooding every change.
 const PUBLISH_CHANGED: u64 = 60_000;
 
+/// What a transport queue admission contributes to the transit counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Traffic {
+    /// A message of this router.
+    Own,
+    /// A forwarded short build, including the response at our hop.
+    Build,
+    /// Data carried on behalf of another router.
+    Data,
+}
+
 /// What the driver must do.
 #[derive(Debug)]
 pub enum Action {
     /// Open a link.
     Dial(RouterInfo),
     /// Send a message over an open link.
-    Send(Hash, Message),
+    Send(Hash, Message, Traffic),
     /// Close a link.
     Close(Hash),
 }
@@ -96,7 +107,7 @@ struct Link {
     /// When it last carried something, in milliseconds.
     used: u64,
     /// Messages for when it opens.
-    waiting: VecDeque<Message>,
+    waiting: VecDeque<(Message, Traffic)>,
 }
 
 /// Counters for the status.
@@ -241,7 +252,8 @@ impl Core {
         link.up = true;
         link.used = now;
         let waiting = std::mem::take(&mut link.waiting);
-        self.actions.extend(waiting.into_iter().map(|message| Action::Send(router, message)));
+        self.actions
+            .extend(waiting.into_iter().map(|(message, traffic)| Action::Send(router, message, traffic)));
         self.fill_pools();
     }
 
@@ -276,6 +288,9 @@ impl Core {
     pub fn link_down(&mut self, router: Hash, now: u64) {
         self.now = now;
         if let Some(link) = self.links.remove(&router) {
+            for (_, traffic) in link.waiting {
+                self.transport_result(traffic, false);
+            }
             if !link.up {
                 self.netdb.failed(&router, now);
             }
@@ -306,26 +321,23 @@ impl Core {
 
     /// Sends a message to a router, opening a link first if need be.
     fn send(&mut self, router: Hash, message: Message) -> bool {
-        self.deliver(router, message, true)
+        self.deliver(router, message, Traffic::Own)
     }
 
-    /// Sends a message for somebody else to a router that they chose.
-    fn send_unchosen(&mut self, router: Hash, message: Message) -> bool {
-        self.deliver(router, message, false)
-    }
-
-    /// Sends a message, opening a link first if need be; `chosen` as in [`Self::open_link`].
-    fn deliver(&mut self, router: Hash, message: Message, chosen: bool) -> bool {
-        if !self.open_link(router, chosen) {
+    /// Only our own traffic may choose links for our own tunnels.
+    fn deliver(&mut self, router: Hash, message: Message, traffic: Traffic) -> bool {
+        if !self.open_link(router, traffic == Traffic::Own) {
             return false;
         }
         let now = self.now;
         let Some(link) = self.links.get_mut(&router) else { return false };
         link.used = now;
         if link.up {
-            self.actions.push(Action::Send(router, message));
+            self.actions.push(Action::Send(router, message, traffic));
         } else if link.waiting.len() < MAX_WAITING {
-            link.waiting.push_back(message);
+            link.waiting.push_back((message, traffic));
+        } else if traffic != Traffic::Own {
+            return false;
         }
         true
     }
