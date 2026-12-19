@@ -1,5 +1,8 @@
 Unreleased
 
+  - Legacy I2CP destination lookups now keep active sessions open for both
+    successful and unsuccessful lookups.
+
   - SAM honors session stream ports and mixed-case PING text. Long-running datagram
     sessions replace idle peers as the bounded peer table fills.
 

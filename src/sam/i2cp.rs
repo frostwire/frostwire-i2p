@@ -102,6 +102,15 @@ async fn deliver(tx: &mut OwnedWriteHalf, id: u32, packet: &[u8]) -> Result<()> 
     body.put(packet);
     write(tx, 31, &body).await
 }
+async fn dest_lookup(bridge: &Bridge, tx: &mut OwnedWriteHalf, data: &[u8]) -> Result<()> {
+    let hash = Hash(data.try_into().map_err(|_| Error::Invalid("destination hash length"))?);
+    if let Ok(Ok(dest)) = timeout(WAIT, bridge.handle.resolve(hash)).await {
+        write(tx, 35, dest.as_bytes()).await
+    } else {
+        write(tx, 35, &hash.0).await
+    }
+}
+
 async fn lookup(bridge: &Bridge, tx: &mut OwnedWriteHalf, data: &[u8]) -> Result<()> {
     let mut r = Reader::new(data);
     let mut body = r.bytes(6)?.to_vec();
@@ -195,6 +204,10 @@ async fn session(
                 }
             }
         };
+        if kind == 34 {
+            dest_lookup(bridge, tx, &body).await?;
+            continue;
+        }
         if kind == 38 {
             lookup(bridge, tx, &body).await?;
             continue;
@@ -253,14 +266,7 @@ async fn serve(bridge: &Bridge, socket: TcpStream) -> Result<()> {
                 dated = true;
             }
             8 => write(&mut tx, 23, &[0; 64]).await?,
-            34 => {
-                let hash = Hash(Reader::new(&data).array()?);
-                if let Ok(Ok(dest)) = timeout(WAIT, bridge.handle.resolve(hash)).await {
-                    write(&mut tx, 35, dest.as_bytes()).await?;
-                } else {
-                    write(&mut tx, 35, &hash.0).await?;
-                }
-            }
+            34 => dest_lookup(bridge, &mut tx, &data).await?,
             38 => lookup(bridge, &mut tx, &data).await?,
             1 if dated => {
                 let Ok((owner, options)) = config(&data, now_ms()) else {

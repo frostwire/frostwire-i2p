@@ -510,6 +510,11 @@ fn i2cp_delivery(fast: bool) {
     wrong[n - 10] ^= 1;
     assert!(sam::i2cp::keys(&wrong[3..], now).is_err());
     i2cp_write(&mut socket, 41, &answer);
+    // A legacy lookup has no session ID, even on an established socket.
+    i2cp_write(&mut socket, 34, &dest.hash().0);
+    assert_eq!(i2cp_read(&mut socket, 35), dest.as_bytes());
+    i2cp_write(&mut socket, 34, &[0; 32]);
+    assert_eq!(i2cp_read(&mut socket, 35), [0; 32]);
     i2cp_write(&mut socket, 8, &[]);
     assert_eq!(i2cp_read(&mut socket, 23).len(), 64);
     let mut payload = i2p::streaming::wrap(b"hello", 0, 0).unwrap();
@@ -580,6 +585,11 @@ fn test_i2cp_lookups_and_connection_limits() {
     assert_eq!(i2cp_read(&mut socket, 35), [0; 32]);
     i2cp_write(&mut socket, 30, &[]);
     assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+    for invalid in [&[0; 31][..], &[0; 33][..]] {
+        let mut s = i2cp_open(at);
+        i2cp_write(&mut s, 34, invalid);
+        assert_eq!(s.read(&mut [0; 1]).unwrap(), 0);
+    }
     for bytes in [&[1u8][..], &[42, 0, 2, 0, 0], &[42, 0, 0, 0, 0, 254]] {
         let mut s = TcpStream::connect(at).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();

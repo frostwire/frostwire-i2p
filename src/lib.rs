@@ -221,7 +221,8 @@
 //! Set [`Config::i2cp`] to a loopback address and read [`Router::i2cp_address`] after startup.
 //! One destination per socket. The client signs its SessionConfig and LeaseSet2 and
 //! supplies one X25519 decryption key. The signing secret stays with the client.
-//! The bridge handles date negotiation, basic host and hash lookups, tunnel renewal,
+//! Host and legacy destination hash lookups work before and during a session.
+//! The bridge handles date negotiation, tunnel renewal,
 //! 32 KiB payloads, fast and queued receive, local send acknowledgement and teardown.
 //! It does not implement legacy lease sets, multisession, encrypted lease sets,
 //! delivery receipts, TLS or user authentication. Only enable it on a trusted host.
