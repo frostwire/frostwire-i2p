@@ -21,10 +21,21 @@ path = "../.."
 # Upstream unit tests need rand::rng().
 [dev-dependencies.rand]
 version = "0.10"
+[profile.interop]
+inherits = "release"
+lto = false
+debug = false
 TOML
 printf '\n#[cfg(test)]\nmod frostwire_interop;\n' >>src/tunnel/tests/mod.rs
 cp "$root/scripts/interop/bridge.rs" src/tunnel/tests/frostwire_interop.rs
 mkdir -p src/tunnel/tests/frostwire_interop/common
 cp "$root"/tests/common/*.rs src/tunnel/tests/frostwire_interop/common/
 export CARGO_PROFILE_TEST_DEBUG=0
-cargo test --lib frostwire_interop -- --nocapture
+if [[ ${1:-} == bench ]]; then
+  # Match the benchmark's 1,000,000 KiB/s budget in the private test fixture.
+  sed -i.bak '/SubsystemManager::<MockRuntime>::new(/,/^        );/s/Default::default(),/crate::config::BandwidthConfig { bandwidth: 1024000000, share_ratio: 1.0 },/' src/tunnel/tests/mod.rs
+  cargo test --profile interop --lib --no-run --message-format=json >artifacts.json
+  python3 "$root/scripts/interop/bench.py"
+else
+  cargo test --lib frostwire_interop -- --nocapture
+fi

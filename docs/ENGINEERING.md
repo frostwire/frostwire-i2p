@@ -37,3 +37,21 @@ the other implementation. A delivery status message travels through the middle h
 outbound endpoint and inbound gateway. Each creator checks the build replies and
 the full recovered I2NP frame. The harness supplies links and a reply path, so it
 does not verify transport negotiation, public reachability or live participation.
+
+## Inbound gateway microbenchmark
+
+Run `scripts/interop/run.sh bench` on macOS or Linux with Python 3.9+. Five fresh
+processes per implementation alternate order. Each process initializes both fixtures,
+uses a 1,000,000 KiB/s transit budget for both, warms up 256 times and verifies
+50,000 distinct 768-byte payloads. The timer covers in-memory I2NP framing, forwarding,
+decryption and verification. CPU seconds (user plus system) and peak RSS cover the
+whole process, including setup and both fixtures. Emissary uses its asynchronous
+test manager, FrostWire calls Core directly. These figures cannot establish a
+whole-router speed or memory advantage.
+
+On Apple silicon, the local medians on 2026-12-19 were
+
+| Implementation | CPU seconds | Peak RSS MiB | Verified payload MiB/s |
+|---|---:|---:|---:|
+| FrostWire | 0.232 | 11.20 | 164.81 |
+| Emissary 0.4.0 | 1.480 | 12.06 | 24.90 |

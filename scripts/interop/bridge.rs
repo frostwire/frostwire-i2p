@@ -201,3 +201,84 @@ async fn frostwire_builds_through_emissary() {
     }
     assert_eq!(received, vec![(Delivery::Local, payload)]);
 }
+
+// Keep the input generator, reply checks and payload validation identical. The two
+// dispatch paths differ by design: Emissary uses async channels and FrostWire a Core.
+#[tokio::test]
+#[ignore = "run using scripts/interop/bench.py"]
+async fn gateway_benchmark() {
+    use std::time::Instant;
+    let mode = std::env::var("GATEWAY").unwrap();
+    let count: u32 = std::env::var("COUNT").unwrap().parse().unwrap();
+    let mut net = common::net::Net::new(40, 1, 40);
+    assert!(net.run(120, |n| n.cores[0].1.ready()));
+    let now = net.now;
+    MockRuntime::set_time(Some(Duration::from_millis(now)));
+    let core = &mut net.cores[0].1;
+    let mut other = Relay::new(true);
+    let us = Hash(i2p::crypto::random());
+    let local = RouterId::from(us.0.to_vec());
+    let sender = Hash(i2p::crypto::random());
+    core.set_share(1_000_000);
+    assert!(core.link_offered(us, now));
+    core.link_up(us, now);
+    core.take_actions();
+    other.connect_router(&local);
+    tokio::task::yield_now().await;
+    let ours = mode == "frostwire";
+    let hop = if ours {
+        Hop { router: core.router_info().hash(), key: *core.router_info().identity().x25519().unwrap() }
+    } else {
+        assert_eq!(mode, "emissary");
+        Hop {
+            router: hash(&other.router_hash()),
+            key: AsRef::<[u8]>::as_ref(&other.public_key()).try_into().unwrap(),
+        }
+    };
+    let build = Build::new(&[hop], Direction::Inbound { us, tunnel: 42 }, (now / 1000) as u32).unwrap();
+    let mut run = |m: Frame| {
+        core.receive(sender, m, now);
+        core.take_actions()
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Send(dest, m, _) if dest == us => Some(m),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let message = request(&build, now);
+    let answer = if ours { run(decode(message)) } else { decode(join(&mut other, message, &local)) };
+    let Body::ShortBuild(records) = answer.body else { panic!("reply") };
+    assert_eq!(build.read_replies(&records).unwrap(), [true]);
+    let tunnel = build.first_tunnel;
+    let layers = build.into_layers();
+    let mut assembler = Assembler::default();
+    // The build feedback and initial registration run on the local executor.
+    if !ours {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!((&mut other).now_or_never().is_none());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut begin = Instant::now();
+    for seq in 0..count + 256 {
+        if seq == 256 {
+            begin = Instant::now();
+        }
+        let mut payload = vec![42; 768];
+        payload[..4].copy_from_slice(&seq.to_be_bytes());
+        let inner = Frame::new(now + 60000, Body::Garlic(payload)).to_standard();
+        let input =
+            Frame::new(now + 60000, Body::TunnelGateway { tunnel, inner: inner.clone() }).to_standard();
+        let wire = if ours {
+            run(Frame::from_standard(&input).unwrap()).to_standard()
+        } else {
+            relay(&mut other, Message::parse_standard(&input).unwrap(), &local).await.serialize_standard()
+        };
+        let Body::TunnelData { tunnel: 42, mut data } = Frame::from_standard(&wire).unwrap().body else {
+            panic!("wrong gateway")
+        };
+        peel(&layers, &mut data);
+        assert_eq!(assembler.push(&data, now).unwrap(), vec![(Delivery::Local, inner)]);
+    }
+    println!("BENCH {}", begin.elapsed().as_secs_f64());
+}
