@@ -8,7 +8,8 @@ use std::sync::atomic::Ordering;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{ClientId, ClientSettings, Core, Inbound, StreamHandle};
-use crate::data::{Destination, Hash, Keys};
+use crate::crypto::KeyPair;
+use crate::data::{Destination, Hash, Keys, Lease, LeaseSet};
 use crate::error::{Error, Result};
 
 /// Something to do in the core.
@@ -26,6 +27,16 @@ pub enum Command {
         /// Hears when others can reach it.
         ready: oneshot::Sender<Result<()>>,
     },
+    /// An I2CP client owns the signing key.
+    External(
+        Hash,
+        ClientSettings,
+        mpsc::Sender<Vec<Lease>>,
+        mpsc::Sender<Vec<u8>>,
+        oneshot::Sender<ClientId>,
+    ),
+    /// Signed lease set and its decryption key.
+    Install(ClientId, Box<LeaseSet>, KeyPair, oneshot::Sender<Result<()>>),
     /// Receive complete non-streaming payloads.
     Subscribe(ClientId, mpsc::Sender<Vec<u8>>),
     /// Deliver complete I2CP data.
@@ -58,6 +69,23 @@ impl Command {
                     core.close_client(number);
                 }
             }
+            Self::External(owner, settings, leases, payloads, reply) => {
+                // Streaming is disabled. Neither the local signing key nor its identity
+                // is published. The external client supplies all signed lease sets.
+                let id = core.open_client(
+                    Keys::destination(),
+                    settings,
+                    mpsc::channel(1).0,
+                    oneshot::channel().0,
+                    now,
+                );
+                core.external_signer(id, owner, leases);
+                core.subscribe(id, payloads);
+                if reply.send(id).is_err() {
+                    core.close_client(id);
+                }
+            }
+            Self::Install(id, set, key, reply) => drop(reply.send(core.install_external(id, *set, key))),
             Self::Close(client) => core.close_client(client),
             Self::Subscribe(id, tx) => core.subscribe(id, tx),
             Self::Payload(id, to, data, reply) => drop(reply.send(core.send_payload(id, to, data, now))),
@@ -100,6 +128,18 @@ impl Handle {
             Endpoint { handle: self.clone(), id, keys, incoming: tokio::sync::Mutex::new(incoming) };
         is_ready.await.map_err(|_| Error::Stopped)??;
         Ok(endpoint)
+    }
+
+    pub(crate) async fn external(
+        &self,
+        owner: Hash,
+        settings: ClientSettings,
+        leases: mpsc::Sender<Vec<Lease>>,
+        data: mpsc::Sender<Vec<u8>>,
+    ) -> Result<External> {
+        let (tx, rx) = oneshot::channel();
+        let id = self.call(Command::External(owner, settings, leases, data, tx), rx).await?;
+        Ok(External { handle: self.clone(), id })
     }
 
     /// Finds the destination behind a hash.
@@ -276,5 +316,25 @@ impl WriteSide<'_> {
     /// Ends our side: the peer reads everything, then the end.
     pub async fn finish(&self) -> Result<()> {
         self.handle.0.send(Command::CloseStream(self.client, self.id)).await.map_err(|_| Error::Stopped)
+    }
+}
+
+pub(crate) struct External {
+    handle: Handle,
+    id: ClientId,
+}
+impl External {
+    pub async fn install(&self, set: LeaseSet, key: KeyPair) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.call(Command::Install(self.id, Box::new(set), key, tx), rx).await?
+    }
+    pub async fn send(&self, to: Hash, data: Vec<u8>) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.call(Command::Payload(self.id, to, data, tx), rx).await?
+    }
+}
+impl Drop for External {
+    fn drop(&mut self) {
+        self.handle.send_later(Command::Close(self.id));
     }
 }

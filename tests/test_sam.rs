@@ -409,3 +409,281 @@ fn test_proxy_rejects_non_i2p_targets() {
         assert!(sam::proxy::http(&format!("CONNECT {name}:443 HTTP/1.1\r\n\r\n")).is_err());
     }
 }
+
+fn i2cp_write(socket: &mut TcpStream, kind: u8, data: &[u8]) {
+    let mut bytes = (data.len() as u32).to_be_bytes().to_vec();
+    bytes.push(kind);
+    bytes.extend(data);
+    socket.write_all(&bytes).unwrap();
+}
+
+fn i2cp_read(socket: &mut TcpStream, kind: u8) -> Vec<u8> {
+    let mut len = [0; 4];
+    socket.read_exact(&mut len).unwrap();
+    let mut tag = [0];
+    socket.read_exact(&mut tag).unwrap();
+    assert_eq!(tag, [kind]);
+    let mut data = vec![0; u32::from_be_bytes(len) as usize];
+    socket.read_exact(&mut data).unwrap();
+    data
+}
+
+fn i2cp_config(keys: &Keys, fast: bool) -> Vec<u8> {
+    use i2p::wire::Put;
+    let mut data = keys.public().as_bytes().to_vec();
+    i2p::data::Mapping::of(&[
+        ("i2cp.fastReceive", if fast { "true" } else { "false" }),
+        ("inbound.quantity", "1"),
+        ("outbound.quantity", "1"),
+    ])
+    .write(&mut data);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    data.put_u64(now.as_millis() as u64);
+    data.extend(keys.sign(&data));
+    data
+}
+
+fn i2cp_open(at: SocketAddr) -> TcpStream {
+    let mut socket = TcpStream::connect(at).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    socket.write_all(&[42]).unwrap();
+    i2cp_write(&mut socket, 32, b"\x060.9.71");
+    let date = i2cp_read(&mut socket, 33);
+    assert_eq!(&date[8..], b"\x060.9.71");
+    i2cp_write(&mut socket, 8, &[]);
+    assert_eq!(i2cp_read(&mut socket, 23).len(), 64);
+    socket
+}
+
+#[test]
+fn test_client_signed_i2cp_session_and_two_way_raw_sam_delivery() {
+    for fast in [true, false] {
+        i2cp_delivery(fast);
+    }
+}
+
+fn i2cp_delivery(fast: bool) {
+    use i2p::data::{Hash, Lease, LeaseSet, LeaseSetKeys};
+    use i2p::wire::{Put, Reader};
+    let bridge = Bridge::new("i2cp");
+    let at = bridge
+        .runtime
+        .block_on(sam::i2cp::listen("127.0.0.1:0".parse().unwrap(), bridge.handle.clone(), &bridge.dir))
+        .unwrap();
+    let mut sam = bridge.client();
+    assert!(sam.ask("SESSION CREATE STYLE=RAW ID=raw DESTINATION=TRANSIENT").contains("RESULT=OK"));
+    let raw = sam.ask("NAMING LOOKUP NAME=ME");
+    let dest = Destination::from_base64(raw.split_once("VALUE=").unwrap().1).unwrap();
+    let owner = Keys::destination();
+    let mut invalid = i2cp_open(at);
+    let mut bad = i2cp_config(&owner, fast);
+    *bad.last_mut().unwrap() ^= 1;
+    i2cp_write(&mut invalid, 1, &bad);
+    assert_eq!(i2cp_read(&mut invalid, 20), [0, 1, 3]);
+    let mut socket = i2cp_open(at);
+    i2cp_write(&mut socket, 1, &i2cp_config(&owner, fast));
+    assert_eq!(i2cp_read(&mut socket, 20), [0, 1, 1]);
+    let request = i2cp_read(&mut socket, 37);
+    let mut r = Reader::new(&request);
+    assert_eq!(r.u16().unwrap(), 1);
+    let leases: Vec<_> = (0..r.u8().unwrap())
+        .map(|_| Lease {
+            gateway: Hash(r.array().unwrap()),
+            tunnel: r.u32().unwrap(),
+            expires: (r.u64().unwrap() / 1000) as u32,
+        })
+        .collect();
+    assert!(r.is_empty());
+    let key = LeaseSetKeys::generate();
+    let now = leases[0].expires - 600;
+    let set = LeaseSet::create(&owner, key.public(), &leases, now).unwrap();
+    let mut answer = vec![0, 1, 3];
+    answer.extend(set.as_bytes());
+    answer.extend([1, 0, 4, 0, 32]);
+    answer.extend(*key.secret());
+    for len in [0, 1, 36, 37, 80] {
+        assert!(sam::i2cp::keys(&answer[3..3 + len], now).is_err());
+    }
+    let mut wrong = answer.clone();
+    let n = wrong.len();
+    wrong[n - 10] ^= 1;
+    assert!(sam::i2cp::keys(&wrong[3..], now).is_err());
+    i2cp_write(&mut socket, 41, &answer);
+    i2cp_write(&mut socket, 8, &[]);
+    assert_eq!(i2cp_read(&mut socket, 23).len(), 64);
+    let mut payload = i2p::streaming::wrap(b"hello", 0, 0).unwrap();
+    payload[9] = 18;
+    let mut message = vec![0, 1];
+    message.extend(dest.as_bytes());
+    message.put_u32(payload.len() as u32);
+    message.extend(payload);
+    message.put_u32(59);
+    let mut stale = message.clone();
+    stale.put_u64(1);
+    i2cp_write(&mut socket, 36, &stale);
+    assert_eq!(i2cp_read(&mut socket, 22)[6], 3);
+    i2cp_write(&mut socket, 5, &message);
+    let status = i2cp_read(&mut socket, 22);
+    assert_eq!(status[6], 1);
+    assert_eq!(&status[11..], 59u32.to_be_bytes());
+    assert_eq!(sam.line(), "RAW RECEIVED SIZE=5");
+    let mut body = [0; 5];
+    sam.0.read_exact(&mut body).unwrap();
+    assert_eq!(&body, b"hello");
+    sam.send(&format!("RAW SEND DESTINATION={} SIZE=4", owner.public().to_base64()));
+    sam.0.get_mut().write_all(b"pong").unwrap();
+    if !fast {
+        let available = i2cp_read(&mut socket, 22);
+        assert_eq!(available[6], 0);
+        i2cp_write(&mut socket, 6, &available[..6]);
+    }
+    let reply = i2cp_read(&mut socket, 31);
+    assert_eq!(i2p::streaming::unwrap(&reply[10..]).unwrap().3, b"pong");
+    i2cp_write(&mut socket, 3, &[0, 1]);
+    assert_eq!(i2cp_read(&mut socket, 20), [0, 1, 0]);
+}
+
+#[test]
+fn test_i2cp_lookups_and_connection_limits() {
+    use i2p::wire::Put;
+    let bridge = Bridge::new("lookup-i2cp");
+    let at = bridge
+        .runtime
+        .block_on(sam::i2cp::listen("127.0.0.1:0".parse().unwrap(), bridge.handle.clone(), &bridge.dir))
+        .unwrap();
+    let (_session, name) = bridge.session("lookup");
+    let dest = Destination::from_base64(&name).unwrap();
+    std::fs::write(bridge.dir.join("hosts.txt"), format!("found.i2p={name}\n")).unwrap();
+    let mut socket = i2cp_open(at);
+    for kind in [0, 1, 7] {
+        let mut request = vec![255, 255, 0, 0, 0, 2];
+        request.put_u32(5000);
+        request.push(kind);
+        if kind == 0 {
+            request.extend(dest.hash().0);
+        } else {
+            request.put_string("found.i2p");
+        }
+        i2cp_write(&mut socket, 38, &request);
+        let reply = i2cp_read(&mut socket, 39);
+        assert_eq!(&reply[..6], &request[..6]);
+        if kind == 7 {
+            assert_eq!(reply[6], 1);
+        } else {
+            assert_eq!(&reply[7..], dest.as_bytes());
+        }
+    }
+    i2cp_write(&mut socket, 34, &dest.hash().0);
+    assert_eq!(i2cp_read(&mut socket, 35), dest.as_bytes());
+    i2cp_write(&mut socket, 34, &[0; 32]);
+    assert_eq!(i2cp_read(&mut socket, 35), [0; 32]);
+    i2cp_write(&mut socket, 30, &[]);
+    assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+    for bytes in [&[1u8][..], &[42, 0, 2, 0, 0], &[42, 0, 0, 0, 0, 254]] {
+        let mut s = TcpStream::connect(at).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(bytes).unwrap();
+        assert_eq!(s.read(&mut [0; 1]).unwrap(), 0);
+    }
+}
+
+#[test]
+fn test_no_listener_accepts_a_public_bind() {
+    let bridge = Bridge::new("localonly");
+    let bad = "0.0.0.0:0".parse().unwrap();
+    let h = &bridge.handle;
+    let dir = &bridge.dir;
+    bridge.runtime.block_on(async {
+        assert!(sam::i2cp::listen(bad, h.clone(), dir).await.is_err());
+        assert!(sam::proxy::listen(bad, h.clone(), dir, false).await.is_err());
+        assert!(sam::listen_udp(bridge.at, Some(bad), h.clone(), dir).await.is_err());
+    });
+    let mut cfg = Config::new(dir).listen(false).reseed(false);
+    cfg.sam_udp = Some(bridge.at);
+    assert!(Router::start(cfg.clone()).is_err());
+    cfg.sam_udp = None;
+    cfg.i2cp = Some(bad);
+    assert!(Router::start(cfg.clone()).is_err());
+    cfg.i2cp = Some("127.0.0.1:0".parse().unwrap());
+    cfg.http_proxy = cfg.i2cp;
+    cfg.socks_proxy = cfg.i2cp;
+    let router = Router::start(cfg.transit_limit(0)).unwrap();
+    assert!(router.i2cp_address().is_some());
+    let (http, socks) = router.proxy_addresses();
+    let mut web = TcpStream::connect(http.unwrap()).unwrap();
+    web.write_all(b"GET http://example.com/ HTTP/1.1\r\n\r\n").unwrap();
+    let mut response = String::new();
+    web.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 502"));
+    for input in [&[5, 1, 1][..], &[5, 1, 0, 5, 1, 0, 1], &[5, 1, 0, 5, 1, 0, 3, 3, b'a', b':', b'1', 0, 80]]
+    {
+        let mut s = TcpStream::connect(socks.unwrap()).unwrap();
+        s.write_all(input).unwrap();
+        let mut buf = vec![];
+        s.read_to_end(&mut buf).unwrap();
+        assert!(buf == [5, 255] || buf.starts_with(&[5, 0, 5, 4]));
+    }
+    router.stop();
+}
+
+#[test]
+fn test_sam_rejects_bad_datagram_options_and_udp_targets() {
+    use std::net::UdpSocket;
+    let at = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let bridge = Bridge::with_udp("malformed", Some(at));
+    let mut c = bridge.client();
+    for options in [
+        "HOST=10.0.0.1 PORT=80",
+        "PORT=0",
+        "PROTOCOL=6",
+        "PROTOCOL=17",
+        "PROTOCOL=256",
+        "FROM_PORT=-1",
+        "TO_PORT=65536",
+    ] {
+        assert!(
+            c.ask(&format!("SESSION CREATE STYLE=RAW DESTINATION=TRANSIENT ID=raw {options}"))
+                .contains("RESULT=I2P_ERROR")
+        );
+    }
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let port = udp.local_addr().unwrap().port();
+    assert!(
+        c.ask(&format!("SESSION CREATE STYLE=RAW DESTINATION=TRANSIENT ID=raw PORT={port} HOST=127.0.0.1"))
+            .contains("RESULT=OK")
+    );
+    let name = c.ask("NAMING LOOKUP NAME=ME");
+    let dest = Destination::from_base64(name.split_once("VALUE=").unwrap().1).unwrap();
+    let mut sender = bridge.client();
+    assert!(sender.ask("SESSION CREATE STYLE=RAW DESTINATION=TRANSIENT ID=s").contains("RESULT=OK"));
+    for bytes in [&b"x"[..], b"\xff\n", b"3.2\n", b"2.0 s a\n", b"3.2 x invalid\n", b"3.2 s invalid\n"] {
+        udp.send_to(bytes, at).unwrap();
+    }
+    udp.send_to(format!("3.2 s {}\nhello", dest.hash().b32()).as_bytes(), at).unwrap();
+    let mut bytes = [0; 128];
+    let n = udp.recv(&mut bytes).unwrap();
+    assert_eq!(&bytes[..n], b"hello");
+    let mut stream = bridge.client();
+    assert!(stream.ask("STREAM ACCEPT ID=raw").contains("INVALID_ID"));
+}
+
+#[test]
+fn test_http_proxy_rebuilds_headers_and_rejects_ambiguous_requests() {
+    let (_, port, req) =
+        sam::proxy::http("HEAD http://site.i2p:8080?q HTTP/1.0\r\nAuthorization: omitted\r\n\r\n").unwrap();
+    assert_eq!(port, 8080);
+    assert_eq!(req.unwrap(), "HEAD /?q HTTP/1.0\r\nHost: site.i2p:8080\r\nConnection: close\r\n\r\n");
+    for first in [
+        "HEAD /path HTTP/1.1",
+        "POST http://x.i2p HTTP/1.1",
+        "GET http://x.i2p/a#b HTTP/1.1",
+        "CONNECT x.i2p:x HTTP/1.1",
+        "GET http://x.i2p/ HTTP/3",
+        "GET http://x.i2p HTTP/1.1\r\nTransfer-Encoding: chunked",
+        "GET http://x.i2p HTTP/1.1\r\nbroken",
+    ] {
+        assert!(sam::proxy::http(&format!("{first}\r\n\r\n")).is_err());
+    }
+    assert!(sam::proxy::http("GET").is_err());
+}

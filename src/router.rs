@@ -30,7 +30,7 @@ use crate::transport::ssu2::relay::{Introducer, MAX_INTRODUCERS, introduces_othe
 use crate::upnp::{self, Mappings, Protocol};
 
 /// The protocol version we claim, because we behave like it.
-const ROUTER_VERSION: &str = "0.9.71";
+pub(crate) const ROUTER_VERSION: &str = "0.9.71";
 /// The share of bandwidth for others unless set, in KiB/s: bandwidth class M.
 const DEFAULT_SHARE: u32 = 64;
 /// The ports we choose from for links, as the Java router does.
@@ -111,6 +111,8 @@ pub struct Config {
     pub http_proxy: Option<SocketAddr>,
     /// Optional SOCKS5 proxy on loopback, for I2P destinations only.
     pub socks_proxy: Option<SocketAddr>,
+    /// Optional loopback I2CP listener. Disabled by default.
+    pub i2cp: Option<SocketAddr>,
     /// Whether to ask reseed hosts for routers when too few are known.
     pub reseed: bool,
     /// Where to accept links from other routers, and the public address that leads there, if you
@@ -156,6 +158,7 @@ impl Config {
             sam_udp: None,
             http_proxy: None,
             socks_proxy: None,
+            i2cp: None,
             reseed: true,
             incoming: None,
             listen: true,
@@ -461,6 +464,7 @@ pub struct Router {
     /// Where the SAM bridge listens.
     sam: Option<SocketAddr>,
     proxies: (Option<SocketAddr>, Option<SocketAddr>),
+    i2cp: Option<SocketAddr>,
 }
 
 impl Router {
@@ -532,6 +536,10 @@ impl Router {
             .transpose()
         };
         let proxies = (proxy(config.http_proxy, false)?, proxy(config.socks_proxy, true)?);
+        let i2cp = config
+            .i2cp
+            .map(|at| runtime.block_on(crate::sam::i2cp::listen(at, handle.clone(), &config.data_dir)))
+            .transpose()?;
         let listener = match config.incoming {
             Some((listen, _)) => Some(runtime.block_on(TcpListener::bind(listen))?),
             None => None,
@@ -548,7 +556,7 @@ impl Router {
             }
             drop(done_sender);
         });
-        Ok(Self { runtime: Some(runtime), handle, shared, done, sam, proxies })
+        Ok(Self { runtime: Some(runtime), handle, shared, done, sam, proxies, i2cp })
     }
 
     /// What the router is doing: a snapshot, taken without waiting for the network.
@@ -596,6 +604,20 @@ impl Router {
     /// ```
     pub const fn sam_address(&self) -> Option<SocketAddr> {
         self.sam
+    }
+
+    /// Bound I2CP address.
+    /// ```
+    /// # let dir=std::env::temp_dir().join(format!("i2cp-{}",std::process::id()));
+    /// let mut config=i2p::Config::new(&dir).listen(false).reseed(false);
+    /// config.i2cp=Some("127.0.0.1:0".parse().unwrap());
+    /// let router=i2p::Router::start(config).unwrap();
+    /// assert!(router.i2cp_address().is_some());
+    /// router.stop();
+    /// # std::fs::remove_dir_all(dir).unwrap();
+    /// ```
+    pub const fn i2cp_address(&self) -> Option<SocketAddr> {
+        self.i2cp
     }
 
     /// Bound HTTP and SOCKS5 addresses, respectively.
@@ -683,7 +705,7 @@ impl std::fmt::Debug for Router {
 }
 
 /// Milliseconds since the epoch.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }

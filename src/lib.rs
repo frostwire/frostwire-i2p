@@ -216,6 +216,16 @@
 //! Set [`Config::sam_udp`] to a fixed loopback address to enable UDP input and
 //! session PORT forwarding. Anyone on that computer can use the bridge.
 //!
+//! ## I2CP sessions
+//!
+//! Set [`Config::i2cp`] to a loopback address and read [`Router::i2cp_address`] after startup.
+//! One destination per socket. The client signs its SessionConfig and LeaseSet2 and
+//! supplies one X25519 decryption key. The signing secret stays with the client.
+//! The bridge handles date negotiation, basic host and hash lookups, tunnel renewal,
+//! 32 KiB payloads, fast and queued receive, local send acknowledgement and teardown.
+//! It does not implement legacy lease sets, multisession, encrypted lease sets,
+//! delivery receipts, TLS or user authentication. Only enable it on a trusted host.
+//!
 //! ## Local proxies
 //!
 //! Set [`Config::http_proxy`] or [`Config::socks_proxy`] to a loopback socket address.
@@ -287,6 +297,11 @@
 //! |---|---|---|
 //! | [`Config::data_dir`] | none, you choose | Where the files below live. Give each running router its own. |
 //! | [`Config::sam`] | off | Address of the SAM bridge. Loopback only: SAM has no passwords, so every program on the computer may use it. |
+//! | [`Config::sam_udp`] | off | Optional UDP listener for SAM. Requires SAM TCP. |
+//! | [`Config::i2cp`] | off | Local client sessions with externally signed lease sets. |
+//! | [`Config::http_proxy`], [`Config::socks_proxy`] | off | Loopback proxies for I2P destinations. |
+//! | [`Config::transit_limit`] | 1,000 | Additional tunnel ceiling. Zero disables participation. |
+//! | [`Config::transit_budget`] | unset | Set share as a percentage of a KiB/s budget. |
 //! | [`Config::reseed`] | on | Whether to fetch routers over HTTPS when fewer than 40 are known. |
 //! | [`Config::share`] | 64 KiB/s | Bandwidth for other routers' tunnels. Below 12, none. |
 //! | [`Config::listen`] | on | Whether others may dial us. |

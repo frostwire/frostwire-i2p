@@ -227,6 +227,7 @@ pub(super) struct Client {
     /// Where incoming streams go.
     inbound: Inbound,
     payloads: Option<mpsc::Sender<Vec<u8>>>,
+    external: Option<(Hash, mpsc::Sender<Vec<Lease>>)>,
     /// Its current lease set.
     lease_set: Option<LeaseSet>,
     /// Since when the lease set waits to be rebuilt, in milliseconds.
@@ -330,6 +331,7 @@ impl Core {
             peers: HashMap::new(),
             inbound,
             payloads: None,
+            external: None,
             lease_set: None,
             changed: None,
             tokens: Vec::new(),
@@ -372,6 +374,43 @@ impl Core {
         self.forget_owner(id);
     }
 
+    /// Enable client-signed LeaseSet2 sessions before the first tunnel is built.
+    pub fn external_signer(&mut self, id: ClientId, owner: Hash, requests: mpsc::Sender<Vec<Lease>>) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.external = Some((owner, requests));
+        }
+    }
+
+    /// Install only the signed, current leases for this client and its matching session key.
+    pub fn install_external(&mut self, id: ClientId, set: LeaseSet, key: KeyPair) -> Result<()> {
+        let leases = self.leases(id);
+        let c = self.clients.get_mut(&id).ok_or(Error::Stopped)?;
+        let Some((owner, _)) = &c.external else {
+            return Err(Error::Invalid("not an I2CP client"));
+        };
+        if set.hash() != *owner
+            || set.x25519.as_ref() != Some(key.public())
+            || set.leases.is_empty()
+            || set.expires <= seconds(self.now)
+            || set.published > seconds(self.now).saturating_add(60)
+            || set.leases.len() > leases.len()
+            || set.leases.iter().any(|lease| !leases.contains(lease))
+            || set.leases.iter().enumerate().any(|(i, l)| set.leases[..i].contains(l))
+        {
+            return Err(Error::Invalid("unrequested I2CP lease or key"));
+        }
+        if c.sessions.public() != key.public() {
+            c.sessions = Sessions::new(key);
+        }
+        c.lease_set = Some(set);
+        c.stored = false;
+        c.stored_at.clear();
+        c.tokens.clear();
+        c.sent_at = 0;
+        c.reachable_since.get_or_insert(self.now);
+        Ok(())
+    }
+
     /// Route complete I2CP payloads to a non-streaming session.
     pub fn subscribe(&mut self, id: ClientId, tx: mpsc::Sender<Vec<u8>>) {
         if let Some(c) = self.clients.get_mut(&id) {
@@ -384,6 +423,7 @@ impl Core {
         self.now = now;
         self.with_client(id, |core, c| {
             if c.payloads.is_none()
+                || c.lease_set.is_none()
                 || data.len() > 32768
                 || (c.peers.len() >= 256 && !c.peers.contains_key(&to))
                 || c.peers.values().map(|p| p.waiting.len()).sum::<usize>() >= 64
@@ -532,6 +572,12 @@ impl Core {
         if leases.is_empty() {
             return; // The old one is no worse than none; a new tunnel will come.
         }
+        if let Some((_, requests)) = &client.external {
+            if self.tunnels.has_pair(Some(client.id)) && requests.try_send(leases).is_ok() {
+                client.changed = None;
+            }
+            return;
+        }
         client.changed = None;
         let previous = client.lease_set.as_ref().map_or(0, |set| set.published);
         let published = seconds(self.now).max(previous.saturating_add(1));
@@ -549,7 +595,7 @@ impl Core {
     /// Sends the lease set to floodfills until one confirms it.
     fn publish_lease_set(&mut self, client: &mut Client) {
         let Some(set) = &client.lease_set else { return };
-        if client.stored || self.now.saturating_sub(client.sent_at) < STORE_TIMEOUT {
+        if set.unpublished || client.stored || self.now.saturating_sub(client.sent_at) < STORE_TIMEOUT {
             return;
         }
         let key = set.hash();

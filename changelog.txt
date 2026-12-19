@@ -1,5 +1,8 @@
 Unreleased
 
+  - Added optional loopback I2CP sessions with signed LeaseSet2, host lookups,
+    X25519, send admission, queued and fast receive, and session teardown.
+
   - Optional HTTP and SOCKS5 proxies on loopback resolve only .i2p names.
 
   - SAM handles signed and RAW datagrams over TCP and optional loopback UDP, and
@@ -10,6 +13,9 @@ Unreleased
 
   - Status and the router example now distinguish transit build responses queued, tunnels
     that admitted data and local forwarding failures. No peer identifiers are recorded.
+
+  - Added a CPU, peak RSS and verified payload throughput benchmark for inbound gateways
+    with matched bandwidth budgets in scripts/interop/run.sh bench.
 
   - Accept Emissary 0.4.0 short tunnel builds that put a Unix deadline in the duration
     field. The normal ten-minute cap and freshness checks still apply. Added an offline

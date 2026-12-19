@@ -39,6 +39,8 @@ pub type LeaseSetKeys = KeyPair;
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct LeaseSet {
+    /// Do not send this lease set to floodfills (LS2 flag bit 1 or local client policy).
+    pub(crate) unpublished: bool,
     /// The exact signed bytes.
     raw: Vec<u8>,
     /// Whose lease set it is.
@@ -102,7 +104,15 @@ impl LeaseSet {
         if !reader.is_empty() {
             return Err(Error::Invalid("bytes after the lease set"));
         }
-        Ok(Self { raw: data.to_vec(), destination, published, expires, x25519, leases })
+        Ok(Self {
+            unpublished: flags & 2 != 0,
+            raw: data.to_vec(),
+            destination,
+            published,
+            expires,
+            x25519,
+            leases,
+        })
     }
 
     /// Signs a lease set for one of our own destinations. It ends with its last lease.

@@ -6,6 +6,7 @@
 //! See <https://i2p.net/en/docs/api/samv3/>. Streams, Datagram1 and RAW with port headers through 3.2.
 
 pub mod datagram;
+pub mod i2cp;
 mod line;
 pub mod proxy;
 use datagram::Mode;
