@@ -1,6 +1,6 @@
 # Created by Angel Leon (@gubatron)
 # Makefile of frostwire-i2p. `make gates` is what CI runs; every CI step is one of these targets.
-.PHONY: help fmt fmt-check clippy test doc doc-examples msrv deny coverage gates fuzz-build fuzz-replay fuzz fuzz-cmin fuzz-clean package-check live clean-coverage
+.PHONY: help fmt fmt-check clippy test doc doc-examples msrv deny coverage gates release release-test fuzz-build fuzz-replay fuzz fuzz-cmin fuzz-clean package-check live clean-coverage
 
 default: help
 CARGO_CMD=/usr/bin/env cargo
@@ -61,7 +61,7 @@ coverage: ## Tests under instrumentation; fails under the floors
 clean-coverage: ## Delete the instrumented build, which is as large as the normal one
 	cargo llvm-cov clean
 
-gates: fmt-check clippy test doc doc-coverage doc-examples ## The commit gates (deny, msrv, coverage and fuzz replay are their own CI jobs)
+gates: fmt-check clippy test doc doc-coverage doc-examples release-test ## The commit gates (deny, msrv, coverage and fuzz replay are their own CI jobs)
 
 fuzz-build: ## Build every fuzz target (nightly, cargo-fuzz)
 	$(CARGO_CMD) +nightly fuzz build $(FUZZ_FLAGS)
@@ -77,6 +77,13 @@ fuzz-cmin: ## Minimise one corpus before committing it: make fuzz-cmin TARGET=i2
 
 fuzz-clean: ## Delete the fuzz build output
 	$(CARGO_CMD) clean --manifest-path fuzz/Cargo.toml
+
+release-test: ## Tests of the release script; no network
+	python3 scripts/test_release.py
+
+release: ## Plan the release of VERSION on every channel; GO=1 does the steps that are left
+	@test -n "$(VERSION)" || (echo "usage: make release VERSION=0.1.7 [GO=1]"; exit 2)
+	python3 scripts/release.py --version $(VERSION) $(if $(GO),--go)
 
 package-check: ## Build the crate from its tarball; publishes nothing
 	$(CARGO_CMD) package --locked --allow-dirty
