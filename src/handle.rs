@@ -124,8 +124,13 @@ impl Handle {
         let command = Command::Open { keys: Box::new(keys.clone()), settings, inbound, id, ready };
         let id = self.call(command, id_reply).await?;
         // From here on, dropping the endpoint closes the destination.
-        let endpoint =
-            Endpoint { handle: self.clone(), id, keys, incoming: tokio::sync::Mutex::new(incoming) };
+        let endpoint = Endpoint {
+            handle: self.clone(),
+            id,
+            keys,
+            ports: (0, 0),
+            incoming: tokio::sync::Mutex::new(incoming),
+        };
         is_ready.await.map_err(|_| Error::Stopped)??;
         Ok(endpoint)
     }
@@ -183,6 +188,7 @@ impl Handle {
 
 /// An open local destination. Dropping it closes it.
 pub struct Endpoint {
+    pub(crate) ports: (u16, u16),
     /// Reaches the core.
     handle: Handle,
     /// Its number in the core.

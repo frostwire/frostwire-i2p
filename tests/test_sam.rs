@@ -203,6 +203,7 @@ fn test_bad_commands_get_the_replies_the_protocol_names() {
     assert!(bridge.client().ask("DANCE").starts_with("DANCE STATUS RESULT=I2P_ERROR"));
     let mut client = bridge.client();
     assert_eq!(client.ask("PING 123"), "PONG 123");
+    assert_eq!(client.ask("PING MiXeD case=1"), "PONG MiXeD case=1");
     for (options, result) in [
         ("STYLE=STREAM DESTINATION=TRANSIENT", "I2P_ERROR"),
         ("STYLE=INVALID ID=a DESTINATION=TRANSIENT", "I2P_ERROR"),
@@ -686,4 +687,24 @@ fn test_http_proxy_rebuilds_headers_and_rejects_ambiguous_requests() {
         assert!(sam::proxy::http(&format!("{first}\r\n\r\n")).is_err());
     }
     assert!(sam::proxy::http("GET").is_err());
+}
+
+#[test]
+fn test_stream_session_port_defaults_and_override() {
+    let bridge = Bridge::new("streamports");
+    let (_server, dest) = bridge.session("server");
+    let mut owner = bridge.client();
+    assert!(
+        owner
+            .ask("SESSION CREATE STYLE=STREAM ID=src FROM_PORT=81 TO_PORT=82 DESTINATION=TRANSIENT")
+            .contains("RESULT=OK")
+    );
+    for (opts, expected) in [("", 82), ("TO_PORT=83", 83)] {
+        let mut server = bridge.raw();
+        server.ask("HELLO VERSION MAX=3.2");
+        server.ask("STREAM ACCEPT ID=server");
+        let mut call = bridge.client();
+        assert!(call.ask(&format!("STREAM CONNECT ID=src DESTINATION={dest} {opts}")).contains("RESULT=OK"));
+        assert!(server.line().ends_with(&format!("FROM_PORT=81 TO_PORT={expected}")));
+    }
 }

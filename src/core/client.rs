@@ -355,10 +355,10 @@ impl Core {
                 .streams
                 .values()
                 .filter(|connection| connection.stream.is_open())
-                .map(|connection| (connection.peer, connection.stream.reset()))
+                .map(|connection| (connection.peer, connection.ports, connection.stream.reset()))
                 .collect();
-            for (peer, reset) in resets {
-                if let Ok(data) = wrap(&reset, 0, 0) {
+            for (peer, (from, to), reset) in resets {
+                if let Ok(data) = wrap(&reset, from, to) {
                     core.send_packets(client, peer, vec![data]);
                 }
             }
@@ -425,10 +425,21 @@ impl Core {
             if c.payloads.is_none()
                 || c.lease_set.is_none()
                 || data.len() > 32768
-                || (c.peers.len() >= 256 && !c.peers.contains_key(&to))
                 || c.peers.values().map(|p| p.waiting.len()).sum::<usize>() >= 64
             {
                 return Err(Error::Invalid("payload queue limit"));
+            }
+            // Long-lived datagram sessions must not get stuck on their first 256 peers.
+            // Never evict a peer that still has a packet waiting for a lookup.
+            if c.peers.len() >= 256 && !c.peers.contains_key(&to) {
+                let idle = c
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| p.waiting.is_empty())
+                    .min_by_key(|(_, p)| p.used)
+                    .map(|(id, _)| *id)
+                    .ok_or(Error::Invalid("no idle datagram peer"))?;
+                c.peers.remove(&idle);
             }
             core.send_packets(c, to, vec![data]);
             Ok(())

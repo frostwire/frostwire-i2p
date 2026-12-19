@@ -161,7 +161,7 @@ pub(super) async fn udp(bridge: Arc<Bridge>, socket: Arc<UdpSocket>) {
         let (Some(version), Some(id), Some(dest)) = (words.next(), words.next(), words.next()) else {
             continue;
         };
-        if !version.starts_with("3.") {
+        if version.strip_prefix("3.").is_none_or(|v| v.parse::<u8>().is_err()) {
             continue;
         }
         let Some((ep, Some(mode))) = bridge.entry(id) else { continue };

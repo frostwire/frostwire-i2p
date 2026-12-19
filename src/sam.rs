@@ -157,6 +157,14 @@ impl Client {
             };
         }
         let text = std::str::from_utf8(&raw).map_err(|_| Error::Invalid("SAM command is not UTF-8"))?;
+        let text = text.trim_end_matches(['\r', '\n']);
+        if let Some((verb, rest)) = text.split_once(' ')
+            && verb.eq_ignore_ascii_case("PING")
+        {
+            let mut line = Line::parse("PING")?;
+            rest.clone_into(&mut line.action);
+            return Ok(Some(line));
+        }
         Line::parse(text.trim_end()).map(Some)
     }
 
@@ -302,6 +310,9 @@ impl Client {
             quantity: number(["inbound.quantity", "outbound.quantity"], DEFAULT_QUANTITY),
             length: number(["inbound.length", "outbound.length"], DEFAULT_LENGTH),
         };
+        let Ok(ports) = datagram::ports(line, (0, 0)) else {
+            return self.reply(&refuse("I2P_ERROR", "invalid port")).await;
+        };
         let private = keys.to_base64();
         // A client that hangs up meanwhile gets its tunnels torn down.
         let opened = tokio::select! {
@@ -309,7 +320,8 @@ impl Client {
             _ = self.reader.fill_buf() => return Err(Error::Stopped),
         };
         match opened {
-            Ok(endpoint) => {
+            Ok(mut endpoint) => {
+                endpoint.ports = ports;
                 if mode.is_some() {
                     self.incoming = Some(endpoint.subscribe().await?);
                 }
@@ -370,7 +382,7 @@ impl Client {
         let silent = is_true(line.get("SILENT"));
         let opening = async {
             let to = self.bridge.find(line.get("DESTINATION").unwrap_or_default()).await?;
-            session.connect_ports(to, datagram::ports(line, (0, 0))?).await
+            session.connect_ports(to, datagram::ports(line, session.ports)?).await
         };
         let opened = tokio::time::timeout(CONNECT_TIMEOUT, opening).await.unwrap_or(Err(Error::Timeout));
         drop(session);

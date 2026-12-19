@@ -497,3 +497,18 @@ fn test_a_link_a_transport_needs_stays_open_however_idle() {
     net.cores[0].1.keep_links(HashSet::new());
     assert!(net.run(10 * 60, |net| !net.linked(0).contains(&introducer)), "idle, and closed");
 }
+
+#[test]
+fn test_a_datagram_client_can_reach_more_than_256_peers_over_time() {
+    let mut net = Net::new(40, 1, 40);
+    let site = open(&mut net, 0);
+    let (tx, _rx) = mpsc::channel(1);
+    net.cores[0].1.subscribe(site.client, tx);
+    for i in 1..=260u32 {
+        let now = net.now;
+        net.cores[0].1.send_payload(site.client, Hash::of(&i.to_be_bytes()), vec![0], now).unwrap();
+        if i % 20 == 0 {
+            net.run(40, |_| false);
+        }
+    }
+}

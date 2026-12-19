@@ -1,5 +1,8 @@
 Unreleased
 
+  - SAM honors session stream ports and mixed-case PING text. Long-running datagram
+    sessions replace idle peers as the bounded peer table fills.
+
   - Added optional loopback I2CP sessions with signed LeaseSet2, host lookups,
     X25519, send admission, queued and fast receive, and session teardown.
 
