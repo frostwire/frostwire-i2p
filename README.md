@@ -94,7 +94,8 @@ with its SAM bridge running for other programs.
 
 ## Documents
 
-`docs/ARCHITECTURE.md` (how it fits together), `docs/ENGINEERING.md` (gates and fuzzing),
+`docs/ARCHITECTURE.md` (how it fits together), `docs/TRANSIT.md` (running a router that carries
+tunnels for others), `docs/ENGINEERING.md` (gates and fuzzing),
 `DEPENDENCIES.md`, `NOTICE` (what was read and copied from Java I2P), `AGENTS.md`.
 
 MIT License.
