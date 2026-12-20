@@ -55,6 +55,11 @@ const FLOODFILL_REST: u64 = 15_000;
 /// The longest rest, as a number of doublings.
 const MAX_DOUBLINGS: u32 = 5;
 
+/// The extension of the profiles file beside the NetDB file.
+const PROFILES: &str = "profiles";
+/// The length of one saved profile: hash, tunnels joined, failures, when the last failure was.
+const PROFILE_LEN: usize = 32 + 4 + 4 + 8;
+
 /// With this many proven routers to choose from, others get a chance only now and then.
 const ENOUGH_PROVEN: usize = 5;
 
@@ -120,6 +125,14 @@ pub fn utc_date(now: u64) -> String {
     let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     format!("{year:04}{month:02}{day:02}")
+}
+
+/// Writes a file so that a crash while writing does not cost the old one.
+fn write_whole(path: &Path, data: &[u8]) -> Result<()> {
+    let partial = path.with_extension("part");
+    std::fs::write(&partial, data)?;
+    std::fs::rename(partial, path)?;
+    Ok(())
 }
 
 /// Whether a router info has an NTCP2 address whose IV is not 16 bytes.
@@ -394,7 +407,8 @@ impl NetDb {
         self.banned.retain(|_, until| *until > now);
     }
 
-    /// Writes all routers into one file: each with its two-byte length.
+    /// Writes all routers into one file, each with its two-byte length, and what each router
+    /// did for us into a file beside it with the extension `profiles`.
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut out = Vec::new();
         for info in self.routers.values() {
@@ -403,15 +417,21 @@ impl NetDb {
                 out.extend_from_slice(info.as_bytes());
             }
         }
-        // A crash while writing must not cost us the old file.
-        let partial = path.with_extension("part");
-        std::fs::write(&partial, out)?;
-        std::fs::rename(partial, path)?;
-        Ok(())
+        write_whole(path, &out)?;
+        // What routers did for us, as Java I2P keeps its profiles: after a restart we still
+        // prefer those that served us and leave alone those that kept failing.
+        let mut profiles = Vec::new();
+        for (hash, profile) in &self.profiles {
+            profiles.extend_from_slice(&hash.0);
+            profiles.extend_from_slice(&profile.accepted.to_be_bytes());
+            profiles.extend_from_slice(&profile.failures.to_be_bytes());
+            profiles.extend_from_slice(&profile.failed_at.to_be_bytes());
+        }
+        write_whole(&path.with_extension(PROFILES), &profiles)
     }
 
-    /// Reads what [`NetDb::save`] wrote, checking every signature again. A damaged or missing file
-    /// only means fewer routers.
+    /// Reads what [`NetDb::save`] wrote, checking every signature again, and the profiles beside
+    /// it. A damaged or missing file only means fewer routers.
     pub fn load(&mut self, path: &Path, now: u64) -> usize {
         let data = std::fs::read(path).unwrap_or_default();
         let mut reader = crate::wire::Reader::new(&data);
@@ -420,6 +440,16 @@ impl NetDb {
             if let Ok(info) = RouterInfo::parse(raw) {
                 kept += usize::from(self.add(info, now));
             }
+        }
+        let profiles = std::fs::read(path.with_extension(PROFILES)).unwrap_or_default();
+        for record in profiles.as_chunks::<PROFILE_LEN>().0 {
+            let field = |at: usize| -> [u8; 4] { record[at..at + 4].try_into().unwrap_or_default() };
+            let profile = Profile {
+                accepted: u32::from_be_bytes(field(32)),
+                failures: u32::from_be_bytes(field(36)),
+                failed_at: u64::from_be_bytes(record[40..].try_into().unwrap_or_default()),
+            };
+            self.profiles.insert(Hash(record[..32].try_into().unwrap_or_default()), profile);
         }
         kept
     }

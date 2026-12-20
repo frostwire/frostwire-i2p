@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - What routers did for us survives a restart, as Java I2P keeps its peer profiles:
+    NetDb::save also writes netdb.profiles beside netdb.dat, and load reads it, so a
+    restarted router still prefers routers that served it and lets failing ones rest.
+
   - A banlist, as Java I2P keeps: a router that publishes a broken NTCP2 address is banned
     for 15 minutes, one dated further ahead than our clock allows for an hour (once we have
     run an hour), one of another network for a day. A banned router is forgotten and gets

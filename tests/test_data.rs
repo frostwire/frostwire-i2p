@@ -231,6 +231,7 @@ fn test_netdb_survives_saving_and_a_damaged_file_costs_only_routers() {
     std::fs::write(&path, raw).unwrap();
     assert_eq!(NetDb::default().load(&path, NOW_MS), 18);
     std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(path.with_extension("profiles")).unwrap();
     assert_eq!(NetDb::default().load(&path, NOW_MS), 0);
     let target = Hash([5; 32]);
     let near = netdb.closest_floodfills(&target, 5, &HashSet::new(), NOW_MS);
@@ -549,4 +550,33 @@ fn test_routers_that_misbehave_are_banned_for_a_while_as_in_java_i2p() {
     assert!(netdb.get(&keys.public().hash()).is_none(), "a banned router is forgotten");
     netdb.expire(later + 25 * 3_600_000);
     assert!(!netdb.banned(&keys.public().hash(), later + 25 * 3_600_000));
+}
+
+#[test]
+fn test_what_routers_did_for_us_survives_a_restart_as_in_java_i2p() {
+    let mut netdb = NetDb::new(Hash([0; 32]));
+    let routers: Vec<RouterInfo> = (0..20).map(|number| describe(&Keys::router(), number, "PR")).collect();
+    for info in &routers {
+        assert!(netdb.add(info.clone(), NOW_MS));
+    }
+    let proven: HashSet<Hash> = routers[..6].iter().map(RouterInfo::hash).collect();
+    for hash in &proven {
+        netdb.succeeded(hash);
+    }
+    let failing = routers[6].hash();
+    for _ in 0..3 {
+        netdb.failed(&failing, NOW_MS);
+    }
+    let path = std::env::temp_dir().join(format!("i2p-profiles-{}", std::process::id()));
+    netdb.save(&path).unwrap();
+    let mut restarted = NetDb::new(Hash([0; 32]));
+    assert_eq!(restarted.load(&path, NOW_MS + 1000), 20);
+    let (skip, restricted) = (HashSet::new(), HashSet::new());
+    let picks: Vec<Hash> =
+        (0..400).filter_map(|_| restarted.pick_hop(&skip, &restricted, None, false, NOW_MS + 1000)).collect();
+    // Routers that served us are preferred, and one that kept failing still rests.
+    assert!(picks.iter().filter(|hash| proven.contains(hash)).count() > 300);
+    assert!(!picks.contains(&failing));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(path.with_extension("profiles")).unwrap();
 }
