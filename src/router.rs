@@ -358,6 +358,12 @@ pub struct Status {
     pub peers: usize,
     /// Links that other routers opened since the start; see [`Config::listen`].
     pub links_accepted: u64,
+    /// Those of them over NTCP2. A router that others can reach gets these and
+    /// [`Status::ssu2_links_accepted`] both; with only one, a firewall or gateway lets the other
+    /// transport through only one way.
+    pub ntcp2_links_accepted: u64,
+    /// Those of them over SSU2.
+    pub ssu2_links_accepted: u64,
     /// Open links over SSU2, I2P's transport over UDP. The rest are NTCP2, over TCP.
     pub ssu2_links: usize,
     /// Whether others reach our UDP port, as the last peer test found; None before one ended.
@@ -816,6 +822,8 @@ struct Driver {
     door: Arc<Door>,
     /// Links that others opened.
     accepted: u64,
+    /// Those of them over SSU2.
+    accepted_udp: u64,
     /// Our router info, for handshakes.
     info: RouterInfo,
     /// When it was signed.
@@ -928,6 +936,7 @@ impl Driver {
             keys,
             door: Arc::new(Door::new(transport, info.hash(), iv)),
             accepted: 0,
+            accepted_udp: 0,
             info,
             renewed: Instant::now(),
             core,
@@ -1202,10 +1211,11 @@ impl Driver {
         self.links.insert(router, LinkTask { generation, way, dialed: Some(Instant::now()) });
     }
 
-    /// Whether to take a router that dialed us. Makes room for it if so.
-    fn admit(&mut self, info: RouterInfo) -> bool {
+    /// Whether to take a router that dialed us over a transport. Makes room for it if so.
+    fn admit(&mut self, info: RouterInfo, transport: Transport) -> bool {
         let (router, now) = (info.hash(), now_ms());
         self.accepted += 1;
+        self.accepted_udp += u64::from(transport == Transport::Ssu2);
         if self.accepted == 1 {
             self.renew(); // Now we know that the address we publish works.
         }
@@ -1234,7 +1244,7 @@ impl Driver {
         events: &mpsc::Sender<Event>,
     ) {
         let router = info.hash();
-        if !self.admit(info) {
+        if !self.admit(info, Transport::Ntcp2) {
             return;
         }
         self.generation += 1;
@@ -1330,7 +1340,7 @@ impl Driver {
                 }
                 Output::Accepted { id, info } => {
                     let router = info.hash();
-                    if self.admit(*info) {
+                    if self.admit(*info, Transport::Ssu2) {
                         self.generation += 1;
                         let way = Way::Udp { id, up: true };
                         self.links
@@ -1521,6 +1531,7 @@ impl Driver {
         let counters = self.core.counters();
         let ready = self.core.ready();
         let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.public);
+        let accepted_udp = self.accepted_udp;
         let ssu2_links = self.udp.as_ref().map_or(0, |udp| udp.endpoint.sessions());
         let udp_reachability = self.udp_tested.map(|(_, result, _)| result);
         let ipv6_reachability = self.udp6_tested.map(|(_, result, _)| result);
@@ -1542,6 +1553,8 @@ impl Driver {
             status.tunnels_ready = ready;
             status.peers = counters.links;
             status.links_accepted = accepted;
+            status.ntcp2_links_accepted = accepted - accepted_udp;
+            status.ssu2_links_accepted = accepted_udp;
             status.ssu2_links = ssu2_links;
             status.udp_reachability = udp_reachability;
             status.ipv6_reachability = ipv6_reachability;

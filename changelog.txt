@@ -1,5 +1,8 @@
 0.1.7 unreleased
 
+  - Status counts links that others opened over NTCP2 and over SSU2 separately, so you
+    can tell whether others reach the router on both transports.
+
   - Keep exploring until the router knows 3,000 others, as Java I2P does: every 10 s
     below 800, every 30 s in the first hour, every 55 s below 1,600, then every 15
     minutes. Exploring used to stop at 1,500. While fewer than 250 floodfills are known

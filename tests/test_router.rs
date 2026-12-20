@@ -556,6 +556,7 @@ fn test_others_can_dial_a_router_that_listens() {
     let (mut reader, _writer) = knock(&runtime, &info, &stranger);
     let status = wait(&router, |status| status.links_accepted == 1 && status.peers == 13);
     assert_eq!(status.known_routers, 13);
+    assert_eq!((status.ntcp2_links_accepted, status.ssu2_links_accepted), (1, 0));
     // It dials again because its old link is gone, whatever we think. The new one counts.
     let (mut again, writer) = knock(&runtime, &info, &stranger);
     assert!(ends(&runtime, &mut reader), "the old link has to go");
@@ -621,6 +622,7 @@ fn test_others_can_dial_a_router_that_listens_over_ssu2() {
     assert!(up, "the handshake never ended");
     let status = wait(&router, |status| status.links_accepted == 1 && status.ssu2_links == 1);
     assert_eq!((status.peers, status.known_routers), (13, 13));
+    assert_eq!((status.ntcp2_links_accepted, status.ssu2_links_accepted), (0, 1));
     router.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
