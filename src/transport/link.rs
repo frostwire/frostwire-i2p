@@ -66,7 +66,7 @@ pub async fn dial(
         let mut padding = vec![0; padding];
         socket.read_exact(&mut padding).await?;
         if skew.unsigned_abs() > u64::from(MAX_SKEW) {
-            return Err(Error::Network(format!("clocks differ by {skew} s")));
+            return Err(Error::Skew(skew));
         }
         let (message3, sealer, opener) = state.finish(&padding)?;
         socket.write_all(&message3).await?;

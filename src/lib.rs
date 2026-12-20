@@ -357,6 +357,7 @@
 //! Everything that can fail returns [`Error`].
 #![forbid(unsafe_code)]
 
+pub mod clock;
 #[doc(hidden)]
 pub mod core;
 #[doc(hidden)]

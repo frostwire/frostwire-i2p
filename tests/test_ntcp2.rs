@@ -93,6 +93,12 @@ async fn test_a_responder_that_misbehaves_is_an_error() {
     }
 }
 
+#[tokio::test]
+async fn test_a_responder_whose_clock_is_off_tells_by_how_much() {
+    // It says it is an hour behind: our clock can learn from that even though the link fails.
+    assert!(matches!(meet(Fault::WrongClock).await.0, Err(i2p::Error::Skew(-3600))));
+}
+
 #[test]
 fn test_blocks_that_lie_about_their_length_are_errors() {
     assert!(read_blocks(&[3, 0, 9, 1]).is_err());

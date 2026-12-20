@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -718,8 +718,7 @@ impl std::fmt::Debug for Router {
 
 /// Milliseconds since the epoch.
 pub(crate) fn now_ms() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    crate::clock::SHARED.now_ms()
 }
 
 /// News from the tasks.
@@ -1206,8 +1205,14 @@ impl Driver {
         let abort = self.tasks.spawn(async move {
             if let Some((at, peer)) = target {
                 let clock = || seconds(now_ms());
-                if let Ok((reader, writer, _)) = link::dial(at, &peer, &door.keys, &our_info, clock).await {
-                    run_link(router, generation, reader, writer, &shared, &events).await;
+                match link::dial(at, &peer, &door.keys, &our_info, clock).await {
+                    Ok((reader, writer, skew)) => {
+                        crate::clock::SHARED.sample(router, skew);
+                        run_link(router, generation, reader, writer, &shared, &events).await;
+                    }
+                    // A wrong clock of ours is what most such failures mean, once enough routers say so.
+                    Err(Error::Skew(skew)) => crate::clock::SHARED.sample(router, skew),
+                    Err(_) => {}
                 }
             }
             // The driver may have stopped listening.

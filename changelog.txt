@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - The router corrects its clock from the routers it dials, as Java I2P does without a
+    time server: once five agree, it shifts by the mean of the middle half of their skews
+    (10 s or more, at most every 10 minutes), so a computer with a wrong clock still gets
+    links. New module clock (Clock, SHARED); a dial refused for skew is Error::Skew.
+
   - Exploratory tunnels have Java I2P's lengths: inbound two hops plus none or one at
     random, outbound three (both were two). Core::trace gives each tunnel's hop count.
 

@@ -31,6 +31,8 @@ pub enum Error {
     Stopped,
     /// An operation took too long.
     Timeout,
+    /// A peer's clock is this many seconds ahead of ours, too far to talk to it.
+    Skew(i64),
 }
 
 /// Shorthand for results with this crate's [`Error`].
@@ -54,6 +56,7 @@ impl fmt::Display for Error {
             Self::Network(what) => write!(f, "network: {what}"),
             Self::Stopped => write!(f, "the router is stopped"),
             Self::Timeout => write!(f, "timed out"),
+            Self::Skew(seconds) => write!(f, "clocks differ by {seconds} s"),
         }
     }
 }
