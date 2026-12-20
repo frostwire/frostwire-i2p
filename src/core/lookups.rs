@@ -11,7 +11,8 @@ use super::{ClientId, Core, TagUse};
 use crate::crypto::{random, random_below};
 use crate::data::{Destination, Hash, LeaseSet};
 use crate::error::{Error, Result};
-use crate::i2np::{Body, Lookup, LookupKind, seconds};
+use crate::garlic::{Clove, seal_tagged};
+use crate::i2np::{Body, Lookup, LookupKind, Store, seconds};
 use crate::netdb::routing_key;
 
 /// How long we wait for one floodfill, in milliseconds.
@@ -107,7 +108,16 @@ pub(super) struct Lookups {
     floodfills_sought: Option<usize>,
     /// When an answer last came through the tunnels of each owner.
     heard: HashMap<Option<ClientId>, u64>,
+    /// Lookups that others sent us since the given time, by where the answers go.
+    asked: (u64, HashMap<(Hash, Option<u32>), usize>),
 }
+
+/// The most floodfills a search reply names, as Java I2P's `MAX_ROUTERS_RETURNED`.
+const MAX_REPLY_PEERS: usize = 3;
+/// How many lookups one asker may send us in [`ASKED_FOR`], as Java I2P's `LookupThrottler`.
+const MAX_LOOKUPS_HEARD: usize = 14;
+/// The span of [`MAX_LOOKUPS_HEARD`], in milliseconds.
+const ASKED_FOR: u64 = 180_000;
 
 /// Adds an entry, in place of the oldest if there are too many.
 fn remember<T>(names: &mut HashMap<Hash, T>, key: Hash, entry: T, age: impl Fn(&T) -> u64) {
@@ -119,6 +129,47 @@ fn remember<T>(names: &mut HashMap<Hash, T>, key: Hash, entry: T, age: impl Fn(&
 }
 
 impl Core {
+    /// Answers a router that asked us directly, as a Java I2P router that is no floodfill does:
+    /// a router info that we have, our own included, or else the floodfills closest to the key.
+    /// Lease sets we do not hand out, and we do not explore for others. Each asker gets
+    /// [`MAX_LOOKUPS_HEARD`] answers in [`ASKED_FOR`].
+    pub(super) fn lookup_received(&mut self, lookup: &Lookup) {
+        let (key, (router, tunnel)) = (lookup.key, lookup.reply_to);
+        if matches!(lookup.kind, LookupKind::Explore | LookupKind::Any) {
+            return;
+        }
+        let asked = &mut self.lookups.asked;
+        if self.now.saturating_sub(asked.0) >= ASKED_FOR {
+            *asked = (self.now, HashMap::new());
+        }
+        let count = asked.1.entry((router, tunnel)).or_default();
+        *count += 1;
+        if *count > MAX_LOOKUPS_HEARD {
+            return;
+        }
+        let info = if key == self.us() { Some(&self.info) } else { self.netdb.get(&key) };
+        let stored = info
+            .filter(|_| lookup.kind == LookupKind::Router)
+            .and_then(|info| Store::router(info, None).ok());
+        let body = stored.map_or_else(
+            || {
+                let skip: HashSet<Hash> = lookup.excluded.iter().copied().collect();
+                let peers = self.netdb.closest_floodfills(&key, MAX_REPLY_PEERS, &skip, self.now);
+                Body::SearchReply { key, peers, from: self.us() }
+            },
+            Body::Store,
+        );
+        let mut message = self.message(body);
+        if let Some((secret, tag)) = lookup.encrypt {
+            let garlic = seal_tagged(&secret, &tag, &[Clove::local(message)]);
+            message = self.message(Body::Garlic(garlic));
+        }
+        if let Some(tunnel) = tunnel {
+            message = self.message(Body::TunnelGateway { tunnel, inner: message.to_standard() });
+        }
+        self.send(router, message);
+    }
+
     /// A lease set we hold and that still has a usable lease.
     pub(super) fn lease_set(&self, key: &Hash) -> Option<&LeaseSet> {
         let now = seconds(self.now);

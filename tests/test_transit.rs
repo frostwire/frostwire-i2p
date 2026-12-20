@@ -12,7 +12,7 @@ use i2p::core::{Action, Core};
 use i2p::crypto::random;
 use i2p::data::{Hash, Keys};
 use i2p::garlic::open_tagged;
-use i2p::i2np::{Body, Message, seconds};
+use i2p::i2np::{Body, Lookup, LookupKind, Message, seconds};
 use i2p::tunnel::build::{Build, Direction, Hop};
 use i2p::tunnel::gateway::{Assembler, Delivery, Packer};
 use i2p::tunnel::layer::{Cell, peel};
@@ -635,4 +635,46 @@ fn test_a_router_that_uses_its_whole_share_for_a_while_refuses_new_tunnels() {
     }
     lone.others.rotate_left(3);
     assert_eq!(ask_endpoint(&mut lone).1, Some(vec![false]));
+}
+
+#[test]
+fn test_a_router_asked_directly_for_a_router_info_answers_as_java_i2p_does() {
+    let mut lone = Lone::new(64);
+    let (us, asker, known) = (lone.core.router_info().hash(), lone.others[0], lone.others[1]);
+    let expires = lone.now + 600_000;
+    let ask = |key: Hash, reply_to: (Hash, Option<u32>), kind: LookupKind, encrypt| {
+        let lookup = Lookup { key, reply_to, kind, excluded: Vec::new(), encrypt };
+        Message::new(expires, Body::Lookup(lookup))
+    };
+    let stored = |message: &Message| match &message.body {
+        Body::Store(store) => Some(store.key),
+        _ => None,
+    };
+    // Our own router info, and one we know.
+    let answer = lone.send(ask(us, (asker, None), LookupKind::Router, None), asker);
+    assert_eq!(answer.iter().map(stored).collect::<Vec<_>>(), [Some(us)]);
+    let answer = lone.send(ask(known, (asker, None), LookupKind::Router, None), asker);
+    assert_eq!(answer.iter().map(stored).collect::<Vec<_>>(), [Some(known)]);
+    // One we do not know: the floodfills closest to it.
+    let answer = lone.send(ask(Hash([9; 32]), (asker, None), LookupKind::Router, None), asker);
+    assert!(
+        matches!(&answer[..], [Message { body: Body::SearchReply { peers, from, .. }, .. }] if !peers.is_empty() && *from == us),
+        "{answer:?}"
+    );
+    // Into the tunnel the asker named, encrypted with the key it gave.
+    let (key, tag) = (random(), random());
+    let answer = lone.send(ask(us, (asker, Some(77)), LookupKind::Router, Some((key, tag))), asker);
+    let [Message { body: Body::TunnelGateway { tunnel: 77, inner }, .. }] = &answer[..] else {
+        panic!("{answer:?}")
+    };
+    let Body::Garlic(data) = Message::from_standard(inner).unwrap().body else { panic!("not garlic") };
+    let payload = open_tagged(&key, &data).unwrap();
+    assert_eq!(payload.cloves.iter().map(|clove| stored(&clove.message)).collect::<Vec<_>>(), [Some(us)]);
+    // Not being a floodfill, it does not explore for others.
+    assert!(lone.send(ask(Hash([9; 32]), (asker, None), LookupKind::Explore, None), asker).is_empty());
+    // Fourteen lookups in three minutes per asker, as Java I2P's LookupThrottler.
+    let other = lone.others[2];
+    let answered =
+        (0..20).filter(|_| !lone.send(ask(us, (other, None), LookupKind::Router, None), other).is_empty());
+    assert_eq!(answered.count(), 14);
 }

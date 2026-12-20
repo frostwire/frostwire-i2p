@@ -475,6 +475,7 @@ impl Core {
             Body::DeliveryStatus { id, .. } => self.delivered(id),
             Body::Garlic(data) => self.garlic(&data, via),
             Body::ShortBuild(records) => self.build_answered(message.id, &records),
+            Body::Lookup(lookup) if matches!(via, Via::Link) => self.lookup_received(&lookup),
             _ => {}
         }
     }

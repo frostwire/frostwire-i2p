@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - A router that asks us directly for a router info gets it, ours included, or else the
+    three floodfills closest to the key, into the tunnel it names and encrypted with the
+    key it gives, as a Java I2P router that is no floodfill answers. Each asker gets 14
+    answers in three minutes, as Java's LookupThrottler. Exploration lookups are dropped.
+
   - The router corrects its clock from the routers it dials, as Java I2P does without a
     time server: once five agree, it shifts by the mean of the middle half of their skews
     (10 s or more, at most every 10 minutes), so a computer with a wrong clock still gets
