@@ -56,6 +56,8 @@ pub struct Request {
     pub next_message: u32,
     /// Keys for the answer, the cells and, at an endpoint, the reply.
     pub keys: RecordKeys,
+    /// The creator's options for this hop, such as the bandwidth of proposal 168.
+    pub options: Mapping,
     /// The transcript hash after the record: associated data of the answer.
     hash: [u8; 32],
 }
@@ -87,7 +89,7 @@ pub fn open_request(us: &Hash, keys: &KeyPair, records: &[ShortRecord]) -> Resul
     let minutes = reader.u32()?;
     let lifetime = reader.u32()?;
     let next_message = reader.u32()?;
-    Mapping::read(&mut reader)?; // Options; none are defined for hops.
+    let options = Mapping::read(&mut reader)?;
     let role = match flags & (FLAG_GATEWAY | FLAG_ENDPOINT) {
         0 => Role::Participant,
         FLAG_GATEWAY => Role::Gateway,
@@ -106,6 +108,7 @@ pub fn open_request(us: &Hash, keys: &KeyPair, records: &[ShortRecord]) -> Resul
         lifetime,
         next_message,
         keys,
+        options,
         hash: *noise.hash(),
     })
 }
@@ -113,9 +116,25 @@ pub fn open_request(us: &Hash, keys: &KeyPair, records: &[ShortRecord]) -> Resul
 /// Seals our answer into our record and adds our layer to the others. `code` 0 accepts; others
 /// refuse.
 pub fn answer(request: &Request, records: &mut [ShortRecord], code: u8) {
+    answer_with(request, records, code, &Mapping::default());
+}
+
+/// The same, with `options` for the creator, such as `b`, the bandwidth we grant in KB/s (proposal
+/// 168). Options too long for the answer are left out.
+pub fn answer_with(request: &Request, records: &mut [ShortRecord], code: u8, options: &Mapping) {
     let mut plain = [0; ANSWER_LEN];
-    // An empty mapping of options, random padding, and the code in the last byte.
-    if let Some(padding) = plain.get_mut(2..ANSWER_LEN - 1) {
+    // The mapping of options, random padding, and the code in the last byte.
+    let mut written = Vec::new();
+    options.write(&mut written);
+    if written.len() >= ANSWER_LEN {
+        written.clear();
+        Mapping::default().write(&mut written);
+    }
+    let start = written.len();
+    if let Some(head) = plain.get_mut(..start) {
+        head.copy_from_slice(&written);
+    }
+    if let Some(padding) = plain.get_mut(start..ANSWER_LEN - 1) {
         random_fill(padding);
     }
     if let Some(last) = plain.last_mut() {

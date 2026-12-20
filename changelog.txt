@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - Build records carry options both ways (proposal 168): Build::with_options writes a
+    mapping into each hop's record, hops read it as Request::options and answer with
+    hop::answer_with, and Build::read_answers returns each hop's code and options.
+
   - examples/router takes I2P_SHARE (KiB/s for others' tunnels, 257 or more for a P-class
     router) and prints floodfills, confirmed/sent RouterInfo stores and the clock correction.
 

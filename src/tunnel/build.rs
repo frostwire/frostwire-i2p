@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use super::layer::LayerKeys;
 use crate::crypto::{Key, KeyPair, Noise, chacha20_xor, hkdf2, random, random_below, random_id};
-use crate::data::Hash;
+use crate::data::{Hash, Mapping};
 use crate::error::{Error, Result};
 use crate::i2np::{SHORT_RECORD_LEN, ShortRecord};
 use crate::wire::Put;
@@ -76,6 +76,24 @@ pub struct Build {
     ours: Option<(usize, ShortRecord)>,
 }
 
+/// A hop's answer to a build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// 0 if the hop joined; anything else is a refusal (30, bandwidth, from today's routers).
+    pub code: u8,
+    /// What the hop says along with it, such as `b`, the bandwidth it grants in KB/s (proposal
+    /// 168).
+    pub options: Mapping,
+}
+
+impl Answer {
+    /// Whether the hop joined the tunnel.
+    #[must_use]
+    pub const fn joined(&self) -> bool {
+        self.code == 0
+    }
+}
+
 /// What the creator remembers about one hop.
 struct HopState {
     /// Where its record is.
@@ -119,6 +137,25 @@ impl Build {
     /// Prepares a build through `hops`, in order from the gateway. `now` is in seconds since the
     /// epoch.
     pub fn new(hops: &[Hop], direction: Direction, now: u32) -> Result<Self> {
+        Self::with_options(hops, direction, now, &[])
+    }
+
+    /// The same, with `options[i]` in the record of hop `i`, which no other hop can read; hops
+    /// beyond the end of `options` get none. Proposal 168 defines `m`, `r` and `l`, the minimum,
+    /// requested and (for an inbound gateway) most bandwidth for the tunnel, in KB/s. Options too
+    /// long for a record are an error.
+    ///
+    /// ```
+    /// use i2p::crypto::{KeyPair, random};
+    /// use i2p::data::{Hash, Mapping};
+    /// use i2p::tunnel::build::{Build, Direction, Hop};
+    ///
+    /// let hop = Hop { router: Hash(random()), key: *KeyPair::generate().public() };
+    /// let direction = Direction::Inbound { us: Hash(random()), tunnel: 7 };
+    /// let limit = [Mapping::of(&[("l", "25")])];
+    /// assert!(Build::with_options(&[hop], direction, 1_700_000_000, &limit).is_ok());
+    /// ```
+    pub fn with_options(hops: &[Hop], direction: Direction, now: u32, options: &[Mapping]) -> Result<Self> {
         let inbound = matches!(direction, Direction::Inbound { .. });
         let needed = hops.len() + usize::from(inbound);
         if hops.is_empty() || needed > MAX_RECORDS {
@@ -151,8 +188,15 @@ impl Build {
             plain.put_u32(now / 60);
             plain.put_u32(LIFETIME);
             plain.put_u32(if last { reply_id } else { random_id() });
-            plain.put_u16(0); // No options.
-            plain.put(&random::<{ PLAIN_LEN - 58 }>());
+            match options.get(at) {
+                Some(mapping) => mapping.write(&mut plain),
+                None => plain.put_u16(0),
+            }
+            if plain.len() > PLAIN_LEN {
+                return Err(Error::Invalid("build options longer than a record"));
+            }
+            let padding = PLAIN_LEN - plain.len();
+            plain.put(&random::<PLAIN_LEN>()[..padding]);
             let slot = take_slot();
             let (record, keys, hash) = seal_record(hop, &plain, flags == FLAG_ENDPOINT)?;
             records[slot] = record;
@@ -182,16 +226,25 @@ impl Build {
     /// [`Build::into_layers`] yields its keys. An altered record of ours is an error, because it
     /// may be someone probing who built the tunnel.
     pub fn read_replies(&self, records: &[ShortRecord]) -> Result<Vec<bool>> {
+        Ok(self.read_answers(records)?.iter().map(Answer::joined).collect())
+    }
+
+    /// Reads the answers in full: per hop, in order from the gateway, its code and options. The
+    /// same errors as [`Build::read_replies`].
+    pub fn read_answers(&self, records: &[ShortRecord]) -> Result<Vec<Answer>> {
         if records.len() != self.records.len() {
             return Err(Error::Invalid("number of build records"));
         }
         let mut records = records.to_vec();
-        let mut joined = vec![false; self.hops.len()];
+        let mut answers = vec![Answer { code: 0, options: Mapping::default() }; self.hops.len()];
         for (at, hop) in self.hops.iter().enumerate().rev() {
             // The hops after this one are already taken off; its own record is sealed by it.
             let record = records[hop.slot];
             let plain = crate::crypto::open(&hop.reply_key, hop.slot as u64, &hop.hash, &record)?;
-            joined[at] = plain.last() == Some(&0);
+            let code = plain.last().copied().ok_or(Error::Truncated)?;
+            // Options a hop garbled cost it nothing but them: its code still counts.
+            let options = Mapping::read(&mut crate::wire::Reader::new(&plain)).unwrap_or_default();
+            answers[at] = Answer { code, options };
             for earlier in &self.hops[..at] {
                 chacha20_xor(&hop.reply_key, earlier.slot as u64, &mut records[earlier.slot]);
             }
@@ -201,7 +254,7 @@ impl Build {
             Some((slot, original)) if records[slot] != original => {
                 Err(Error::Crypto("our own build record was altered"))
             }
-            _ => Ok(joined),
+            _ => Ok(answers),
         }
     }
 

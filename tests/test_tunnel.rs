@@ -232,6 +232,33 @@ fn test_hops_read_what_the_creator_wrote_and_the_creator_reads_their_answers() {
 }
 
 #[test]
+fn test_options_travel_from_the_creator_to_each_hop_and_back_as_proposal_168_has_them() {
+    use i2p::data::Mapping;
+    use i2p::tunnel::hop::{answer_with, open_request};
+    let (pairs, hops) = hops(3);
+    let direction = Direction::Inbound { us: Hash(random()), tunnel: 4 };
+    // Each hop sees only its own options: the gateway its limit, the others what they are asked.
+    let asked = [Mapping::of(&[("l", "25")]), Mapping::of(&[("m", "8"), ("r", "16")]), Mapping::default()];
+    let build = Build::with_options(&hops, direction, NOW, &asked).unwrap();
+    let mut records = build.records.clone();
+    for (at, (pair, hop)) in pairs.iter().zip(&hops).enumerate() {
+        let request = open_request(&hop.router, pair, &records).unwrap();
+        assert_eq!(request.options, asked[at], "hop {at}");
+        let granted =
+            if at == 2 { Mapping::default() } else { Mapping::of(&[("b", &(10 + at).to_string())]) };
+        answer_with(&request, &mut records, 0, &granted);
+    }
+    let answers = build.read_answers(&records).unwrap();
+    let granted: Vec<_> = answers.iter().map(|answer| answer.options.get("b")).collect();
+    assert_eq!(granted, [Some("10"), Some("11"), None]);
+    assert!(answers.iter().all(|answer| answer.code == 0 && answer.joined()));
+    // Options that do not fit in a record are an error, not a cut mapping.
+    let long = "x".repeat(200);
+    let too_long = [Mapping::of(&[("m", &long)])];
+    assert!(Build::with_options(&hops[..1], direction, NOW, &too_long).is_err());
+}
+
+#[test]
 fn test_hops_reject_records_that_break_the_rules() {
     use i2p::tunnel::hop::{Role, open_request};
     let (pair, us) = (KeyPair::generate(), Hash(random()));
