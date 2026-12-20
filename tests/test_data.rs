@@ -203,8 +203,9 @@ fn test_netdb_keeps_only_current_routers_of_this_network() {
         let options = Mapping::of(&[("netId", network), ("caps", "R"), ("router.version", "0.9.71")]);
         RouterInfo::create(&keys, published, &[], &options).unwrap()
     };
-    assert!(!netdb.add(make(NOW_MS, "3"), NOW_MS), "another network");
-    assert!(!netdb.add(make(NOW_MS + 600_000, "2"), NOW_MS), "from the future");
+    let mut stranger = NetDb::new(us);
+    assert!(!stranger.add(make(NOW_MS, "3"), NOW_MS), "another network");
+    assert!(!stranger.add(make(NOW_MS + 600_000, "2"), NOW_MS), "from the future, and banned for it");
     assert!(!netdb.add(make(NOW_MS - 20 * 86_400_000, "2"), NOW_MS), "from the past");
     assert!(netdb.is_empty());
     assert!(netdb.add(make(NOW_MS - 1000, "2"), NOW_MS));
@@ -516,4 +517,36 @@ fn test_hops_are_chosen_among_the_routers_java_i2p_would_choose() {
     let exploratory = count(true);
     let floodfills = exploratory.get(&Some(floodfill.hash())).copied().unwrap_or(0);
     assert!((40..=170).contains(&floodfills), "{exploratory:?}");
+}
+
+#[test]
+fn test_routers_that_misbehave_are_banned_for_a_while_as_in_java_i2p() {
+    let mut netdb = NetDb::new(Hash([0; 32]));
+    netdb.set_started(NOW_MS - 2 * 3_600_000);
+    let keys = Keys::router();
+    let make = |published: u64, network: &str, iv: &[u8]| {
+        let (key, iv) = (base64_encode(KeyPair::generate().public()), base64_encode(iv));
+        let options =
+            [("host", "11.9.9.9"), ("port", "4567"), ("s", key.as_str()), ("i", iv.as_str()), ("v", "2")];
+        let address = Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) };
+        let options = Mapping::of(&[("netId", network), ("caps", "PR"), ("router.version", "0.9.71")]);
+        RouterInfo::create(&keys, published, &[address], &options).unwrap()
+    };
+    // A broken NTCP2 address: fifteen minutes.
+    assert!(!netdb.add(make(NOW_MS, "2", &[7; 8]), NOW_MS));
+    assert!(netdb.banned(&keys.public().hash(), NOW_MS + 14 * 60_000));
+    assert!(!netdb.add(make(NOW_MS + 60_000, "2", &[7; 16]), NOW_MS + 60_000), "still banned");
+    assert!(netdb.add(make(NOW_MS + 16 * 60_000, "2", &[7; 16]), NOW_MS + 16 * 60_000));
+    // A clock far ahead of ours: an hour. Another network: a day.
+    let later = NOW_MS + 20 * 60_000;
+    assert!(!netdb.add(make(later + 30 * 60_000, "2", &[7; 16]), later));
+    assert!(netdb.banned(&keys.public().hash(), later + 59 * 60_000));
+    assert!(!netdb.banned(&keys.public().hash(), later + 61 * 60_000));
+    let later = later + 61 * 60_000;
+    assert!(netdb.add(make(later, "2", &[7; 16]), later));
+    assert!(!netdb.add(make(later + 1000, "3", &[7; 16]), later + 1000));
+    assert!(netdb.banned(&keys.public().hash(), later + 23 * 3_600_000));
+    assert!(netdb.get(&keys.public().hash()).is_none(), "a banned router is forgotten");
+    netdb.expire(later + 25 * 3_600_000);
+    assert!(!netdb.banned(&keys.public().hash(), later + 25 * 3_600_000));
 }

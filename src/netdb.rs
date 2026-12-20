@@ -40,6 +40,13 @@ const OLD_UDP_ONLY: u64 = 75 * 60_000;
 const SETTLED: u64 = 3_600_000;
 /// The length of an NTCP2 IV in base64.
 const IV_BASE64: usize = 24;
+/// How long a router with a broken address is banned, in milliseconds, as Java I2P.
+const BAN_BROKEN: u64 = 15 * 60_000;
+/// How long a router whose clock is far ahead of ours is banned, in milliseconds, as Java I2P.
+const BAN_SKEW: u64 = 3_600_000;
+/// How long a router of another network is banned, in milliseconds. Java I2P bans it until it
+/// restarts; a day keeps the list from growing without end.
+const BAN_OTHER_NETWORK: u64 = 24 * 3_600_000;
 /// How long a router rests after it failed, in milliseconds. Doubles with each further failure.
 const REST: u64 = 10 * 60_000;
 /// The same for a floodfill that missed a question. Only a few hold a given entry, so doing without
@@ -91,6 +98,8 @@ pub struct NetDb {
     ipv6: bool,
     /// When the router started, in milliseconds since the epoch.
     started: u64,
+    /// Routers we do not deal with, and until when.
+    banned: HashMap<Hash, u64>,
 }
 
 /// The key under which an entry is stored today: closeness changes at midnight UTC, so that nobody
@@ -111,6 +120,12 @@ pub fn utc_date(now: u64) -> String {
     let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     format!("{year:04}{month:02}{day:02}")
+}
+
+/// Whether a router info has an NTCP2 address whose IV is not 16 bytes.
+fn broken_address(info: &RouterInfo) -> bool {
+    let mut ntcp2 = info.addresses().iter().filter(|address| address.style == "NTCP2");
+    ntcp2.any(|address| address.options.get("i").is_some_and(|iv| iv.len() != IV_BASE64))
 }
 
 impl NetDb {
@@ -152,15 +167,54 @@ impl NetDb {
     fn current(&self, info: &RouterInfo, now: u64) -> bool {
         let age = now.saturating_sub(info.published());
         let settled = now.saturating_sub(self.started) >= SETTLED;
-        let ntcp2 = || info.addresses().iter().filter(|address| address.style == "NTCP2");
+        let ntcp2 = info.addresses().iter().any(|address| address.style == "NTCP2");
         let unreachable =
             info.addresses().is_empty() || info.caps().contains('U') || info.introduced().is_some();
-        let broken_iv =
-            ntcp2().any(|address| address.options.get("i").is_some_and(|iv| iv.len() != IV_BASE64));
         age <= self.age_limit(now)
             && !(age > OLD_UNREACHABLE && unreachable)
-            && !(settled && age > OLD_UDP_ONLY && ntcp2().next().is_none())
-            && !broken_iv
+            && !(settled && age > OLD_UDP_ONLY && !ntcp2)
+            && !broken_address(info)
+    }
+
+    /// How long to ban a router for what its router info says, as Java I2P does: one of another
+    /// network, one with a broken NTCP2 address, and, once we have run an hour, one dated
+    /// further ahead than our clock allows.
+    fn misbehaves(&self, info: &RouterInfo, now: u64) -> Option<u64> {
+        let settled = now.saturating_sub(self.started) >= SETTLED;
+        if info.options().get("netId") != Some(NETWORK_ID) {
+            Some(BAN_OTHER_NETWORK)
+        } else if broken_address(info) {
+            Some(BAN_BROKEN)
+        } else if settled && info.published() > now.saturating_add(MAX_FUTURE) {
+            Some(BAN_SKEW)
+        } else {
+            None
+        }
+    }
+
+    /// Bans a router until `until`: it is forgotten, and gets no link and no place in our tunnels.
+    ///
+    /// ```
+    /// use i2p::data::Hash;
+    ///
+    /// let mut netdb = i2p::netdb::NetDb::new(Hash([0; 32]));
+    /// netdb.ban(Hash([1; 32]), 2_000);
+    /// assert!(netdb.banned(&Hash([1; 32]), 1_999) && !netdb.banned(&Hash([1; 32]), 2_000));
+    /// ```
+    pub fn ban(&mut self, router: Hash, until: u64) {
+        self.routers.remove(&router);
+        let ban = self.banned.entry(router).or_default();
+        *ban = (*ban).max(until);
+    }
+
+    /// Whether a router is banned at `now`.
+    ///
+    /// ```
+    /// let netdb = i2p::netdb::NetDb::new(i2p::data::Hash([0; 32]));
+    /// assert!(!netdb.banned(&i2p::data::Hash([1; 32]), 0));
+    /// ```
+    pub fn banned(&self, router: &Hash, now: u64) -> bool {
+        self.banned.get(router).is_some_and(|until| *until > now)
     }
 
     /// Whether we reach IPv6 addresses too, and so routers that others reach only over IPv6.
@@ -177,10 +231,15 @@ impl NetDb {
     /// full, a router info takes the place of the oldest if it is newer.
     pub fn add(&mut self, info: RouterInfo, now: u64) -> bool {
         let hash = info.hash();
+        if Some(hash) == self.us || self.banned(&hash, now) {
+            return false;
+        }
+        if let Some(ban) = self.misbehaves(&info, now) {
+            self.ban(hash, now.saturating_add(ban));
+            return false;
+        }
         let known = self.routers.get(&hash);
-        if Some(hash) == self.us
-            || info.options().get("netId") != Some(NETWORK_ID)
-            || info.published() > now.saturating_add(MAX_FUTURE)
+        if info.published() > now.saturating_add(MAX_FUTURE)
             || !self.current(&info, now)
             || known.is_some_and(|known| known.published() >= info.published())
         {
@@ -269,6 +328,7 @@ impl NetDb {
             && info.identity().x25519().is_some()
             && info.dialable_on(self.ipv6)
             && !self.resting(&info.hash(), now)
+            && !self.banned(&info.hash(), now)
     }
 
     /// Up to `count` routers at random that `wanted` takes and that are not resting.
@@ -331,6 +391,7 @@ impl NetDb {
             }
         }
         self.profiles.retain(|hash, profile| self.routers.contains_key(hash) || profile.resting(now));
+        self.banned.retain(|_, until| *until > now);
     }
 
     /// Writes all routers into one file: each with its two-byte length.

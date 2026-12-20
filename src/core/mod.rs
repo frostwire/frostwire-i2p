@@ -300,7 +300,7 @@ impl Core {
         if self.links.contains_key(&router) {
             return true;
         }
-        if router == self.us() {
+        if router == self.us() || self.netdb.banned(&router, now) {
             return false;
         }
         // Others may open three quarters of our links, so that strangers cannot use them all up.
@@ -351,6 +351,9 @@ impl Core {
     fn open_link(&mut self, router: Hash, chosen: bool) -> bool {
         if self.links.contains_key(&router) {
             return true;
+        }
+        if self.netdb.banned(&router, self.now) {
+            return false;
         }
         let ipv6 = self.netdb.ipv6();
         let Some(info) = self.netdb.get(&router).filter(|info| info.reachable_on(ipv6)) else { return false };

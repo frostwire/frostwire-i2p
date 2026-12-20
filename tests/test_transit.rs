@@ -678,3 +678,12 @@ fn test_a_router_asked_directly_for_a_router_info_answers_as_java_i2p_does() {
         (0..20).filter(|_| !lone.send(ask(us, (other, None), LookupKind::Router, None), other).is_empty());
     assert_eq!(answered.count(), 14);
 }
+
+#[test]
+fn test_a_banned_router_gets_no_link() {
+    let mut lone = Lone::new(64);
+    let stranger = lone.others[3];
+    lone.core.netdb.ban(stranger, lone.now + 60_000);
+    assert!(!lone.core.link_offered(stranger, lone.now));
+    assert!(lone.core.link_offered(lone.others[4], lone.now));
+}

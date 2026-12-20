@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - A banlist, as Java I2P keeps: a router that publishes a broken NTCP2 address is banned
+    for 15 minutes, one dated further ahead than our clock allows for an hour (once we have
+    run an hour), one of another network for a day. A banned router is forgotten and gets
+    no link and no place in our tunnels. NetDb::ban and NetDb::banned.
+
   - Hops are chosen as Java I2P's TunnelPeerSelector chooses them: L-class routers are
     used again, routers without a bandwidth class are not, and exploratory tunnels leave
     floodfills out three times in four so that they can serve the NetDB.
