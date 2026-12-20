@@ -530,6 +530,29 @@ fn test_a_router_that_knows_few_floodfills_looks_for_more() {
 }
 
 #[test]
+fn test_exploratory_tunnels_have_the_lengths_java_i2p_gives_them() {
+    let mut net = Net::new(80, 1, 40);
+    let (mut inbound, mut outbound) = (HashSet::new(), HashSet::new());
+    for _ in 0..60 {
+        net.run(30, |_| false);
+        for line in net.cores[0].1.trace() {
+            let fields: Vec<&str> = line.split(',').collect();
+            if fields[0] == "T" && fields[1] == "-" {
+                let hops: usize = fields[7].parse().unwrap();
+                if fields[2] == "in" {
+                    inbound.insert(hops)
+                } else {
+                    outbound.insert(hops)
+                };
+            }
+        }
+    }
+    // Inbound two hops, sometimes three; outbound three.
+    assert_eq!(inbound, HashSet::from([2, 3]));
+    assert_eq!(outbound, HashSet::from([3]));
+}
+
+#[test]
 fn test_a_link_a_transport_needs_stays_open_however_idle() {
     let mut net = Net::new(60, 1, 60);
     assert!(net.run(30, |net| net.cores[0].1.ready()));

@@ -1,5 +1,8 @@
 0.1.7 unreleased
 
+  - Exploratory tunnels have Java I2P's lengths: inbound two hops plus none or one at
+    random, outbound three (both were two). Core::trace gives each tunnel's hop count.
+
   - The NetDB keeps router infos the way Java I2P does: for less long the more routers it
     knows (1 h plus 26 h x 90 / known, after the first hour), drops firewalled, address-less
     or introduced ones older than 54 minutes, UDP-only ones older than 75 minutes and

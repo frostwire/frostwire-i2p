@@ -47,8 +47,15 @@ pub(super) struct PoolSettings {
     pub length: usize,
 }
 
-/// The pool for our own lookups.
+/// The pool for our own lookups and publications. Its length is set per direction, see
+/// [`exploratory_length`].
 const EXPLORATORY: PoolSettings = PoolSettings { quantity: 2, length: 2 };
+
+/// Hops of an exploratory tunnel, as in Java I2P: two inbound plus none or one at random, three
+/// outbound.
+fn exploratory_length(inbound: bool) -> usize {
+    if inbound { 2 + crate::crypto::random_below(2) } else { 3 }
+}
 
 /// How long to wait before all routers get another chance once more, in milliseconds.
 const START_OVER_PAUSE: u64 = 15_000;
@@ -151,7 +158,7 @@ impl Tunnels {
             let owner = tunnel.owner.map_or("-".to_owned(), |owner| owner.to_string());
             let delay = tunnel.delay.map_or(String::new(), |delay| delay.to_string());
             let left = tunnel.expires.saturating_sub(now);
-            format!("T,{owner},{way},{id},{delay},{},{left}", tunnel.failures)
+            format!("T,{owner},{way},{id},{delay},{},{left},{}", tunnel.failures, tunnel.hops.len())
         };
         out.extend(self.inbound.values().map(|tunnel| line("in", tunnel.entry_id, tunnel)));
         out.extend(self.outbound.iter().map(|(id, tunnel)| line("out", *id, tunnel)));
@@ -223,7 +230,8 @@ impl Core {
                 let wanted = if missing == 0 { 0 } else { (missing + 1).min(MAX_PARALLEL) };
                 for _ in building..wanted {
                     if self.tunnels.pending.len() < MAX_BUILDS {
-                        self.start_build(owner, inbound, pool.length);
+                        let length = if owner.is_none() { exploratory_length(inbound) } else { pool.length };
+                        self.start_build(owner, inbound, length);
                     }
                 }
             }
