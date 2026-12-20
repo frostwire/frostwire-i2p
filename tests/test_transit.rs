@@ -10,10 +10,11 @@ mod common;
 use common::net::{Net, describe};
 use i2p::core::{Action, Core};
 use i2p::crypto::random;
+use i2p::data::Mapping;
 use i2p::data::{Hash, Keys};
 use i2p::garlic::open_tagged;
 use i2p::i2np::{Body, Lookup, LookupKind, Message, seconds};
-use i2p::tunnel::build::{Build, Direction, Hop};
+use i2p::tunnel::build::{Answer, Build, Direction, Hop};
 use i2p::tunnel::gateway::{Assembler, Delivery, Packer};
 use i2p::tunnel::layer::{Cell, peel};
 
@@ -131,6 +132,36 @@ fn ask_endpoint(lone: &mut Lone) -> (Build, Option<Vec<bool>>, Hash) {
         build.read_replies(records).unwrap()
     });
     (build, answers, reply_gateway)
+}
+
+/// Asks the core to be the endpoint (or, with `gateway`, the inbound gateway) of a one-hop tunnel
+/// with `options` in its record, as the `at`-th of several requests, each through different
+/// routers so that none hits the per-router limit; returns its answer.
+fn ask_with(lone: &mut Lone, at: usize, options: &[(&str, &str)], gateway: bool) -> Answer {
+    let options = [Mapping::of(options)];
+    let (from, to) = (lone.others[2 * at], lone.others[2 * at + 1]);
+    let direction = if gateway {
+        Direction::Inbound { us: to, tunnel: 9 }
+    } else {
+        Direction::Outbound { reply_gateway: to, reply_tunnel: 77 }
+    };
+    let build = Build::with_options(&[lone.hop()], direction, seconds(lone.now), &options).unwrap();
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    let sent = lone.send_from(from, message, to);
+    let records = match &sent[0].body {
+        Body::ShortBuild(records) => records.clone(),
+        Body::TunnelGateway { inner, .. } => {
+            let Body::Garlic(garlic) = Message::from_standard(inner).unwrap().body else {
+                panic!("no garlic")
+            };
+            let (key, _) = build.reply_garlic.as_ref().unwrap();
+            let reply = open_tagged(key, &garlic).unwrap().cloves.remove(0).message;
+            let Body::BuildReply(records) = reply.body else { panic!("{reply:?}") };
+            records
+        }
+        other => panic!("{other:?}"),
+    };
+    build.read_answers(&records).unwrap().remove(0)
 }
 
 /// One cell carrying `messages`, with the creator's layers taken off in advance.
@@ -722,4 +753,35 @@ fn test_an_inbound_gateway_waits_a_moment_to_fill_a_cell_as_java_i2p() {
     let whole = Assembler::default().push(&cell, lone.now).unwrap();
     assert_eq!(whole, vec![(Delivery::Local, first), (Delivery::Local, second)]);
     assert!(!lone.core.busy());
+}
+
+#[test]
+fn test_a_hop_grants_bandwidth_as_java_i2p_does_when_the_creator_asks_for_it() {
+    // A share of 64 KiB/s: one tunnel gets at most a twentieth, 3276 B/s, so "b=3" (KB/s).
+    let mut lone = Lone::of(60, 64);
+    let mut at = 0;
+    let mut ask = |lone: &mut Lone, options: &[(&str, &str)], gateway: bool| {
+        at += 1;
+        let answer = ask_with(lone, at, options, gateway);
+        (answer.code, answer.options.get("b").map(str::to_owned))
+    };
+    let granted = |b: &str| (0, Some(b.to_owned()));
+    // Asked for nothing, it says nothing, as before proposal 168.
+    assert_eq!(ask(&mut lone, &[], false), (0, None));
+    assert_eq!(ask(&mut lone, &[("r", "2")], false), granted("2"), "less than the most: what was asked");
+    assert_eq!(ask(&mut lone, &[("r", "100")], false), granted("3"), "more: the most");
+    assert_eq!(
+        ask(&mut lone, &[("m", "1"), ("r", "16")], false),
+        granted("3"),
+        "r held to 4 m, then the most"
+    );
+    assert_eq!(ask(&mut lone, &[("m", "1"), ("r", "3")], false).0, 0);
+    // A minimum over a twentieth of the share, or a value that is no number, is refused.
+    assert_eq!(ask(&mut lone, &[("m", "4")], false), (30, None));
+    assert_eq!(ask(&mut lone, &[("r", "fast")], false), (30, None));
+    assert_eq!(ask(&mut lone, &[("m", "-1")], false), (30, None));
+    // The limit counts only at an inbound gateway, the one hop that may throttle the tunnel.
+    assert_eq!(ask(&mut lone, &[("l", "2")], true), granted("2"));
+    assert_eq!(ask(&mut lone, &[("l", "2")], false), (0, None));
+    assert_eq!(lone.transit().refused, 3);
 }

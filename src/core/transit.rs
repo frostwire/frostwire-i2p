@@ -13,11 +13,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{Core, Traffic, Via};
 use crate::data::Hash;
+use crate::data::Mapping;
 use crate::garlic::{Clove, seal_tagged};
 use crate::i2np::{Body, Message, ShortRecord, TUNNEL_DATA_LEN};
 use crate::tunnel::build::LIFETIME;
 use crate::tunnel::gateway::{Assembler, Delivery, Packer};
-use crate::tunnel::hop::{Request, Role, answer, open_request};
+use crate::tunnel::hop::{Request, Role, answer_with, open_request};
 use crate::tunnel::layer::{Cell, LayerKeys};
 
 /// The answer that accepts.
@@ -72,6 +73,13 @@ const BURST_SECONDS: u64 = 2;
 const RATE_WINDOW: u64 = 15_000;
 /// What Java I2P expects a tunnel to carry: 40 messages of 1 KiB in its ten minutes.
 const BYTES_PER_TUNNEL_PER_SECOND: u64 = 40 * 1024 / 600;
+/// Over how long the transit rate is averaged for the bandwidth a tunnel may have, in
+/// milliseconds, as Java I2P's 10-minute rate.
+const SLOW_RATE_WINDOW: u64 = 600_000;
+/// The most bandwidth one tunnel may have: this part of the share, as in Java I2P.
+const MAX_SHARE_PER_TUNNEL: u64 = 20;
+/// Proposal 168 counts bandwidth in KB/s of 1000 bytes.
+const KB: u64 = 1000;
 /// Bandwidth always left free when we take a tunnel, in bytes per second.
 const MIN_AVAILABLE: i64 = 4 * 1024;
 /// How long a cell is remembered to catch it coming again, in milliseconds: two such periods
@@ -171,6 +179,9 @@ pub(super) struct Transit {
     /// When the current rate window began and the bytes counted then, and the rate of the last
     /// whole window in bytes per second.
     rate: (u64, u64, u64),
+    /// The same over [`SLOW_RATE_WINDOW`]; until a window has passed, the rate is that since the
+    /// first one began.
+    slow_rate: (u64, u64, Option<u64>),
     /// The second in which requests were last counted, how many came in it, and from whom.
     requests: (u64, u32, HashMap<Hash, u32>),
     /// When the counts per router started, and how many accepted requests named each router as
@@ -220,6 +231,13 @@ impl Transit {
             self.rate = (now, self.stats.bytes, 0);
         } else if window >= RATE_WINDOW {
             self.rate = (now, self.stats.bytes, (self.stats.bytes - bytes) * 1000 / window);
+        }
+        let (start, bytes, _) = self.slow_rate;
+        let window = now.saturating_sub(start);
+        if start == 0 {
+            self.slow_rate = (now, self.stats.bytes, None);
+        } else if window >= SLOW_RATE_WINDOW {
+            self.slow_rate = (now, self.stats.bytes, Some((self.stats.bytes - bytes) * 1000 / window));
         }
         let elapsed = now.saturating_sub(self.refilled);
         self.refilled = now;
@@ -302,6 +320,58 @@ impl Transit {
         // Fullness in thousandths, to the 16th power by squaring four times.
         let refused = (0..4).fold(full, |x, _| x * x / 1000);
         i64::try_from(crate::crypto::random_below(1000)).unwrap_or(0) >= refused
+    }
+
+    /// The transit rate of the last ten minutes, in bytes per second.
+    fn slow_rate(&self, now: u64) -> u64 {
+        let (start, bytes, rate) = self.slow_rate;
+        rate.unwrap_or_else(|| {
+            let elapsed = now.saturating_sub(start);
+            (self.stats.bytes.saturating_sub(bytes) * 1000).checked_div(elapsed).unwrap_or(0)
+        })
+    }
+
+    /// What proposal 168 asks of a tunnel, decided as Java I2P's `BuildHandler` does. The creator
+    /// may give `m`, `r` and, to an inbound gateway, `l`: the minimum, requested and most
+    /// bandwidth in KB/s. A tunnel may have a twentieth of the share, and a quarter of what the
+    /// share leaves over the last ten minutes; we grant the requested bandwidth, at most four times
+    /// the minimum, within that and the limit. `Err` refuses: a value that is no number in range,
+    /// or a minimum we cannot give. `Ok(None)` means nothing was asked; `Ok(Some(b))` grants `b`
+    /// bytes per second.
+    fn bandwidth(&self, options: &Mapping, gateway: bool, now: u64) -> Result<Option<u64>, ()> {
+        let read = |key: &str| -> Result<u64, ()> {
+            options.get(key).map_or(Ok(0), |value| {
+                let kbps: i64 = value.parse().map_err(|_| ())?;
+                if !(0..=i64::from(i32::MAX) / 1000).contains(&kbps) {
+                    return Err(());
+                }
+                Ok(kbps.unsigned_abs() * KB)
+            })
+        };
+        let min = read("m")?;
+        let mut requested = read("r")?;
+        let limit = if gateway { read("l")? } else { 0 };
+        if min == 0 && requested == 0 && limit == 0 {
+            return Ok(None);
+        }
+        let most = self.share / MAX_SHARE_PER_TUNNEL;
+        if min > most {
+            return Err(());
+        }
+        let mut available = most.min(self.share.saturating_sub(self.slow_rate(now)) / 4);
+        if min > available {
+            return Err(());
+        }
+        if min > 0 && requested > 4 * min {
+            requested = 4 * min;
+        }
+        if requested > 0 && requested < available {
+            available = requested;
+        }
+        if limit > 0 && limit < available {
+            available = limit;
+        }
+        Ok(Some(available))
     }
 
     /// The share in KiB/s.
@@ -399,7 +469,18 @@ impl Core {
                 }
             }
         }
-        answer(&request, &mut records, if accepted { ACCEPT } else { REFUSE });
+        // Bandwidth the creator asks for (proposal 168) is weighed last, as in Java I2P.
+        let mut granted = Mapping::default();
+        if accepted {
+            match self.transit.bandwidth(&request.options, gateway, now) {
+                Ok(Some(bandwidth)) if bandwidth > 0 => {
+                    granted = Mapping(vec![("b".into(), (bandwidth / KB).to_string())]);
+                }
+                Ok(_) => {}
+                Err(()) => accepted = false,
+            }
+        }
+        answer_with(&request, &mut records, if accepted { ACCEPT } else { REFUSE }, &granted);
         if accepted {
             self.transit.stats.accepted += 1;
             let lifetime = u64::from(request.lifetime.min(LIFETIME)) * 1000;

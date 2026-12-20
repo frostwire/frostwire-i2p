@@ -1,5 +1,11 @@
 0.1.7 unreleased
 
+  - As a hop of others' tunnels, the router reads the bandwidth a creator asks for (proposal
+    168, m/r/l in KB/s) and decides as Java I2P's BuildHandler does: a tunnel may have a
+    twentieth of the share and a quarter of what the last ten minutes left of it; a larger
+    minimum, or a value that is no number in range, is refused; otherwise it grants the
+    request (at most 4x the minimum, within an inbound gateway's limit) and answers "b".
+
   - Build records carry options both ways (proposal 168): Build::with_options writes a
     mapping into each hop's record, hops read it as Request::options and answer with
     hop::answer_with, and Build::read_answers returns each hop's code and options.
