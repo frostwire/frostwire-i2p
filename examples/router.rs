@@ -7,6 +7,8 @@
 //! `cargo run --release --example router -- DATA_DIR [SAM_ADDRESS [LISTEN PUBLIC]]`; the address is
 //! 127.0.0.1:7656 unless given. LISTEN and PUBLIC are for [`Config::incoming`]. With `I2P_TRACE=FILE` it also writes a line about each stream and tunnel every
 //! second, each with the time in milliseconds in front: see `Stream::trace` and `Tunnels::trace`.
+//! With `I2P_SHARE=KIB` it shares that many KiB/s with tunnels of others ([`Config::share`]): 257
+//! or more makes it a P-class router, which others build through most. See `docs/TRANSIT.md`.
 
 use std::io::{Read as _, Write as _};
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -20,7 +22,7 @@ const PACE: Duration = Duration::from_secs(10);
 /// One line for people.
 fn describe(s: &Status) -> String {
     format!(
-        "{:>6} s {:?} ready={} links={} ssu2={} accepted={} (ntcp2 {}, ssu2 {}) routers={} tunnels={}/{} built={}/{} tests={}/{} destinations={} streams={} received={} sent={} public={} udp={} ipv6={} transit={} ({} accepted, {} refused, {} build responses queued, {} tunnels used, {} forwarding failures, {} bytes) {}",
+        "{:>6} s {:?} ready={} links={} ssu2={} accepted={} (ntcp2 {}, ssu2 {}) routers={} floodfills={} stores={}/{} clock={}ms tunnels={}/{} built={}/{} tests={}/{} destinations={} streams={} received={} sent={} public={} udp={} ipv6={} transit={} ({} accepted, {} refused, {} build responses queued, {} tunnels used, {} forwarding failures, {} bytes) {}",
         s.uptime.as_secs(),
         s.state,
         s.tunnels_ready,
@@ -30,6 +32,10 @@ fn describe(s: &Status) -> String {
         s.ntcp2_links_accepted,
         s.ssu2_links_accepted,
         s.known_routers,
+        s.floodfills,
+        s.router_info_stores_confirmed,
+        s.router_info_stores_sent,
+        i2p::clock::SHARED.offset_ms(),
         s.inbound_tunnels,
         s.outbound_tunnels,
         s.builds_succeeded,
@@ -59,6 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = args.next().ok_or("usage: router DATA_DIR [SAM_ADDRESS]")?;
     let at = args.next().unwrap_or_else(|| "127.0.0.1:7656".to_owned()).parse()?;
     let mut config = Config::new(data_dir).sam(at);
+    if let Some(share) = std::env::var("I2P_SHARE").ok().and_then(|share| share.parse().ok()) {
+        config = config.share(share);
+    }
     if let (Some(listen), Some(public)) = (args.next(), args.next()) {
         config = config.incoming(listen.parse()?, public.parse()?);
     }

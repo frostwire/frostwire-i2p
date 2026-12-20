@@ -1,5 +1,8 @@
 0.1.7 unreleased
 
+  - examples/router takes I2P_SHARE (KiB/s for others' tunnels, 257 or more for a P-class
+    router) and prints floodfills, confirmed/sent RouterInfo stores and the clock correction.
+
   - As the inbound gateway of others' tunnels, the router batches as Java I2P does: small
     messages wait up to 75 ms (router.batchFrequency) to share a cell, full cells and cells
     80% full go at once. Fewer half-empty 1 KiB cells, less of the share spent. New
