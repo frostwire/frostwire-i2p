@@ -210,8 +210,12 @@ fn test_an_inbound_gateway_cuts_messages_into_cells_for_the_next_hop() {
     let layers = build.into_layers();
     let inner = Message::new(lone.now + 60_000, Body::Data(vec![3; 3000])).to_standard();
     let gateway = Message::new(lone.now + 60_000, Body::TunnelGateway { tunnel, inner: inner.clone() });
-    let cells = lone.send(gateway, next.router);
-    assert_eq!(cells.len(), 4, "3000 bytes take four cells");
+    let mut cells = lone.send(gateway, next.router);
+    assert_eq!(cells.len(), 3, "full cells go at once");
+    lone.now += 80;
+    lone.core.tick(lone.now);
+    cells.extend(lone.collect(next.router));
+    assert_eq!(cells.len(), 4, "3000 bytes take four cells; the last waited for company");
     assert_eq!(lone.transit().active_total, 1);
     assert_eq!(lone.transit().builds_queued, 1);
     assert_eq!(lone.transit().forward_failures, 0);
@@ -454,7 +458,10 @@ fn test_an_endpoint_takes_what_its_tunnel_brings_for_its_own_router() {
     let (endpoint, ..) = ask_endpoint(&mut lone);
     let (tunnel, packed) = cells(endpoint, &[(Delivery::Tunnel(us, gateway.first_tunnel), status)]);
     let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new(packed[0]) });
-    let sent = lone.send(data, next.router);
+    assert!(lone.send(data, next.router).is_empty(), "a small message waits for company");
+    lone.now += 80;
+    lone.core.tick(lone.now);
+    let sent = lone.collect(next.router);
     assert!(matches!(sent[..], [Message { body: Body::TunnelData { .. }, .. }]), "{sent:?}");
 }
 
@@ -686,4 +693,33 @@ fn test_a_banned_router_gets_no_link() {
     lone.core.netdb.ban(stranger, lone.now + 60_000);
     assert!(!lone.core.link_offered(stranger, lone.now));
     assert!(lone.core.link_offered(lone.others[4], lone.now));
+}
+
+#[test]
+fn test_an_inbound_gateway_waits_a_moment_to_fill_a_cell_as_java_i2p() {
+    let mut lone = Lone::new(64);
+    let next = lone.other(6);
+    let build = lone.build(&[lone.hop(), next], Direction::Inbound { us: lone.others[7], tunnel: 31 });
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    assert_eq!(lone.send(message, next.router).len(), 1);
+    let tunnel = build.first_tunnel;
+    let layers = build.into_layers();
+    let small = |byte: u8| Message::new(lone.now + 60_000, Body::Data(vec![byte; 100])).to_standard();
+    let (first, second) = (small(1), small(2));
+    for inner in [&first, &second] {
+        let gateway = Message::new(lone.now + 60_000, Body::TunnelGateway { tunnel, inner: inner.clone() });
+        assert!(lone.send(gateway, next.router).is_empty(), "it waits for more");
+    }
+    assert!(lone.core.busy(), "and asks for short ticks meanwhile");
+    // Java I2P's router.batchFrequency: 75 ms. Both messages share one cell.
+    lone.now += 80;
+    lone.core.tick(lone.now);
+    let cells = lone.collect(next.router);
+    assert_eq!(cells.len(), 1);
+    let Body::TunnelData { data, .. } = &cells[0].body else { panic!("not a cell") };
+    let mut cell = **data;
+    layers[0].decrypt(&mut cell);
+    let whole = Assembler::default().push(&cell, lone.now).unwrap();
+    assert_eq!(whole, vec![(Delivery::Local, first), (Delivery::Local, second)]);
+    assert!(!lone.core.busy());
 }

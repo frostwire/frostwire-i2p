@@ -49,7 +49,13 @@ async fn emissary_builds_through_frostwire() {
     let mut pass = |i: usize, from: Hash, to: Hash, msg: Message| {
         let c = &mut net.cores[i].1;
         c.receive(from, decode(msg), now);
-        let mut sent = c.take_actions().into_iter().filter_map(|a| match a {
+        let mut actions = c.take_actions();
+        if c.busy() {
+            // An inbound gateway holds small messages 75 ms for company, as Java I2P does.
+            c.tick(now + 80);
+            actions.extend(c.take_actions());
+        }
+        let mut sent = actions.into_iter().filter_map(|a| match a {
             Action::Send(dest, msg, traffic) if dest == to => Some((msg, traffic)),
             _ => None,
         });

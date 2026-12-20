@@ -580,6 +580,7 @@ impl Core {
     pub fn tick(&mut self, now: u64) {
         self.now = now;
         self.tick_clients();
+        self.flush_batches();
         if now.saturating_sub(self.housekeeping) < 1000 {
             return;
         }
@@ -595,9 +596,10 @@ impl Core {
         self.publish();
     }
 
-    /// Whether streams need short ticks.
+    /// Whether streams, or messages waiting at the gateway of a tunnel of others, need short
+    /// ticks.
     pub fn busy(&self) -> bool {
-        self.clients.values().any(|client| client.streams() > 0)
+        self.clients.values().any(|client| client.streams() > 0) || self.batching()
     }
 
     /// Publishes our router info as Java I2P does: to the floodfills closest to it, each asked for a

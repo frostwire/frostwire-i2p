@@ -16,6 +16,8 @@ use crate::wire::{Put, Reader};
 
 /// What a cell can carry: everything but the IV, the checksum and the zero byte before the data.
 const CAPACITY: usize = TUNNEL_DATA_LEN - 16 - 4 - 1;
+/// A cell this full goes without waiting for more, as Java I2P's `FULL_ENOUGH_SIZE`.
+const FULL_ENOUGH: usize = CAPACITY * 80 / 100;
 /// Length of the instructions before a follow-on fragment.
 const FOLLOW_ON_LEN: usize = 7;
 /// Do not start a fragmented message in less room than this; begin a new cell instead.
@@ -125,6 +127,31 @@ impl Packer {
         cell[16..20].copy_from_slice(&checksum[..4]);
         self.cells.push(cell);
         self.current.clear();
+    }
+
+    /// Takes the cells ready to go, still without any layer: the full ones, and the one being
+    /// filled if it is 80% full, as Java I2P's `BatchedPreprocessor` sends one that is "full
+    /// enough". The rest stays for messages to come.
+    ///
+    /// ```
+    /// use i2p::tunnel::gateway::{Delivery, Packer};
+    ///
+    /// let mut packer = Packer::default();
+    /// packer.push(Delivery::Local, &[1; 100]).unwrap();
+    /// assert!(packer.take_ready().is_empty() && packer.waiting());
+    /// packer.push(Delivery::Local, &[2; 2000]).unwrap();
+    /// assert_eq!(packer.take_ready().len(), 2);
+    /// ```
+    pub fn take_ready(&mut self) -> Vec<Cell> {
+        if self.current.len() >= FULL_ENOUGH {
+            self.close();
+        }
+        std::mem::take(&mut self.cells)
+    }
+
+    /// Whether a cell is being filled.
+    pub fn waiting(&self) -> bool {
+        !self.current.is_empty()
     }
 
     /// Takes all cells, still without any layer.

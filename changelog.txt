@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - As the inbound gateway of others' tunnels, the router batches as Java I2P does: small
+    messages wait up to 75 ms (router.batchFrequency) to share a cell, full cells and cells
+    80% full go at once. Fewer half-empty 1 KiB cells, less of the share spent. New
+    Packer::take_ready and Packer::waiting; Core::busy is true while a batch waits.
+
   - What routers did for us survives a restart, as Java I2P keeps its peer profiles:
     NetDb::save also writes netdb.profiles beside netdb.dat, and load reads it, so a
     restarted router still prefers routers that served it and lets failing ones rest.

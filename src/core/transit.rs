@@ -41,6 +41,9 @@ const MAX_REQUESTS_PER_SENDER: u32 = 8;
 const COUNTED_FOR: u64 = 220_000;
 /// The fewest and the most requests per router in that time; between them, 1% of our tunnels.
 const PER_ROUTER: (usize, usize) = (4, 22);
+/// How long an inbound gateway waits for more messages to fill a cell, in milliseconds, as Java
+/// I2P's `router.batchFrequency`.
+const BATCH_DELAY: u64 = 75;
 /// How old a request may be, in minutes.
 const MAX_AGE_MINUTES: u32 = 8;
 /// How far ahead of our clock a request may be, in minutes.
@@ -141,6 +144,8 @@ struct Participant {
     expires: u64,
     /// At an endpoint: puts messages together.
     assembler: Assembler,
+    /// At a gateway: a cell being filled, and since when.
+    batch: Option<(Packer, u64)>,
 }
 
 /// The tunnels we are a hop of.
@@ -407,6 +412,7 @@ impl Core {
                 layer: LayerKeys::new(&request.keys.layer, &request.keys.iv),
                 expires: now + lifetime + GRACE,
                 assembler: Assembler::default(),
+                batch: None,
             };
             self.transit.tunnels.insert(request.receive_tunnel, participant);
         } else {
@@ -563,20 +569,58 @@ impl Core {
     /// A whole message for an inbound tunnel whose gateway we are: cut it into cells, add our
     /// layer, and send them down the tunnel.
     pub(super) fn transit_gateway(&mut self, id: u32, inner: &[u8]) {
-        let Some(participant) = self.transit.tunnels.get(&id).filter(|it| it.role == Role::Gateway) else {
+        let now = self.now;
+        let Some(participant) = self.transit.tunnels.get_mut(&id).filter(|it| it.role == Role::Gateway)
+        else {
             return;
         };
-        let (next, tunnel) = (participant.next_router, participant.next_tunnel);
-        let mut packer = Packer::default();
+        // As Java I2P's inbound gateways: small messages wait a moment for others to share a cell.
+        let (mut packer, since) = participant.batch.take().unwrap_or_else(|| (Packer::default(), now));
         if packer.push(Delivery::Local, inner).is_err() {
+            participant.batch = packer.waiting().then_some((packer, since));
             return;
         }
-        let mut cells = packer.finish();
+        let cells = packer.take_ready();
+        participant.batch = packer.waiting().then_some((packer, since));
+        self.send_gateway_cells(id, cells);
+    }
+
+    /// Sends the cells of gateway batches that have waited [`BATCH_DELAY`].
+    pub(super) fn flush_batches(&mut self) {
+        let now = self.now;
+        let due: Vec<u32> = self
+            .transit
+            .tunnels
+            .iter()
+            .filter(|(_, it)| {
+                it.batch.as_ref().is_some_and(|(_, since)| now.saturating_sub(*since) >= BATCH_DELAY)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            let batch = self.transit.tunnels.get_mut(&id).and_then(|it| it.batch.take());
+            if let Some((packer, _)) = batch {
+                self.send_gateway_cells(id, packer.finish());
+            }
+        }
+    }
+
+    /// Whether a gateway batch waits, and so short ticks are needed.
+    pub(super) fn batching(&self) -> bool {
+        self.transit.tunnels.values().any(|it| it.batch.is_some())
+    }
+
+    /// Encrypts cells at the gateway of tunnel `id` and sends them on, if the share allows.
+    fn send_gateway_cells(&mut self, id: u32, mut cells: Vec<Cell>) {
+        if cells.is_empty() {
+            return;
+        }
         let cost = CELL_COST.saturating_mul(cells.len() as u64);
         if !self.transit.spend(cost, self.now) {
             return;
         }
         let Some(participant) = self.transit.tunnels.get_mut(&id) else { return };
+        let (next, tunnel) = (participant.next_router, participant.next_tunnel);
         if !std::mem::replace(&mut participant.saw_data, true) {
             self.transit.stats.active_total += 1;
         }
