@@ -456,3 +456,38 @@ fn test_a_full_netdb_makes_room_for_newer_routers() {
     assert!(netdb.add(newer, NOW_MS + 1000));
     assert_eq!(netdb.len(), full);
 }
+
+#[test]
+fn test_a_tunnel_takes_no_two_routers_that_java_i2p_keeps_apart() {
+    let mut netdb = NetDb::new(Hash([0; 32]));
+    let make = |hosts: &[&str], port: &str, family: Option<&str>| {
+        let addresses: Vec<Address> = hosts
+            .iter()
+            .map(|host| {
+                let key = base64_encode(KeyPair::generate().public());
+                let iv = base64_encode(&[7; 16]);
+                let options =
+                    [("host", *host), ("port", port), ("s", key.as_str()), ("i", iv.as_str()), ("v", "2")];
+                Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) }
+            })
+            .collect();
+        let mut options = vec![("netId", "2"), ("caps", "PR"), ("router.version", "0.9.71")];
+        options.extend(family.map(|family| ("family", family)));
+        RouterInfo::create(&Keys::router(), NOW_MS, &addresses, &Mapping::of(&options)).unwrap()
+    };
+    let first = make(&["11.1.1.1", "2a00:1::1"], "1000", Some("acme"));
+    let kept_apart = [
+        make(&["12.1.1.1"], "2000", Some("acme")),          // one family
+        make(&["13.1.1.1"], "1000", None),                  // one port
+        make(&["11.1.9.9"], "3000", None),                  // one /16
+        make(&["14.1.1.1", "2a00:1:0:5::1"], "4000", None), // one IPv6 /32, on an address we do not dial
+    ];
+    let fine = make(&["15.1.1.1"], "5000", None);
+    for info in kept_apart.iter().chain([&first, &fine]) {
+        assert!(netdb.add(info.clone(), NOW_MS));
+    }
+    let skip = HashSet::from([first.hash()]);
+    for _ in 0..50 {
+        assert_eq!(netdb.pick_hop(&skip, &first.restrictions(), None, NOW_MS), Some(fine.hash()));
+    }
+}

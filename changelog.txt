@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - A tunnel takes no two routers that Java I2P keeps apart (MaskedIPSet): none from one
+    IPv4 /16 or IPv6 /32 on any of their addresses, not only the one we dial, none on
+    one port, and none of one declared family. New RouterInfo::restrictions;
+    NetDb::pick_hop takes that set.
+
   - A router that asks us directly for a router info gets it, ours included, or else the
     three floodfills closest to the key, into the tunnel it names and encrypted with the
     key it gives, as a Java I2P router that is no floodfill answers. Each asker gets 14

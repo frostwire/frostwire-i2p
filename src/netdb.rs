@@ -287,13 +287,14 @@ impl NetDb {
     pub fn pick_hop(
         &self,
         skip: &HashSet<Hash>,
-        networks: &HashSet<[u8; 5]>,
+        restricted: &HashSet<String>,
         only: Option<&[Hash]>,
         now: u64,
     ) -> Option<Hash> {
         let usable = |info: &&RouterInfo| {
             !skip.contains(&info.hash())
-                && info.network().is_some_and(|network| !networks.contains(&network))
+                && info.network().is_some()
+                && info.restrictions().is_disjoint(restricted)
                 && self.can_be_hop(info, now)
         };
         let usable: Vec<&RouterInfo> = match only {

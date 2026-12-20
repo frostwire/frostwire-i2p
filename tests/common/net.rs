@@ -58,9 +58,11 @@ pub struct Net {
 /// A router info like a real one's.
 pub fn describe(keys: &Keys, number: usize, caps: &str) -> RouterInfo {
     let host = format!("{}.{}.7.7", 11 + number / 200, number % 200);
+    // A port of its own: routers on one port are taken to be run by one operator.
+    let port = (10_000 + number % 50_000).to_string();
     let key = base64_encode(KeyPair::generate().public());
     let iv = base64_encode(&[7; 16]);
-    let options = [("host", host.as_str()), ("port", "9999"), ("s", &key), ("i", &iv), ("v", "2")];
+    let options = [("host", host.as_str()), ("port", port.as_str()), ("s", &key), ("i", &iv), ("v", "2")];
     let address = Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) };
     let options = Mapping::of(&[("caps", caps), ("netId", "2"), ("router.version", "0.9.71")]);
     RouterInfo::create(keys, u64::from(NOW) * 1000, &[address], &options).unwrap()

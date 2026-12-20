@@ -267,14 +267,17 @@ impl Core {
         let ours = self.links.iter().filter(|(_, link)| link.up && link.chosen);
         let linked: Vec<Hash> = ours.map(|(router, _)| *router).collect();
         let mut skip = HashSet::from([self.us()]);
-        let mut networks = HashSet::new();
+        // As Java I2P: no two hops from one /16, on one port or of one family.
+        let mut restricted = HashSet::new();
         let mut hops = Vec::with_capacity(length);
         // Start next to us, where the choice is smallest.
         for at in 0..length {
             let only = (at == 0).then_some(linked.as_slice());
-            let hop = self.netdb.pick_hop(&skip, &networks, only, self.now)?;
+            let hop = self.netdb.pick_hop(&skip, &restricted, only, self.now)?;
             skip.insert(hop);
-            networks.extend(self.netdb.get(&hop).and_then(crate::data::RouterInfo::network));
+            if let Some(info) = self.netdb.get(&hop) {
+                restricted.extend(info.restrictions());
+            }
             hops.push(hop);
         }
         if inbound {

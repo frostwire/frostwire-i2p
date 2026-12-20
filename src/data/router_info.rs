@@ -300,6 +300,50 @@ impl RouterInfo {
         self.dialable_on(ipv6) || self.introduced().is_some()
     }
 
+    /// What a tunnel must not share among its hops, as Java I2P's `MaskedIPSet`: the /16 of each
+    /// IPv4 address and the /32 of each IPv6 address, each port, since routers on one port are
+    /// likely run by one operator, and the declared family.
+    ///
+    /// ```
+    /// use i2p::data::{Address, Keys, Mapping, RouterInfo};
+    ///
+    /// let address = Address {
+    ///     cost: 10,
+    ///     style: "NTCP2".into(),
+    ///     options: Mapping::of(&[("host", "11.22.33.44"), ("port", "12345")]),
+    /// };
+    /// let options = Mapping::of(&[("netId", "2"), ("caps", "PR"), ("family", "acme")]);
+    /// let info = RouterInfo::create(&Keys::router(), 0, &[address], &options).unwrap();
+    /// let mut restrictions: Vec<String> = info.restrictions().into_iter().collect();
+    /// restrictions.sort();
+    /// assert_eq!(restrictions, ["4.11.22", "p12345", "xacme"]);
+    /// ```
+    pub fn restrictions(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for address in &self.0.addresses {
+            match address.options.get("host").and_then(|host| host.parse::<IpAddr>().ok()) {
+                Some(IpAddr::V4(v4)) => {
+                    let [a, b, ..] = v4.octets();
+                    out.insert(format!("4.{a}.{b}"));
+                }
+                Some(IpAddr::V6(v6)) => {
+                    let [a, b, c, d, ..] = v6.octets();
+                    out.insert(format!("6.{a:02x}{b:02x}{c:02x}{d:02x}"));
+                }
+                None => {}
+            }
+            if let Some(port) =
+                address.options.get("port").and_then(|port| port.parse::<u16>().ok()).filter(|p| *p > 0)
+            {
+                out.insert(format!("p{port}"));
+            }
+        }
+        if let Some(family) = self.options().get("family") {
+            out.insert(format!("x{family}"));
+        }
+        out
+    }
+
     /// The network of the address we would dial, so that a tunnel never takes two hops from one:
     /// a /16 in IPv4, a /32 in IPv6, told apart by the first byte.
     pub fn network(&self) -> Option<[u8; 5]> {
