@@ -31,6 +31,8 @@ pub struct Relay {
     pub deaf: bool,
     /// Builds it was asked to join.
     pub asked: usize,
+    /// The flags and options of each build record it read.
+    pub requests: Vec<(u8, Mapping)>,
     /// Exploratory lookups it answered.
     pub explored: usize,
     /// Lookups for floodfills near a random key: for a router that does not exist.
@@ -89,6 +91,7 @@ impl Net {
                         code: 0,
                         deaf: false,
                         asked: 0,
+                        requests: Vec::new(),
                         explored: 0,
                         sought: 0,
                     },
@@ -216,6 +219,7 @@ impl Net {
                 relay.asked += 1;
                 let crypto = relay.keys.crypto().unwrap();
                 let joined = join(us, crypto, &mut records, relay.code);
+                relay.requests.push((joined.flags, joined.options.clone()));
                 let (next, tunnel, id) = (joined.next_router, joined.next_tunnel, joined.next_message);
                 let garlic = joined.garlic.clone();
                 relay.tunnels.insert(joined.receive_tunnel, (joined, Assembler::default()));

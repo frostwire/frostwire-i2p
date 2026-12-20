@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 use common::net::Net;
 use i2p::core::{ClientId, ClientSettings, StreamHandle};
-use i2p::data::{Destination, Hash, Keys, Lease, LeaseSet};
+use i2p::data::{Destination, Hash, Keys, Lease, LeaseSet, Mapping};
 use i2p::i2np::Entry;
 use i2p::{Error, Result};
 use tokio::sync::{mpsc, oneshot};
@@ -581,5 +581,49 @@ fn test_a_datagram_client_can_reach_more_than_256_peers_over_time() {
         if i % 20 == 0 {
             net.run(40, |_| false);
         }
+    }
+}
+
+#[test]
+fn test_builds_ask_hops_for_bandwidth_as_java_i2p_does() {
+    let mut net = Net::new(60, 2, 60);
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let stream = connect(&mut net, &alice, bob.keys.public()).unwrap();
+    let mut other = bob.incoming.try_recv().unwrap();
+    let requests = |net: &Net| -> Vec<(u8, Mapping)> {
+        net.relays.values().flat_map(|relay| relay.requests.iter().cloned()).collect()
+    };
+    let kbps = |options: &Mapping, key: &str| options.get(key).map(|value| value.parse::<u64>().unwrap());
+    // Every inbound gateway gets a limit, at least 20 KB/s plus up to 40%, and no other hop does.
+    let seen = requests(&net);
+    assert!(seen.iter().any(|(flags, _)| *flags == 0x80));
+    for (flags, options) in &seen {
+        if *flags == 0x80 {
+            assert!(kbps(options, "l").is_some_and(|limit| limit >= 20), "{options:?}");
+        } else {
+            assert_eq!(options.get("l"), None);
+        }
+    }
+    // Quiet pools ask for no bandwidth.
+    assert!(seen.iter().all(|(_, options)| options.get("m").is_none()), "{seen:?}");
+    assert!(net.cores[0].1.counters().tunnels.granted > 0, "the hops' grants are counted");
+    // A client that carries over 7000 B/s per tunnel asks for about that: a minimum and a
+    // requested bandwidth on each hop, the minimum lower.
+    // Builds of a client pool come when its tunnels near their end, ten minutes on.
+    let data = vec![9; 400_000];
+    let mut busy = Vec::new();
+    let until = net.now + 25 * 60_000;
+    while net.now < until {
+        write(&mut net, 0, &stream, &data);
+        read(&mut net, &mut other, 2);
+        busy = requests(&net).into_iter().filter(|(_, options)| options.get("m").is_some()).collect();
+        if !busy.is_empty() {
+            break;
+        }
+    }
+    assert!(!busy.is_empty(), "a busy pool never asked for bandwidth");
+    for (_, options) in &busy {
+        let (min, requested) = (kbps(options, "m").unwrap(), kbps(options, "r").unwrap());
+        assert!(min >= 4 && min < requested, "{options:?}");
     }
 }

@@ -6,11 +6,11 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{ClientId, Core, TagUse, Via};
-use crate::crypto::random_id;
-use crate::data::{Hash, Lease};
+use crate::crypto::{random_below, random_id};
+use crate::data::{Hash, Lease, Mapping};
 use crate::garlic::{Clove, seal_tagged, seal_to_router};
 use crate::i2np::{Body, Message, ShortRecord, seconds};
-use crate::tunnel::build::{Build, Direction, Hop, LIFETIME};
+use crate::tunnel::build::{Answer, Build, Direction, Hop, LIFETIME};
 use crate::tunnel::gateway::{Assembler, Delivery, Packer};
 use crate::tunnel::layer::{Cell, LayerKeys, peel};
 
@@ -57,6 +57,13 @@ fn exploratory_length(inbound: bool) -> usize {
     if inbound { 2 + crate::crypto::random_below(2) } else { 3 }
 }
 
+/// Above this many bytes per second per tunnel, a pool asks hops for bandwidth (proposal 168), as
+/// Java I2P's `BuildRequestor` does.
+const BUSY_TUNNEL: u64 = 7000;
+/// The least an inbound gateway is allowed to pass, in bytes per second, before the random part:
+/// Java I2P's limit for tunnels that carry little.
+const MIN_GATEWAY_LIMIT: u64 = 20_000;
+
 /// How long to wait before all routers get another chance once more, in milliseconds.
 const START_OVER_PAUSE: u64 = 15_000;
 
@@ -83,6 +90,8 @@ struct Tunnel {
     delay: Option<u64>,
     /// Puts inbound messages together.
     assembler: Assembler,
+    /// Cells it carried, for the bandwidth its pool asks of hops.
+    cells: u64,
 }
 
 /// A build whose answers we wait for.
@@ -126,6 +135,9 @@ pub struct TunnelStats {
     pub tests_passed: u64,
     /// Tunnel tests that did not.
     pub tests_failed: u64,
+    /// Hops that joined and granted bandwidth (proposal 168's `b`), which today's Java routers
+    /// do when asked.
+    pub granted: u64,
 }
 
 /// All tunnels.
@@ -143,6 +155,9 @@ pub(super) struct Tunnels {
     stats: TunnelStats,
     /// When all routers last got another chance, in milliseconds.
     started_over: u64,
+    /// Per pool (owner, inbound): what its tunnels that ended carried, in bytes per second per
+    /// tunnel, as a running average.
+    carried: HashMap<(Owner, bool), u64>,
 }
 
 impl Tunnels {
@@ -307,7 +322,8 @@ impl Core {
             let Some(gateway) = reply.hops.first() else { return };
             Direction::Outbound { reply_gateway: *gateway, reply_tunnel: reply.entry_id }
         };
-        let Ok(build) = Build::new(&hops, direction, seconds(self.now)) else { return };
+        let options = self.bandwidth_options(owner, inbound, hops.len());
+        let Ok(build) = Build::with_options(&hops, direction, seconds(self.now), &options) else { return };
         if let Some((key, tag)) = &build.reply_garlic {
             self.expect_with(key.clone(), *tag, TagUse::Build);
         }
@@ -333,13 +349,65 @@ impl Core {
         }
     }
 
+    /// What a pool carries per tunnel, in bytes per second, as Java I2P's `getAvgBWPerTunnel`: the
+    /// mean of what its ended tunnels carried and what its current ones carry so far; a quarter of
+    /// the former while it has no tunnel, since then hops may have refused what it asked.
+    fn pool_bandwidth(&self, owner: Owner, inbound: bool) -> u64 {
+        let bandwidth = self.tunnels.carried.get(&(owner, inbound)).copied().unwrap_or(0);
+        let tunnels = if inbound { &self.tunnels.inbound } else { &self.tunnels.outbound };
+        let (mut count, mut cells, mut age) = (0, 0, 0);
+        for tunnel in tunnels.values().filter(|tunnel| tunnel.owner == owner) {
+            count += 1;
+            cells += tunnel.cells;
+            age += self.now.saturating_sub(tunnel.expires.saturating_sub(u64::from(LIFETIME) * 1000));
+        }
+        if count == 0 {
+            return bandwidth / 4;
+        }
+        match (1024 * 1000 * cells).checked_div(age) {
+            Some(rate) => u64::midpoint(bandwidth, rate / count),
+            None => bandwidth,
+        }
+    }
+
+    /// The options of each hop's record, as Java I2P's `BuildRequestor` writes them (proposal
+    /// 168): for a client pool that carries over 7000 B/s per tunnel, a minimum and a requested
+    /// bandwidth around that, different for each hop; for the gateway of an inbound tunnel, a limit
+    /// of three times that, at least 20 KB/s, plus up to 40% at random. In KB/s.
+    fn bandwidth_options(&self, owner: Owner, inbound: bool, hops: usize) -> Vec<Mapping> {
+        let carried = if owner.is_some() { self.pool_bandwidth(owner, inbound) } else { 0 };
+        let busy = carried > BUSY_TUNNEL;
+        let variance = 4 * carried / 10;
+        let random = |below: u64| random_below(usize::try_from(below).unwrap_or(usize::MAX).max(1)) as u64;
+        (0..hops)
+            .map(|at| {
+                let mut options = Vec::new();
+                if busy {
+                    let min = carried - random(variance);
+                    let requested = carried + variance + random(variance);
+                    options.push(("m".to_owned(), (min / 1000).to_string()));
+                    options.push(("r".to_owned(), (requested / 1000).to_string()));
+                }
+                if inbound && at == 0 {
+                    let limit = MIN_GATEWAY_LIMIT.max(carried * 3);
+                    let limit = limit + random(4 * limit / 10);
+                    options.push(("l".to_owned(), (limit / 1000).to_string()));
+                }
+                Mapping(options)
+            })
+            .collect()
+    }
+
     /// Reads the answers to a build.
     pub(super) fn build_answered(&mut self, id: u32, records: &[ShortRecord]) {
         let Some(pending) = self.tunnels.pending.remove(&id) else { return };
-        let Ok(joined) = pending.build.read_replies(records) else {
+        let Ok(answers) = pending.build.read_answers(records) else {
             self.tunnels.stats.refused += 1;
             return;
         };
+        let joined: Vec<bool> = answers.iter().map(Answer::joined).collect();
+        let granted = answers.iter().filter(|answer| answer.joined() && answer.options.get("b").is_some());
+        self.tunnels.stats.granted += granted.count() as u64;
         for (hop, joined) in pending.hops.iter().zip(&joined) {
             if *joined {
                 self.netdb.succeeded(hop);
@@ -362,6 +430,7 @@ impl Core {
             failures: 0,
             delay: None,
             assembler: Assembler::default(),
+            cells: 0,
         };
         if let Some(our_end) = pending.inbound {
             self.tunnels.inbound.insert(our_end, tunnel);
@@ -377,8 +446,22 @@ impl Core {
     /// Ends tunnels that are over, gives up on builds and tests, and starts tests.
     pub(super) fn expire_tunnels(&mut self) {
         let now = self.now;
-        self.tunnels.inbound.retain(|_, tunnel| tunnel.expires > now);
-        self.tunnels.outbound.retain(|_, tunnel| tunnel.expires > now);
+        // What the tunnels that end carried tells what their pools will ask of hops.
+        let lifetime = u64::from(LIFETIME) * 1000;
+        let carried = &mut self.tunnels.carried;
+        for (inbound, tunnels) in [(true, &mut self.tunnels.inbound), (false, &mut self.tunnels.outbound)] {
+            tunnels.retain(|_, tunnel| {
+                if tunnel.expires > now {
+                    return true;
+                }
+                let rate = 1024 * 1000 * tunnel.cells / lifetime;
+                carried
+                    .entry((tunnel.owner, inbound))
+                    .and_modify(|it| *it = (*it * 3 + rate) / 4)
+                    .or_insert(rate);
+                false
+            });
+        }
         let lost: Vec<u32> = self
             .tunnels
             .pending
@@ -585,6 +668,9 @@ impl Core {
         for cell in &mut cells {
             peel(&tunnel.layers, cell);
         }
+        if let Some(tunnel) = self.tunnels.outbound.get_mut(&id) {
+            tunnel.cells += cells.len() as u64;
+        }
         for cell in cells {
             let message = self.message(Body::TunnelData { tunnel: entry_id, data: Box::new(cell) });
             if !self.send(first, message) {
@@ -656,6 +742,7 @@ impl Core {
             return; // Only the last hop may speak into a tunnel.
         }
         peel(&tunnel.layers, &mut cell);
+        tunnel.cells += 1;
         let owner = tunnel.owner;
         let Ok(messages) = tunnel.assembler.push(&cell, self.now) else { return };
         for (delivery, message) in messages {

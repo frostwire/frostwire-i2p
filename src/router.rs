@@ -414,6 +414,9 @@ pub struct Status {
     pub builds_refused: u64,
     /// Those that nobody answered.
     pub builds_lost: u64,
+    /// Hops of our tunnels that granted bandwidth when asked (proposal 168's `b`): today's Java
+    /// routers do.
+    pub hops_granted_bandwidth: u64,
     /// Tunnel tests that came back.
     pub tests_passed: u64,
     /// Tunnel tests that did not.
@@ -1595,6 +1598,7 @@ impl Driver {
             status.builds_succeeded = counters.tunnels.built;
             status.builds_refused = counters.tunnels.refused;
             status.builds_lost = counters.tunnels.lost;
+            status.hops_granted_bandwidth = counters.tunnels.granted;
             status.tests_passed = counters.tunnels.tests_passed;
             status.tests_failed = counters.tunnels.tests_failed;
             status.destinations = counters.clients;

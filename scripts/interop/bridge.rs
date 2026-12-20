@@ -166,15 +166,20 @@ async fn frostwire_builds_through_emissary() {
         router: hash(&r.router_hash()),
         key: AsRef::<[u8]>::as_ref(&r.public_key()).try_into().unwrap(),
     };
-    let inbound = Build::new(&[hop(gw)], Direction::Inbound { us, tunnel: 42 }, seconds).unwrap();
+    // The bandwidth options our builds carry (proposal 168): a limit for an inbound gateway, a
+    // minimum and a requested bandwidth for a busy pool's hops. Emissary must take them.
+    let limit = [i2p::data::Mapping::of(&[("l", "25")])];
+    let inbound = Build::with_options(&[hop(gw)], Direction::Inbound { us, tunnel: 42 }, seconds, &limit).unwrap();
     let response = decode(join(gw, request(&inbound, now), &local));
     assert_eq!(response.id, inbound.reply_id);
     let Body::ShortBuild(records) = response.body else { panic!("missing inbound reply") };
     assert_eq!(inbound.read_replies(&records).unwrap(), [true]);
-    let outbound = Build::new(
+    let asked = i2p::data::Mapping::of(&[("m", "8"), ("r", "16")]);
+    let outbound = Build::with_options(
         &[hop(mid), hop(end)],
         Direction::Outbound { reply_gateway: us, reply_tunnel: 43 },
         seconds,
+        &[asked.clone(), asked],
     )
     .unwrap();
     let onward = join(mid, request(&outbound, now), &end.router());

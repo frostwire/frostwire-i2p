@@ -1,5 +1,11 @@
 0.1.7 unreleased
 
+  - The router's own builds ask hops for bandwidth as Java I2P's BuildRequestor does
+    (proposal 168): every inbound gateway gets a limit ("l", three times what the pool
+    carries per tunnel, at least 20 KB/s, plus up to 40%), and a client pool that carries over
+    7000 B/s per tunnel asks each hop for a minimum and a requested bandwidth around that.
+    Status::hops_granted_bandwidth counts the hops that answered "b"; examples/router prints it.
+
   - As the inbound gateway of others' tunnels, the router holds a tunnel to the limit its
     creator set (proposal 168's "l", in KB/s, with two seconds of it saved up at most), as the
     spec requires; messages over it are dropped and counted.

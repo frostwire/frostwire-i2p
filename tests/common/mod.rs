@@ -9,7 +9,7 @@ pub mod igd;
 pub mod net;
 
 use i2p::crypto::{KeyPair, Noise, chacha20_xor, open, seal};
-use i2p::data::Hash;
+use i2p::data::{Hash, Mapping};
 use i2p::i2np::ShortRecord;
 use i2p::tunnel::build::RecordKeys;
 use i2p::tunnel::layer::LayerKeys;
@@ -28,10 +28,13 @@ pub struct Joined {
     pub next_message: u32,
     pub layer: LayerKeys,
     pub garlic: Option<(i2p::crypto::Key, [u8; 8])>,
+    /// The creator's options for this hop.
+    pub options: Mapping,
 }
 
 /// The hop's side of a tunnel build, written from the specification: finds its record, answers
-/// with `code`, and encrypts the other records.
+/// with `code`, and encrypts the other records. Asked for bandwidth (proposal 168), it grants 5
+/// KB/s, as a Java router would answer "b".
 pub fn join(router: Hash, keys: &KeyPair, records: &mut [ShortRecord], code: u8) -> Joined {
     let slot = records.iter().position(|record| record[..16] == router.0[..16]).expect("a record for us");
     let mut noise = Noise::new("Noise_N_25519_ChaChaPoly_SHA256", keys.public());
@@ -47,8 +50,12 @@ pub fn join(router: Hash, keys: &KeyPair, records: &mut [ShortRecord], code: u8)
     let minutes = reader.u32().unwrap();
     assert_eq!(reader.u32().unwrap(), 600);
     let next_message = reader.u32().unwrap();
+    let options = Mapping::read(&mut reader).unwrap();
     let derived = RecordKeys::derive(noise.chaining_key(), flags & 0x40 != 0);
-    let mut answer = vec![0; 202];
+    let mut answer = Vec::new();
+    let asked = ["m", "r", "l"].iter().any(|key| options.get(key).is_some());
+    if asked && code == 0 { Mapping::of(&[("b", "5")]) } else { Mapping::default() }.write(&mut answer);
+    answer.resize(202, 0);
     answer[201] = code;
     let sealed = seal(&derived.reply, slot as u64, noise.hash(), &answer);
     assert!(open(&derived.reply, slot as u64, noise.hash(), &sealed).is_ok());
@@ -67,5 +74,6 @@ pub fn join(router: Hash, keys: &KeyPair, records: &mut [ShortRecord], code: u8)
         next_message,
         layer: LayerKeys::new(&derived.layer, &derived.iv),
         garlic: derived.garlic,
+        options,
     }
 }
