@@ -488,6 +488,32 @@ fn test_a_tunnel_takes_no_two_routers_that_java_i2p_keeps_apart() {
     }
     let skip = HashSet::from([first.hash()]);
     for _ in 0..50 {
-        assert_eq!(netdb.pick_hop(&skip, &first.restrictions(), None, NOW_MS), Some(fine.hash()));
+        assert_eq!(netdb.pick_hop(&skip, &first.restrictions(), None, false, NOW_MS), Some(fine.hash()));
     }
+}
+
+#[test]
+fn test_hops_are_chosen_among_the_routers_java_i2p_would_choose() {
+    let mut netdb = NetDb::new(Hash([0; 32]));
+    let (slow, floodfill) = (describe(&Keys::router(), 1, "LR"), describe(&Keys::router(), 2, "XfR"));
+    for (number, caps) in [(3, "R"), (4, "XfU"), (5, "KR"), (6, "PRG"), (7, "PRE")] {
+        assert!(netdb.add(describe(&Keys::router(), number, caps), NOW_MS));
+    }
+    assert!(netdb.add(slow.clone(), NOW_MS) && netdb.add(floodfill.clone(), NOW_MS));
+    let (skip, restricted) = (HashSet::new(), HashSet::new());
+    let count = |exploratory: bool| {
+        let mut counts = std::collections::HashMap::new();
+        for _ in 0..800 {
+            *counts.entry(netdb.pick_hop(&skip, &restricted, None, exploratory, NOW_MS)).or_insert(0) += 1;
+        }
+        counts
+    };
+    // A client tunnel takes either; an L router too.
+    let client = count(false);
+    assert_eq!(client.len(), 2, "{client:?}");
+    assert!(client[&Some(slow.hash())] > 300 && client[&Some(floodfill.hash())] > 300, "{client:?}");
+    // An exploratory tunnel leaves floodfills out three times in four.
+    let exploratory = count(true);
+    let floodfills = exploratory.get(&Some(floodfill.hash())).copied().unwrap_or(0);
+    assert!((40..=170).contains(&floodfills), "{exploratory:?}");
 }

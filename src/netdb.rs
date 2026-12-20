@@ -260,8 +260,12 @@ impl NetDb {
 
     /// Whether a router can be a hop of our tunnels.
     fn can_be_hop(&self, info: &RouterInfo, now: u64) -> bool {
+        // As Java I2P's TunnelPeerSelector: not too slow, congested or refusing tunnels, and
+        // with a bandwidth class at all. Unlike it, never a router that others must be introduced
+        // to: nothing says the hop before it could reach it.
         info.version() >= MIN_VERSION
-            && !info.caps().contains(['G', 'E', 'H', 'U', 'K', 'L'])
+            && !info.caps().contains(['G', 'E', 'H', 'U', 'K'])
+            && info.caps().contains(['L', 'M', 'N', 'O', 'P', 'X'])
             && info.identity().x25519().is_some()
             && info.dialable_on(self.ipv6)
             && !self.resting(&info.hash(), now)
@@ -282,17 +286,21 @@ impl NetDb {
         picked
     }
 
-    /// Picks a hop at random, preferring routers that have served us, not from a network in
-    /// `networks` and not in `skip`. With `only`, picks among those.
+    /// Picks a hop at random, preferring routers that have served us, sharing nothing in
+    /// `restricted` (see [`RouterInfo::restrictions`]) and not in `skip`. With `only`, picks among
+    /// those. For an `exploratory` tunnel, floodfills are left out three times in four.
     pub fn pick_hop(
         &self,
         skip: &HashSet<Hash>,
         restricted: &HashSet<String>,
         only: Option<&[Hash]>,
+        exploratory: bool,
         now: u64,
     ) -> Option<Hash> {
         let usable = |info: &&RouterInfo| {
             !skip.contains(&info.hash())
+                // Floodfills have the NetDB to serve: Java I2P spares them three times in four.
+                && (!exploratory || !info.is_floodfill() || random_below(4) == 0)
                 && info.network().is_some()
                 && info.restrictions().is_disjoint(restricted)
                 && self.can_be_hop(info, now)

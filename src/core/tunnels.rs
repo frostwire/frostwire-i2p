@@ -256,13 +256,15 @@ impl Core {
         let opening = ours().count() - up;
         for _ in opening..MAX_OPENING.min(WANTED_LINKS.saturating_sub(up)) {
             let skip = self.links.keys().copied().collect();
-            let Some(router) = self.netdb.pick_hop(&skip, &HashSet::new(), None, self.now) else { return };
+            let Some(router) = self.netdb.pick_hop(&skip, &HashSet::new(), None, true, self.now) else {
+                return;
+            };
             self.connect(router);
         }
     }
 
     /// Chooses routers for a tunnel; from the gateway on.
-    fn choose_hops(&self, inbound: bool, length: usize) -> Option<Vec<Hash>> {
+    fn choose_hops(&self, inbound: bool, length: usize, exploratory: bool) -> Option<Vec<Hash>> {
         // Not those that dialed us: whoever wants to be next to us could simply knock.
         let ours = self.links.iter().filter(|(_, link)| link.up && link.chosen);
         let linked: Vec<Hash> = ours.map(|(router, _)| *router).collect();
@@ -273,7 +275,7 @@ impl Core {
         // Start next to us, where the choice is smallest.
         for at in 0..length {
             let only = (at == 0).then_some(linked.as_slice());
-            let hop = self.netdb.pick_hop(&skip, &restricted, only, self.now)?;
+            let hop = self.netdb.pick_hop(&skip, &restricted, only, exploratory, self.now)?;
             skip.insert(hop);
             if let Some(info) = self.netdb.get(&hop) {
                 restricted.extend(info.restrictions());
@@ -288,7 +290,7 @@ impl Core {
 
     /// Asks routers to join a tunnel.
     fn start_build(&mut self, owner: Owner, inbound: bool, length: usize) {
-        let Some(routers) = self.choose_hops(inbound, length) else { return };
+        let Some(routers) = self.choose_hops(inbound, length, owner.is_none()) else { return };
         let hops: Option<Vec<Hop>> = routers
             .iter()
             .map(|router| Some(Hop { router: *router, key: *self.netdb.get(router)?.identity().x25519()? }))

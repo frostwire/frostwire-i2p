@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - Hops are chosen as Java I2P's TunnelPeerSelector chooses them: L-class routers are
+    used again, routers without a bandwidth class are not, and exploratory tunnels leave
+    floodfills out three times in four so that they can serve the NetDB.
+    NetDb::pick_hop takes whether the tunnel is exploratory.
+
   - A tunnel takes no two routers that Java I2P keeps apart (MaskedIPSet): none from one
     IPv4 /16 or IPv6 /32 on any of their addresses, not only the one we dial, none on
     one port, and none of one declared family. New RouterInfo::restrictions;
