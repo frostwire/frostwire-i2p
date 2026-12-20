@@ -38,10 +38,13 @@ const MESSAGE_LIFETIME: u64 = 60_000;
 const TAG_LIFETIME: u64 = 90_000;
 /// The most messages that wait for a link to open.
 const MAX_WAITING: usize = 32;
-/// The most links at a time. Beyond it, only idle ones make room.
-const MAX_LINKS: usize = 120;
-/// How many of them may be opened by others, so that strangers cannot use up our links.
-const MAX_INCOMING: usize = 60;
+/// Links per step of our bandwidth class and per transport, as Java I2P's `MAX_CONNECTION_FACTOR`.
+const LINKS_PER_STEP: usize = 50;
+/// The fewest links at a time, whatever the share.
+const MIN_LINKS: usize = 120;
+/// How long a link must have carried nothing before a new one may take its place when all are in
+/// use, in milliseconds.
+const EVICTABLE_AFTER: u64 = 30_000;
 /// How long a link may carry nothing before we close it, in milliseconds.
 const LINK_IDLE: u64 = 240_000;
 /// How often we publish our own router info, in milliseconds.
@@ -296,8 +299,15 @@ impl Core {
         if self.links.contains_key(&router) {
             return true;
         }
+        if router == self.us() {
+            return false;
+        }
+        // Others may open three quarters of our links, so that strangers cannot use them all up.
         let incoming = self.links.values().filter(|link| link.incoming).count();
-        if router == self.us() || incoming >= MAX_INCOMING || self.links.len() >= MAX_LINKS {
+        if incoming >= self.max_links() * 3 / 4 && !self.make_room(true) {
+            return false;
+        }
+        if self.links.len() >= self.max_links() && !self.make_room(false) {
             return false;
         }
         let link = Link { incoming: true, chosen: false, up: false, used: now, waiting: VecDeque::new() };
@@ -343,10 +353,11 @@ impl Core {
         }
         let ipv6 = self.netdb.ipv6();
         let Some(info) = self.netdb.get(&router).filter(|info| info.reachable_on(ipv6)) else { return false };
-        if self.links.len() >= MAX_LINKS {
+        let info = info.clone();
+        if self.links.len() >= self.max_links() && !self.make_room(false) {
             return false;
         }
-        self.actions.push(Action::Dial(info.clone()));
+        self.actions.push(Action::Dial(info));
         let link = Link { incoming: false, chosen, up: false, used: self.now, waiting: VecDeque::new() };
         self.links.insert(router, link);
         true
@@ -380,11 +391,49 @@ impl Core {
         Message::new(self.now + MESSAGE_LIFETIME, body)
     }
 
-    /// Closes links that no tunnel needs.
-    fn close_idle_links(&mut self) {
+    /// The most links at a time, as Java I2P allows: 50 per transport times a factor of our
+    /// bandwidth class (1 for K up to 14 for X), never fewer than [`MIN_LINKS`]. A router that
+    /// carries transit is dialed by every previous hop and dials every next one.
+    fn max_links(&self) -> usize {
+        let factor = match self.share_kib() {
+            0..12 => 1,
+            12..=48 => 2,
+            49..=64 => 3,
+            65..=128 => 5,
+            129..=256 => 9,
+            257..=2000 => 11,
+            _ => 14,
+        };
+        (2 * LINKS_PER_STEP * factor).max(MIN_LINKS)
+    }
+
+    /// Routers whose links tunnels or transports need.
+    fn needed_links(&self) -> HashSet<Hash> {
         let mut needed = self.tunnels.adjacent();
         needed.extend(transit::transit_neighbours(&self.transit));
         needed.extend(self.kept.iter().copied());
+        needed
+    }
+
+    /// Closes the link that has been idle longest, if one has carried nothing for
+    /// [`EVICTABLE_AFTER`] and nothing needs it, so that a new one can take its place. Only one that
+    /// another router opened if `incoming`. False if none may go.
+    fn make_room(&mut self, incoming: bool) -> bool {
+        let (needed, now) = (self.needed_links(), self.now);
+        let idlest = (self.links.iter())
+            .filter(|(router, link)| link.up && (link.incoming || !incoming) && !needed.contains(router))
+            .filter(|(_, link)| now.saturating_sub(link.used) >= EVICTABLE_AFTER)
+            .min_by_key(|(_, link)| link.used)
+            .map(|(router, _)| *router);
+        let Some(router) = idlest else { return false };
+        self.links.remove(&router);
+        self.actions.push(Action::Close(router));
+        true
+    }
+
+    /// Closes links that no tunnel needs.
+    fn close_idle_links(&mut self) {
+        let needed = self.needed_links();
         let idle: Vec<_> = self
             .links
             .iter()

@@ -550,3 +550,38 @@ fn test_a_build_whose_previous_hop_is_also_its_next_is_dropped() {
     assert!(lone.send_from(from, message, from).is_empty(), "no answer and nothing passed on");
     assert_eq!(lone.transit().accepted, 0);
 }
+
+#[test]
+fn test_a_router_that_shares_more_takes_more_links_as_in_java_i2p() {
+    // 300 KiB/s is class P: Java I2P allows 50 links per transport times 11.
+    let mut lone = Lone::of(40, 300);
+    let now = lone.now;
+    let taken = (0..400).filter(|_| lone.core.link_offered(Hash(random()), now)).count();
+    assert_eq!(taken, 400);
+}
+
+#[test]
+fn test_when_links_from_others_are_all_in_use_the_idlest_makes_room() {
+    // Sharing nothing: 120 links, of which others may open 90.
+    let mut lone = Lone::of(40, 0);
+    let mut offered = Vec::new();
+    loop {
+        let (router, now) = (Hash(random()), lone.now);
+        if !lone.core.link_offered(router, now) {
+            break;
+        }
+        lone.core.link_up(router, now);
+        offered.push(router);
+        lone.now += 10;
+    }
+    assert!(offered.len() >= 60, "{} links", offered.len());
+    lone.core.take_actions();
+    // Once the first has carried nothing for 30 seconds, a newcomer takes its place.
+    lone.now += 30_000;
+    let (newcomer, now) = (Hash(random()), lone.now);
+    assert!(lone.core.link_offered(newcomer, now));
+    let closed: Vec<Hash> = (lone.core.take_actions().into_iter())
+        .filter_map(|action| if let Action::Close(router) = action { Some(router) } else { None })
+        .collect();
+    assert_eq!(closed, vec![offered[0]]);
+}

@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{Core, MAX_LINKS, Traffic, Via};
+use super::{Core, Traffic, Via};
 use crate::data::Hash;
 use crate::garlic::{Clove, seal_tagged};
 use crate::i2np::{Body, Message, ShortRecord, TUNNEL_DATA_LEN};
@@ -60,8 +60,6 @@ const MAX_LOOKUPS: usize = 8;
 const PARK_FOR: u64 = 15_000;
 /// Links left free for our own tunnels: nothing for others opens one below it.
 const LINKS_KEPT_FREE: usize = 8;
-/// The most links that we opened because tunnels of others lead there.
-const MAX_LINKS_FOR_OTHERS: usize = 48;
 /// What a cell costs on the wire: the cell, its tunnel ID, the I2NP and NTCP2 headers.
 const CELL_COST: u64 = TUNNEL_DATA_LEN as u64 + 4 + 16 + 3;
 /// The share may be saved up for this many seconds.
@@ -260,6 +258,11 @@ impl Transit {
         kib.saturating_mul(TUNNELS_PER_KIB).min(MAX_TUNNELS).min(self.limit.unwrap_or(MAX_TUNNELS))
     }
 
+    /// The share in KiB/s.
+    fn kib(&self) -> u64 {
+        self.share / 1024
+    }
+
     /// Whether we take part in new tunnels.
     const fn sharing(&self) -> bool {
         self.share >= MIN_SHARE && !self.draining
@@ -267,6 +270,11 @@ impl Transit {
 }
 
 impl Core {
+    /// The share for tunnels of others, in KiB/s.
+    pub(super) fn share_kib(&self) -> u64 {
+        self.transit.kib()
+    }
+
     /// Tighten the bandwidth-derived admission limit without dropping existing tunnels.
     pub fn set_transit_limit(&mut self, limit: usize) {
         self.transit.limit = Some(limit);
@@ -389,8 +397,9 @@ impl Core {
         if self.links.contains_key(router) {
             return true;
         }
+        // Two fifths of our links may be ones we opened because tunnels of others lead there.
         let for_others = self.links.values().filter(|link| !link.chosen && !link.incoming).count();
-        for_others < MAX_LINKS_FOR_OTHERS && self.links.len() + LINKS_KEPT_FREE < MAX_LINKS
+        for_others < self.max_links() * 2 / 5 && self.links.len() + LINKS_KEPT_FREE < self.max_links()
     }
 
     /// Sends the build on: to the next hop, or from an endpoint back to the creator as a reply. A

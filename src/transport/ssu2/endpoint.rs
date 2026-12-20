@@ -33,8 +33,9 @@ const HANDSHAKE: (u64, u64) = (1_250, 15_000);
 const MAX_ANSWERING: usize = 64;
 /// Handshakes we started, at once.
 const MAX_DIALING: usize = 64;
-/// Sessions at once.
-const MAX_SESSIONS: usize = 512;
+/// Sessions at once: as many as the core allows links for the highest bandwidth class (2 x 50 x
+/// 14), so that it is the core that decides how many to keep.
+const MAX_SESSIONS: usize = 1400;
 /// Tokens we gave out and still accept.
 const MAX_ISSUED: usize = 4096;
 /// Tokens of others we keep.

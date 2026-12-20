@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - The link limit grows with the share as in Java I2P: 50 per transport times a factor
+    of the bandwidth class, from 120 links up to 1,400 for class X (it was 120, of which
+    others could open 60). When all are in use, the link idle longest gives way to a new
+    one instead of the newcomer being refused.
+
   - No router gets too many of our transit tunnels: as in Java I2P, a router named as
     the previous or next hop of more than max(4, min(22, 1% of our tunnels)) requests in
     220 seconds is refused, and past 9/8 of that dropped. Builds whose previous hop is
