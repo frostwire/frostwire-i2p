@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - As the inbound gateway of others' tunnels, the router holds a tunnel to the limit its
+    creator set (proposal 168's "l", in KB/s, with two seconds of it saved up at most), as the
+    spec requires; messages over it are dropped and counted.
+
   - As a hop of others' tunnels, the router reads the bandwidth a creator asks for (proposal
     168, m/r/l in KB/s) and decides as Java I2P's BuildHandler does: a tunnel may have a
     twentieth of the share and a quarter of what the last ten minutes left of it; a larger

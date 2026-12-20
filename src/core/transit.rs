@@ -154,6 +154,9 @@ struct Participant {
     assembler: Assembler,
     /// At a gateway: a cell being filled, and since when.
     batch: Option<(Packer, u64)>,
+    /// At a gateway whose creator set a limit (proposal 168's `l`): bytes per second, bytes that
+    /// may still pass, and when they were last topped up.
+    held_to: Option<(u64, u64, u64)>,
 }
 
 /// The tunnels we are a hop of.
@@ -339,18 +342,9 @@ impl Transit {
     /// or a minimum we cannot give. `Ok(None)` means nothing was asked; `Ok(Some(b))` grants `b`
     /// bytes per second.
     fn bandwidth(&self, options: &Mapping, gateway: bool, now: u64) -> Result<Option<u64>, ()> {
-        let read = |key: &str| -> Result<u64, ()> {
-            options.get(key).map_or(Ok(0), |value| {
-                let kbps: i64 = value.parse().map_err(|_| ())?;
-                if !(0..=i64::from(i32::MAX) / 1000).contains(&kbps) {
-                    return Err(());
-                }
-                Ok(kbps.unsigned_abs() * KB)
-            })
-        };
-        let min = read("m")?;
-        let mut requested = read("r")?;
-        let limit = if gateway { read("l")? } else { 0 };
+        let min = bandwidth_option(options, "m")?;
+        let mut requested = bandwidth_option(options, "r")?;
+        let limit = if gateway { bandwidth_option(options, "l")? } else { 0 };
         if min == 0 && requested == 0 && limit == 0 {
             return Ok(None);
         }
@@ -383,6 +377,18 @@ impl Transit {
     const fn sharing(&self) -> bool {
         self.share >= MIN_SHARE && !self.draining
     }
+}
+
+/// A bandwidth option of proposal 168 in bytes per second, 0 if absent; `Err` if it is no number of
+/// KB/s that Java I2P accepts.
+fn bandwidth_option(options: &Mapping, key: &str) -> Result<u64, ()> {
+    options.get(key).map_or(Ok(0), |value| {
+        let kbps: i64 = value.parse().map_err(|_| ())?;
+        if !(0..=i64::from(i32::MAX) / 1000).contains(&kbps) {
+            return Err(());
+        }
+        Ok(kbps.unsigned_abs() * KB)
+    })
 }
 
 impl Core {
@@ -494,6 +500,11 @@ impl Core {
                 expires: now + lifetime + GRACE,
                 assembler: Assembler::default(),
                 batch: None,
+                // The spec has an inbound gateway hold the tunnel to the limit its creator set.
+                held_to: bandwidth_option(&request.options, "l")
+                    .ok()
+                    .filter(|limit| gateway && *limit > 0)
+                    .map(|limit| (limit, limit * BURST_SECONDS, now)),
             };
             self.transit.tunnels.insert(request.receive_tunnel, participant);
         } else {
@@ -655,6 +666,17 @@ impl Core {
         else {
             return;
         };
+        if let Some((rate, tokens, refilled)) = &mut participant.held_to {
+            let earned = rate.saturating_mul(now.saturating_sub(*refilled)) / 1000;
+            *tokens = tokens.saturating_add(earned).min(rate.saturating_mul(BURST_SECONDS));
+            *refilled = now;
+            let size = inner.len() as u64;
+            if *tokens < size {
+                self.transit.stats.dropped += 1;
+                return;
+            }
+            *tokens -= size;
+        }
         // As Java I2P's inbound gateways: small messages wait a moment for others to share a cell.
         let (mut packer, since) = participant.batch.take().unwrap_or_else(|| (Packer::default(), now));
         if packer.push(Delivery::Local, inner).is_err() {

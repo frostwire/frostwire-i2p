@@ -785,3 +785,36 @@ fn test_a_hop_grants_bandwidth_as_java_i2p_does_when_the_creator_asks_for_it() {
     assert_eq!(ask(&mut lone, &[("l", "2")], false), (0, None));
     assert_eq!(lone.transit().refused, 3);
 }
+
+#[test]
+fn test_an_inbound_gateway_holds_a_tunnel_to_the_limit_its_creator_set() {
+    let mut lone = Lone::new(64);
+    // Two gateways of ours: one whose creator set "l=2" (2000 B/s, two seconds of it saved up at
+    // most), one with no limit.
+    let open = |lone: &mut Lone, at: usize, options: &[(&str, &str)]| {
+        let next = lone.other(at);
+        let direction = Direction::Inbound { us: lone.others[at + 1], tunnel: 31 };
+        let options = [Mapping::of(options)];
+        let build = Build::with_options(&[lone.hop(), next], direction, seconds(lone.now), &options).unwrap();
+        let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+        assert_eq!(lone.send(message, next.router).len(), 1);
+        (build.first_tunnel, next.router)
+    };
+    let limited = open(&mut lone, 2, &[("l", "2")]);
+    let free = open(&mut lone, 4, &[]);
+    let push = |lone: &mut Lone, (tunnel, next): (u32, Hash)| {
+        let inner = Message::new(lone.now + 60_000, Body::Data(vec![7; 1500])).to_standard();
+        lone.send(Message::new(lone.now + 60_000, Body::TunnelGateway { tunnel, inner }), next);
+    };
+    for _ in 0..3 {
+        push(&mut lone, limited);
+    }
+    assert_eq!(lone.transit().dropped, 1, "4000 bytes pass, the third 1500 do not");
+    lone.now += 1000;
+    push(&mut lone, limited);
+    assert_eq!(lone.transit().dropped, 1, "a second later, 2000 bytes more may pass");
+    for _ in 0..6 {
+        push(&mut lone, free);
+    }
+    assert_eq!(lone.transit().dropped, 1, "a tunnel without a limit is held only to the share");
+}
