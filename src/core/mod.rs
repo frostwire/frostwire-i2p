@@ -158,6 +158,8 @@ struct Publication {
 pub struct Core {
     /// Milliseconds since the epoch; set by every entry point.
     now: u64,
+    /// When the router started, in milliseconds since the epoch.
+    started: u64,
     /// Our router keys.
     keys: Keys,
     /// Our own router info.
@@ -199,6 +201,7 @@ impl Core {
     pub fn new(keys: Keys, info: RouterInfo, netdb: NetDb, now: u64) -> Self {
         Self {
             now,
+            started: now,
             keys,
             info,
             netdb,

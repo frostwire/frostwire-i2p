@@ -31,6 +31,10 @@ pub struct Relay {
     pub deaf: bool,
     /// Builds it was asked to join.
     pub asked: usize,
+    /// Exploratory lookups it answered.
+    pub explored: usize,
+    /// Lookups for floodfills near a random key: for a router that does not exist.
+    pub sought: usize,
 }
 
 /// Who is who and what is on its way.
@@ -72,7 +76,21 @@ impl Net {
                 let keys = Keys::router();
                 let info = describe(&keys, number, if number % 2 == 0 { "XfR" } else { "PR" });
                 let (tunnels, stored, named) = Default::default();
-                (info.hash(), Relay { keys, info, tunnels, stored, named, code: 0, deaf: false, asked: 0 })
+                (
+                    info.hash(),
+                    Relay {
+                        keys,
+                        info,
+                        tunnels,
+                        stored,
+                        named,
+                        code: 0,
+                        deaf: false,
+                        asked: 0,
+                        explored: 0,
+                        sought: 0,
+                    },
+                )
             })
             .collect();
         let cores = (0..cores)
@@ -253,6 +271,10 @@ impl Net {
             }
             Body::Store(store) => self.store(us, &store),
             Body::Lookup(lookup) => {
+                relay.explored += usize::from(lookup.kind == LookupKind::Explore);
+                let nobody = !self.relays.contains_key(&lookup.key);
+                let relay = self.relays.get_mut(&us).unwrap();
+                relay.sought += usize::from(lookup.kind == LookupKind::Router && nobody);
                 let found = relay.stored.get(&lookup.key).cloned();
                 // A floodfill knows the routers near it, and those that it names to others.
                 let near =

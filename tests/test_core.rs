@@ -502,6 +502,34 @@ fn test_a_router_that_knows_few_others_finds_what_only_four_floodfills_have() {
 }
 
 #[test]
+fn test_a_router_keeps_exploring_while_it_knows_fewer_than_3000_routers() {
+    let mut net = Net::new(80, 1, 40);
+    // 2000 routers that take part in no tunnel, so that tunnels go on through the relays.
+    let now = net.now;
+    for number in 0..2000 {
+        let info = common::net::describe(&Keys::router(), 1000 + number, "LU");
+        assert!(net.cores[0].1.netdb.add(info, now));
+    }
+    assert!(net.run(60, |net| net.cores[0].1.ready()));
+    // Exploring, or looking for floodfills while it knows few, which takes some of its turns.
+    let explored = |net: &Net| net.relays.values().map(|relay| relay.explored + relay.sought).sum::<usize>();
+    let before = explored(&net);
+    // In its first hour a router explores every 30 seconds whatever it knows, as Java I2P does.
+    assert!(net.run(200, |net| explored(net) >= before + 4), "explored {}", explored(&net) - before);
+}
+
+#[test]
+fn test_a_router_that_knows_few_floodfills_looks_for_more() {
+    let mut net = Net::new(400, 1, 30);
+    let floodfills = |net: &Net| net.cores[0].1.counters().floodfills;
+    let at_first = floodfills(&net);
+    assert!(net.run(60, |net| net.cores[0].1.ready()));
+    net.run(540, |_| false);
+    // Exploring brings routers that are no floodfills; looking for floodfills brings floodfills.
+    assert!(floodfills(&net) >= at_first + 20, "{at_first} then {}", floodfills(&net));
+}
+
+#[test]
 fn test_a_link_a_transport_needs_stays_open_however_idle() {
     let mut net = Net::new(60, 1, 60);
     assert!(net.run(30, |net| net.cores[0].1.ready()));

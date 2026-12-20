@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::oneshot;
 
 use super::{ClientId, Core, TagUse};
-use crate::crypto::random;
+use crate::crypto::{random, random_below};
 use crate::data::{Destination, Hash, LeaseSet};
 use crate::error::{Error, Result};
 use crate::i2np::{Body, Lookup, LookupKind, seconds};
@@ -31,10 +31,25 @@ const MAX_ROUTER_SEARCHES: usize = 64;
 /// How long a search waits for a closer floodfill it has only heard of before it asks one farther
 /// away, in milliseconds.
 const NAMED_PATIENCE: u64 = 5_000;
-/// We explore while we know fewer routers than this.
-const ENOUGH_ROUTERS: usize = 1500;
-/// How often we explore, in milliseconds.
-const EXPLORE_EVERY: u64 = 10_000;
+/// We explore while we know fewer routers than this, as Java I2P does (`StartExplorersJob`).
+const ENOUGH_ROUTERS: usize = 3000;
+/// Below this many routers we explore often.
+const FEW_ROUTERS: usize = 800;
+/// Above this many we explore seldom.
+const MANY_ROUTERS: usize = 1600;
+/// How often we explore when we know few routers, in milliseconds.
+const EXPLORE_OFTEN: u64 = 10_000;
+/// How often in the first hour, when nobody knows us yet, in milliseconds.
+const EXPLORE_STARTING: u64 = 30_000;
+/// How often otherwise, in milliseconds.
+const EXPLORE_EVERY: u64 = 55_000;
+/// How often when we know many routers, in milliseconds.
+const EXPLORE_SELDOM: u64 = 15 * 60_000;
+/// How long the first hour is, in milliseconds.
+const STARTING: u64 = 3_600_000;
+/// With fewer floodfills than this, exploring mostly looks for floodfills instead; with fewer than
+/// twice as many, half the time; else one time in eight.
+const FEW_FLOODFILLS: usize = 250;
 /// How long a found lease set is kept beyond its use, in milliseconds.
 const MAX_LEASE_SETS: usize = 2000;
 /// How long somebody who asks for a name waits, in milliseconds. SAM clients ask for one name at a
@@ -65,6 +80,8 @@ struct Search {
     asked: HashSet<Hash>,
     /// Floodfills that have not answered, when they were asked, and through whose tunnels.
     waiting: HashMap<Hash, (u64, Option<ClientId>)>,
+    /// Whether it only explores: it ends with the first answer, and nobody waits for it.
+    exploring: bool,
     /// Routers that answers named and we did not know, and when we first heard of them.
     named: HashMap<Hash, u64>,
     /// When it started, in milliseconds since the epoch.
@@ -86,6 +103,8 @@ pub(super) struct Lookups {
     missing: HashMap<Hash, u64>,
     /// When we last explored.
     explored: u64,
+    /// How many floodfills we knew when we last looked for more.
+    floodfills_sought: Option<usize>,
     /// When an answer last came through the tunnels of each owner.
     heard: HashMap<Option<ClientId>, u64>,
 }
@@ -197,6 +216,7 @@ impl Core {
             owner,
             asked: HashSet::new(),
             waiting: HashMap::new(),
+            exploring: false,
             named: HashMap::new(),
             since: self.now,
             waiters: waiter.into_iter().collect(),
@@ -339,7 +359,7 @@ impl Core {
         if search.waiting.remove(&from).is_none() {
             return; // Nobody we asked.
         }
-        let explored = search.kind == LookupKind::Explore;
+        let explored = search.exploring;
         self.netdb.succeeded(&from);
         let us = self.us();
         for peer in peers.iter().take(16).filter(|peer| **peer != us) {
@@ -394,11 +414,58 @@ impl Core {
         self.advance_searches();
         if self.ready()
             && self.netdb.len() < ENOUGH_ROUTERS
-            && now.saturating_sub(self.lookups.explored) > EXPLORE_EVERY
+            && now.saturating_sub(self.lookups.explored) > self.explore_interval()
         {
             self.lookups.explored = now;
-            self.search(Hash(random()), LookupKind::Explore, None, None);
+            self.explore();
         }
+    }
+
+    /// How long to wait between two explorations, as Java I2P does: often while we know few
+    /// routers or have just started, seldom once we know many.
+    fn explore_interval(&self) -> u64 {
+        let known = self.netdb.len();
+        if known < FEW_ROUTERS {
+            EXPLORE_OFTEN
+        } else if self.now.saturating_sub(self.started) < STARTING {
+            EXPLORE_STARTING
+        } else if known < MANY_ROUTERS {
+            EXPLORE_EVERY
+        } else {
+            EXPLORE_SELDOM
+        }
+    }
+
+    /// Asks a floodfill for routers near a random key: those that are no floodfills, which is
+    /// exploring, or, while we know few floodfills, the floodfills nearest the key.
+    fn explore(&mut self) {
+        let key = Hash(random());
+        let kind = if self.floodfills_wanted() { LookupKind::Router } else { LookupKind::Explore };
+        if self.add_search(key, kind, None, None) {
+            if let Some(search) = self.lookups.searches.get_mut(&key) {
+                search.exploring = true;
+            }
+            self.advance_search(key);
+        }
+    }
+
+    /// Whether this exploration should look for floodfills. Java I2P always does below
+    /// [`FEW_FLOODFILLS`]; we do three times in four while that brings new floodfills and once in
+    /// four when it did not, so that a network with no more floodfills to find is still explored.
+    fn floodfills_wanted(&mut self) -> bool {
+        let known = self.netdb.floodfills();
+        let grew = self.lookups.floodfills_sought.is_none_or(|before| known > before);
+        let wanted = if known < FEW_FLOODFILLS {
+            random_below(4) < if grew { 3 } else { 1 }
+        } else if known < 2 * FEW_FLOODFILLS {
+            random_below(2) == 0
+        } else {
+            random_below(8) == 0
+        };
+        if wanted {
+            self.lookups.floodfills_sought = Some(known);
+        }
+        wanted
     }
 
     /// Forgets a lease set that does not work, so that the next use looks for a newer one.
