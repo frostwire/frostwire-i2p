@@ -585,3 +585,54 @@ fn test_when_links_from_others_are_all_in_use_the_idlest_makes_room() {
         .collect();
     assert_eq!(closed, vec![offered[0]]);
 }
+
+/// A tunnel through the core, and a way to make distinct cells for it (the same cell twice is a
+/// replay), for using up the share.
+fn busy_tunnel(lone: &mut Lone) -> impl FnMut(u64) -> Message + use<> {
+    let (build, answers, _) = ask_endpoint(lone);
+    assert_eq!(answers, Some(vec![true]));
+    let (router, tunnel, layers) = (lone.others[2], build.first_tunnel, build.into_layers());
+    let mut id = 0;
+    move |now| {
+        id += 1;
+        let status = Message::new(now + 60_000, Body::DeliveryStatus { id, time: 6 });
+        let mut packer = Packer::default();
+        packer.push(Delivery::Router(router), &status.to_standard()).unwrap();
+        let mut cell = packer.finish()[0];
+        peel(&layers, &mut cell);
+        Message::new(now + 60_000, Body::TunnelData { tunnel, data: Box::new(cell) })
+    }
+}
+
+#[test]
+fn test_a_burst_that_empties_the_share_does_not_refuse_the_next_build() {
+    let mut lone = Lone::new(12);
+    let mut cell = busy_tunnel(&mut lone);
+    for _ in 0..60 {
+        let data = cell(lone.now);
+        lone.core.receive(lone.others[0], data, lone.now);
+    }
+    lone.collect_all();
+    assert!(lone.transit().dropped > 0, "the bucket is empty");
+    // As in Java I2P, admission looks at the rate of the last 15 seconds and what our tunnels are
+    // expected to carry, not at what the bucket holds this instant.
+    lone.others.rotate_left(3);
+    lone.now += 100;
+    assert_eq!(ask_endpoint(&mut lone).1, Some(vec![true]));
+}
+
+#[test]
+fn test_a_router_that_uses_its_whole_share_for_a_while_refuses_new_tunnels() {
+    let mut lone = Lone::new(12);
+    let mut cell = busy_tunnel(&mut lone);
+    for _ in 0..200 {
+        lone.now += 100;
+        for _ in 0..2 {
+            let data = cell(lone.now);
+            lone.core.receive(lone.others[0], data, lone.now);
+        }
+        lone.collect_all();
+    }
+    lone.others.rotate_left(3);
+    assert_eq!(ask_endpoint(&mut lone).1, Some(vec![false]));
+}

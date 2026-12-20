@@ -64,6 +64,13 @@ const LINKS_KEPT_FREE: usize = 8;
 const CELL_COST: u64 = TUNNEL_DATA_LEN as u64 + 4 + 16 + 3;
 /// The share may be saved up for this many seconds.
 const BURST_SECONDS: u64 = 2;
+/// Over how long the transit rate is measured for admission, in milliseconds, as Java I2P's 15 s
+/// rate.
+const RATE_WINDOW: u64 = 15_000;
+/// What Java I2P expects a tunnel to carry: 40 messages of 1 KiB in its ten minutes.
+const BYTES_PER_TUNNEL_PER_SECOND: u64 = 40 * 1024 / 600;
+/// Bandwidth always left free when we take a tunnel, in bytes per second.
+const MIN_AVAILABLE: i64 = 4 * 1024;
 /// How long a cell is remembered to catch it coming again, in milliseconds: two such periods
 /// cover a tunnel's life.
 const CELLS_FOR: u64 = 5 * 60_000;
@@ -156,6 +163,9 @@ pub(super) struct Transit {
     tokens: u64,
     /// When the tokens were last topped up, in milliseconds.
     refilled: u64,
+    /// When the current rate window began and the bytes counted then, and the rate of the last
+    /// whole window in bytes per second.
+    rate: (u64, u64, u64),
     /// The second in which requests were last counted, how many came in it, and from whom.
     requests: (u64, u32, HashMap<Hash, u32>),
     /// When the counts per router started, and how many accepted requests named each router as
@@ -199,6 +209,13 @@ impl Transit {
 
     /// Tops up the tokens for the time since the last top-up.
     fn refill(&mut self, now: u64) {
+        let (start, bytes, _) = self.rate;
+        let window = now.saturating_sub(start);
+        if start == 0 {
+            self.rate = (now, self.stats.bytes, 0);
+        } else if window >= RATE_WINDOW {
+            self.rate = (now, self.stats.bytes, (self.stats.bytes - bytes) * 1000 / window);
+        }
         let elapsed = now.saturating_sub(self.refilled);
         self.refilled = now;
         let earned = self.share.saturating_mul(elapsed) / 1000;
@@ -256,6 +273,30 @@ impl Transit {
     fn capacity(&self) -> usize {
         let kib = usize::try_from(self.share / 1024).unwrap_or(usize::MAX);
         kib.saturating_mul(TUNNELS_PER_KIB).min(MAX_TUNNELS).min(self.limit.unwrap_or(MAX_TUNNELS))
+    }
+
+    /// Whether the share leaves room for one more tunnel, as Java I2P decides
+    /// (`RouterThrottleImpl.allowTunnel`): what we use is the transit rate of the last 15 seconds,
+    /// counted at most as what our tunnels are expected to carry. Refuse if less than 4 KiB/s of 90%
+    /// of the share would be left; take it while under 83% full; above, refuse with a probability
+    /// of the fullness to the 16th power.
+    fn room_for_one_more(&self) -> bool {
+        let share = i64::try_from(self.share).unwrap_or(i64::MAX);
+        let measured = i64::try_from(self.rate.2).unwrap_or(i64::MAX);
+        let allocated = self.tunnels.len() as u64 * BYTES_PER_TUNNEL_PER_SECOND;
+        let used = measured.min(i64::try_from(allocated).unwrap_or(i64::MAX));
+        let available = (share * 9 / 10 - measured).min(share - used);
+        if available < MIN_AVAILABLE {
+            return false;
+        }
+        let most = share * 9 / 10 - MIN_AVAILABLE;
+        let full = ((most - available) * 1000 / most.max(1)).clamp(0, 1000);
+        if full < 830 {
+            return true;
+        }
+        // Fullness in thousandths, to the 16th power by squaring four times.
+        let refused = (0..4).fold(full, |x, _| x * x / 1000);
+        i64::try_from(crate::crypto::random_below(1000)).unwrap_or(0) >= refused
     }
 
     /// The share in KiB/s.
@@ -386,9 +427,7 @@ impl Core {
             && !self.tunnels.has_inbound(request.receive_tunnel);
         let room = self.transit.tunnels.len() < self.transit.capacity()
             && self.may_link_for_others(&request.next_router);
-        // Tokens below half a second of share mean that the share is in use already.
-        let idle_enough = self.transit.tokens >= self.transit.share / 2;
-        self.transit.sharing() && self.ready() && fresh && sound && room && idle_enough
+        self.transit.sharing() && self.ready() && fresh && sound && room && self.transit.room_for_one_more()
     }
 
     /// Whether we may talk to a router for others: over a link we have, or a new one if links to

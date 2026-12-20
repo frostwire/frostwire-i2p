@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - Transit admission follows Java I2P: it weighs the transit rate of the last 15
+    seconds and what our tunnels are expected to carry against 90% of the share, takes
+    tunnels freely below 83% full and refuses ever more often above. A short burst that
+    empties the bucket no longer refuses the next request.
+
   - The link limit grows with the share as in Java I2P: 50 per transport times a factor
     of the bandwidth class, from 120 links up to 1,400 for class X (it was 120, of which
     others could open 60). When all are in use, the link idle longest gives way to a new
