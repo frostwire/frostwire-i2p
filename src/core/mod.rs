@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use tokio::sync::oneshot;
 
-use crate::crypto::{Key, random};
+use crate::crypto::{Key, random, random_id};
 use crate::data::{Destination, Hash, Keys, RouterInfo};
 use crate::error::{Error, Result};
 use crate::garlic::{Clove, Payload, Target, open_tagged};
@@ -48,6 +48,12 @@ const LINK_IDLE: u64 = 240_000;
 const PUBLISH_EVERY: u64 = 30 * 60_000;
 /// Coalesce changes to addresses and relay tags rather than flooding every change.
 const PUBLISH_CHANGED: u64 = 60_000;
+/// How many floodfills must confirm our router info each time, as Java I2P asks of its own.
+const PUBLISH_COPIES: usize = 4;
+/// The most floodfills one publication asks.
+const PUBLISH_TRIES: usize = 10;
+/// How long a floodfill has to confirm our router info, in milliseconds.
+const PUBLISH_TIMEOUT: u64 = 15_000;
 
 /// What a transport queue admission contributes to the transit counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +133,25 @@ pub struct Counters {
     pub streams: usize,
     /// Traffic for others.
     pub transit: TransitStats,
+    /// Stores of our router info sent to floodfills since the start.
+    pub info_stores_sent: u64,
+    /// Those that a floodfill confirmed, after which it floods our router info to the others.
+    pub info_stores_confirmed: u64,
+}
+
+/// Our router info on its way to the floodfills closest to it.
+#[derive(Default)]
+struct Publication {
+    /// Floodfills asked this time, whether they confirmed or not.
+    asked: HashSet<Hash>,
+    /// Stores not confirmed yet: the floodfill and when it was asked, by reply token.
+    pending: HashMap<u32, (Hash, u64)>,
+    /// How many floodfills confirmed this time.
+    confirmed: usize,
+    /// Stores sent since the start.
+    sent_total: u64,
+    /// Stores confirmed since the start.
+    confirmed_total: u64,
 }
 
 /// The router's state.
@@ -161,6 +186,8 @@ pub struct Core {
     published: u64,
     /// The addresses or capabilities changed since publication.
     info_changed: bool,
+    /// The publication under way.
+    publication: Publication,
     /// When the last housekeeping was.
     housekeeping: u64,
     /// The router whose message is being handled, if it came over a link.
@@ -186,6 +213,7 @@ impl Core {
             actions: Vec::new(),
             published: 0,
             info_changed: false,
+            publication: Publication::default(),
             housekeeping: 0,
             sender: None,
         }
@@ -237,6 +265,8 @@ impl Core {
             clients: self.clients.len(),
             streams: self.clients.values().map(Client::streams).sum(),
             transit: self.transit_stats(),
+            info_stores_sent: self.publication.sent_total,
+            info_stores_confirmed: self.publication.confirmed_total,
         }
     }
 
@@ -473,9 +503,18 @@ impl Core {
 
     /// An acknowledgement: a tunnel test came back, or a floodfill stored something.
     fn delivered(&mut self, id: u32) {
-        if !self.test_passed(id) {
+        if !self.info_stored(id) && !self.test_passed(id) {
             self.lease_set_stored(id);
         }
+    }
+
+    /// A floodfill confirmed our router info. False if the token is not one of ours.
+    fn info_stored(&mut self, token: u32) -> bool {
+        let Some((floodfill, _)) = self.publication.pending.remove(&token) else { return false };
+        self.publication.confirmed += 1;
+        self.publication.confirmed_total += 1;
+        self.netdb.succeeded(&floodfill);
+        true
     }
 
     // ---- Time ----
@@ -504,20 +543,68 @@ impl Core {
         self.clients.values().any(|client| client.streams() > 0)
     }
 
-    /// Publishes our router info, through a tunnel so that the floodfill learns nothing else.
+    /// Publishes our router info as Java I2P does: to the floodfills closest to it, each asked for a
+    /// reply, until [`PUBLISH_COPIES`] have confirmed. A floodfill floods a store to the others near
+    /// the key only when the store asks for a reply; without one our router info stays on the few
+    /// floodfills we told, and the rest of the network hardly learns that we exist.
     fn publish(&mut self) {
         let interval = if self.info_changed { PUBLISH_CHANGED } else { PUBLISH_EVERY };
-        if self.now.saturating_sub(self.published) < interval || !self.ready() {
-            return;
+        if self.ready() && self.now.saturating_sub(self.published) >= interval {
+            self.published = self.now;
+            self.info_changed = false;
+            let publication = &mut self.publication;
+            publication.asked.clear();
+            publication.pending.clear();
+            publication.confirmed = 0;
         }
-        let near = self.netdb.closest_floodfills(&self.us(), 2, &HashSet::new(), self.now);
-        let Ok(store) = Store::router(&self.info, None) else { return };
-        self.published = self.now;
-        self.info_changed = false;
-        for floodfill in near {
-            let message = self.message(Body::Store(store.clone()));
-            self.send_to_floodfill(None, floodfill, message);
+        self.continue_publication();
+    }
+
+    /// Gives up on floodfills that did not confirm in time and asks the next closest ones.
+    fn continue_publication(&mut self) {
+        let now = self.now;
+        let late: Vec<(u32, Hash)> = (self.publication.pending.iter())
+            .filter(|(_, (_, asked))| now.saturating_sub(*asked) > PUBLISH_TIMEOUT)
+            .map(|(token, (floodfill, _))| (*token, *floodfill))
+            .collect();
+        for (token, floodfill) in late {
+            self.publication.pending.remove(&token);
+            self.netdb.failed(&floodfill, now);
         }
+        while self.publication.confirmed + self.publication.pending.len() < PUBLISH_COPIES
+            && self.publication.asked.len() < PUBLISH_TRIES
+            && self.published > 0
+        {
+            let us = self.us();
+            let Some(floodfill) = self.netdb.closest_floodfills(&us, 1, &self.publication.asked, now).pop()
+            else {
+                break;
+            };
+            self.publication.asked.insert(floodfill);
+            if let Some(token) = self.store_info_at(floodfill) {
+                self.publication.pending.insert(token, (floodfill, now));
+                self.publication.sent_total += 1;
+            }
+        }
+    }
+
+    /// Sends our router info to one floodfill and returns the reply token. Directly when we can
+    /// reach it, with the reply coming straight back: our router info is public anyway. Otherwise
+    /// out of an exploratory tunnel, with the reply coming back through one.
+    fn store_info_at(&mut self, floodfill: Hash) -> Option<u32> {
+        let token = random_id();
+        let ipv6 = self.netdb.ipv6();
+        let direct = self.links.contains_key(&floodfill)
+            || self.netdb.get(&floodfill).is_some_and(|info| info.reachable_on(ipv6));
+        if direct {
+            let store = Store::router(&self.info, Some((token, 0, self.us()))).ok()?;
+            let message = self.message(Body::Store(store));
+            return self.send(floodfill, message).then_some(token);
+        }
+        let (gateway, tunnel) = self.way_in(None)?;
+        let store = Store::router(&self.info, Some((token, tunnel, gateway))).ok()?;
+        let message = self.message(Body::Store(store));
+        self.send_to_floodfill(None, floodfill, message).then_some(token)
     }
 
     /// Whether the router has exploratory tunnels both ways.

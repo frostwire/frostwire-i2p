@@ -1,3 +1,10 @@
+0.1.7 unreleased
+
+  - Publish our router info as Java I2P does: directly to the floodfills closest to
+    it, each asked for a reply, until four confirm. Floodfills flood only stores that
+    ask for a reply, so before this the router info stayed on two floodfills and the
+    network hardly learned about the router. Status counts stores sent and confirmed.
+
 0.1.6 2026-12-19
 
   - Added optional loopback I2CP sessions with signed LeaseSet2, host lookups,

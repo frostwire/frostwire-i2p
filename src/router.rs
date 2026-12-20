@@ -390,6 +390,12 @@ pub struct Status {
     pub known_routers: usize,
     /// Floodfills among them.
     pub floodfills: usize,
+    /// Stores of our router info sent to floodfills since the start. Each publication asks the
+    /// floodfills closest to us until four confirm, at most ten, every 30 minutes.
+    pub router_info_stores_sent: u64,
+    /// Those that a floodfill confirmed. A confirmed store is flooded to the floodfills near us,
+    /// which is how the rest of the network learns about this router.
+    pub router_info_stores_confirmed: u64,
     /// Working inbound tunnels.
     pub inbound_tunnels: usize,
     /// Working outbound tunnels.
@@ -1552,6 +1558,8 @@ impl Driver {
             status.transit_forward_failures = counters.transit.forward_failures;
             status.known_routers = counters.routers;
             status.floodfills = counters.floodfills;
+            status.router_info_stores_sent = counters.info_stores_sent;
+            status.router_info_stores_confirmed = counters.info_stores_confirmed;
             status.inbound_tunnels = counters.tunnels.inbound;
             status.outbound_tunnels = counters.tunnels.outbound;
             status.builds_sent = counters.tunnels.asked;

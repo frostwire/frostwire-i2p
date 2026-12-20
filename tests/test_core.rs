@@ -131,6 +131,26 @@ fn test_changed_introducers_reach_floodfills_even_when_caps_stay_the_same() {
 }
 
 #[test]
+fn test_our_router_info_reaches_the_floodfills_closest_to_it_and_they_confirm() {
+    let mut net = Net::new(80, 1, 40);
+    let hash = net.cores[0].0;
+    // Where it belongs today: the floodfills closest to its routing key, which floodfills fill
+    // among themselves only when a store asks for a reply.
+    let target = i2p::netdb::routing_key(&hash, net.now);
+    let mut floodfills: Vec<Hash> =
+        net.relays.iter().filter(|(_, relay)| relay.info.is_floodfill()).map(|(hash, _)| *hash).collect();
+    floodfills.sort_by_key(|floodfill| target.distance(floodfill));
+    let closest = floodfills[..4].to_vec();
+    let everywhere =
+        |net: &mut Net| closest.iter().all(|floodfill| net.relays[floodfill].stored.contains_key(&hash));
+    assert!(net.run(120, everywhere), "{:?}", net.cores[0].1.counters());
+    net.run(5, |_| false); // The confirmations are still on their way.
+    let counters = net.cores[0].1.counters();
+    assert!(counters.info_stores_confirmed >= 4, "{counters:?}");
+    assert!(counters.info_stores_sent <= 10, "{counters:?}");
+}
+
+#[test]
 fn test_a_router_builds_tunnels_tests_them_and_learns_the_network() {
     let mut net = Net::new(80, 1, 40);
     assert!(net.run(20, |net| net.cores[0].1.ready()), "no tunnels");

@@ -305,12 +305,21 @@ impl Net {
         }
     }
 
-    /// A floodfill confirms an entry and floods it to those that should have it.
+    /// A floodfill keeps an entry. As in Java I2P, only a store that asks for a reply is flooded to
+    /// the others that should have it, and the reply goes straight to the gateway when the store
+    /// names no tunnel.
     fn store(&mut self, us: Hash, store: &Store) {
         assert!(self.relays[&us].info.is_floodfill());
+        let Some((id, tunnel, gateway)) = store.reply else {
+            self.relays.get_mut(&us).unwrap().stored.insert(store.key, store.entry.clone());
+            return;
+        };
         self.publish(store.key, &store.entry);
-        if let Some((id, tunnel, gateway)) = store.reply {
-            let status = self.message(Body::DeliveryStatus { id, time: self.now });
+        self.relays.get_mut(&us).unwrap().stored.insert(store.key, store.entry.clone());
+        let status = self.message(Body::DeliveryStatus { id, time: self.now });
+        if tunnel == 0 {
+            self.send(us, gateway, &status);
+        } else {
             self.enter_tunnel(us, gateway, tunnel, &status);
         }
     }
