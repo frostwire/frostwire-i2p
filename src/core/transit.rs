@@ -36,6 +36,11 @@ const TUNNELS_PER_KIB: usize = 8;
 const MAX_REQUESTS_PER_SECOND: u32 = 40;
 /// The same from one router, so that one cannot shut out the others.
 const MAX_REQUESTS_PER_SENDER: u32 = 8;
+/// How long requests are counted per router before the counts start over, in milliseconds, as in
+/// Java I2P's `ParticipatingThrottler`: a third of a tunnel's life.
+const COUNTED_FOR: u64 = 220_000;
+/// The fewest and the most requests per router in that time; between them, 1% of our tunnels.
+const PER_ROUTER: (usize, usize) = (4, 22);
 /// How old a request may be, in minutes.
 const MAX_AGE_MINUTES: u32 = 8;
 /// How far ahead of our clock a request may be, in minutes.
@@ -155,13 +160,45 @@ pub(super) struct Transit {
     refilled: u64,
     /// The second in which requests were last counted, how many came in it, and from whom.
     requests: (u64, u32, HashMap<Hash, u32>),
+    /// When the counts per router started, and how many accepted requests named each router as
+    /// the previous or the next hop since.
+    per_router: (u64, HashMap<Hash, usize>),
     /// Messages for routers whose router info is being looked up: router, message, deadline.
     parked: VecDeque<(Hash, Message, u64, Traffic)>,
     /// Totals.
     stats: TransitStats,
 }
 
+/// What the count of requests per router says about one more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Throttle {
+    /// Take it.
+    Accept,
+    /// Refuse it.
+    Refuse,
+    /// Drop it without an answer: the router asks far too often.
+    Drop,
+}
+
 impl Transit {
+    /// Counts one more request naming `router` and says what to do with it, as Java I2P does:
+    /// over max(4, min(22, 1% of our tunnels)) in 220 seconds refuse, over 9/8 of that drop.
+    fn throttle(&mut self, router: Hash, now: u64) -> Throttle {
+        if now.saturating_sub(self.per_router.0) >= COUNTED_FOR {
+            self.per_router = (now, HashMap::new());
+        }
+        let limit = (self.tunnels.len() / 100).clamp(PER_ROUTER.0, PER_ROUTER.1);
+        let count = self.per_router.1.entry(router).or_insert(0);
+        *count += 1;
+        if *count > limit * 9 / 8 {
+            Throttle::Drop
+        } else if *count > limit {
+            Throttle::Refuse
+        } else {
+            Throttle::Accept
+        }
+    }
+
     /// Tops up the tokens for the time since the last top-up.
     fn refill(&mut self, now: u64) {
         let elapsed = now.saturating_sub(self.refilled);
@@ -280,8 +317,34 @@ impl Core {
             self.transit.stats.refused += 1;
             return;
         }
+        // Loops that Java I2P drops without an answer: a hop in the middle or at the end of a tunnel
+        // must have a previous hop other than us, and one in the middle a next hop other than the
+        // previous one.
+        let (gateway, endpoint) = (request.role == Role::Gateway, request.role == Role::Endpoint);
+        let previous = self.sender.filter(|from| *from != us);
+        if (!gateway && previous.is_none())
+            || (!gateway && !endpoint && previous == Some(request.next_router))
+        {
+            self.transit.stats.refused += 1;
+            return;
+        }
         self.transit.refill(now);
-        let accepted = self.may_join(&request);
+        let mut accepted = self.may_join(&request);
+        // No router may have too many of our tunnels: count the previous hop, unless we are the
+        // gateway, whom anyone may send to, and the next hop, unless we are the endpoint.
+        let counted = [previous.filter(|_| !gateway), (!endpoint).then_some(request.next_router)];
+        for router in counted.into_iter().flatten() {
+            if accepted {
+                match self.transit.throttle(router, now) {
+                    Throttle::Accept => {}
+                    Throttle::Refuse => accepted = false,
+                    Throttle::Drop => {
+                        self.transit.stats.refused += 1;
+                        return;
+                    }
+                }
+            }
+        }
         answer(&request, &mut records, if accepted { ACCEPT } else { REFUSE });
         if accepted {
             self.transit.stats.accepted += 1;

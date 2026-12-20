@@ -368,6 +368,7 @@ fn test_builds_are_accepted_one_after_another() {
     let mut lone = Lone::new(64);
     for round in 1..=5 {
         assert_eq!(ask_endpoint(&mut lone).1, Some(vec![true]), "build {round}");
+        lone.others.rotate_left(1); // From another router each time: one gets only four.
     }
     assert_eq!((lone.transit().tunnels, lone.transit().refused), (5, 0));
 }
@@ -430,8 +431,9 @@ fn test_a_flood_of_requests_from_one_router_is_cut_short() {
         let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
         lone.core.receive(lone.others[0], message, lone.now);
     }
-    // Eight a second from one router.
-    assert_eq!(lone.transit().accepted, 8);
+    // Eight a second from one router are read; four of those join, as one router gets no more of
+    // our tunnels in 220 seconds, and the others are dropped.
+    assert_eq!((lone.transit().accepted, lone.transit().refused), (4, 4));
 }
 
 #[test]
@@ -520,4 +522,31 @@ fn test_the_congestion_letter_follows_how_full_transit_is_as_in_java_i2p() {
     // A limit of 50 tunnels or fewer is always moderately congested.
     assert_eq!(load(0, 50), Some('D'));
     assert_eq!(load(46, 50), Some('E'));
+}
+
+#[test]
+fn test_one_router_gets_only_a_few_of_our_tunnels_at_a_time_as_in_java_i2p() {
+    let mut lone = Lone::new(64);
+    let mut answers = Vec::new();
+    for _ in 0..6 {
+        lone.now += 1500;
+        answers.push(ask_endpoint(&mut lone).1);
+    }
+    // With few tunnels, four requests in 220 seconds per previous hop. Beyond 9/8 of that (here
+    // the fifth) the request is dropped without an answer, as in Java I2P.
+    let yes = Some(vec![true]);
+    assert_eq!(answers, vec![yes.clone(), yes.clone(), yes.clone(), yes.clone(), None, None]);
+    lone.now += 220_000;
+    assert_eq!(ask_endpoint(&mut lone).1, yes);
+}
+
+#[test]
+fn test_a_build_whose_previous_hop_is_also_its_next_is_dropped() {
+    let mut lone = Lone::new(64);
+    let (from, next) = (lone.others[0], lone.other(0));
+    let direction = Direction::Outbound { reply_gateway: lone.others[1], reply_tunnel: 77 };
+    let build = lone.build(&[lone.hop(), next], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    assert!(lone.send_from(from, message, from).is_empty(), "no answer and nothing passed on");
+    assert_eq!(lone.transit().accepted, 0);
 }

@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - No router gets too many of our transit tunnels: as in Java I2P, a router named as
+    the previous or next hop of more than max(4, min(22, 1% of our tunnels)) requests in
+    220 seconds is refused, and past 9/8 of that dropped. Builds whose previous hop is
+    also the next, or that come to a middle or end hop with no previous hop, are dropped.
+
   - Publish the congestion caps that Java I2P publishes: D when over 80% of the transit
     tunnel limit is used, E over 90% or when the router takes part in no tunnel (in place
     of G). Others then route around a busy router instead of being refused by it.
