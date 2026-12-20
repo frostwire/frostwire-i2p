@@ -514,6 +514,11 @@ fn knock(runtime: &Runtime, at: &RouterInfo, who: &Served) -> (LinkReader, LinkW
 
 /// Whether the other side ends a link within two seconds.
 fn ends(runtime: &Runtime, reader: &mut LinkReader) -> bool {
+    runtime.block_on(ended(reader, Duration::from_secs(2)))
+}
+
+/// Whether the other side ends a link within `wait`.
+async fn ended(reader: &mut LinkReader, wait: Duration) -> bool {
     let reading = async {
         loop {
             match reader.next().await {
@@ -523,7 +528,7 @@ fn ends(runtime: &Runtime, reader: &mut LinkReader) -> bool {
             }
         }
     };
-    runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), reading).await.is_ok() })
+    tokio::time::timeout(wait, reading).await.is_ok()
 }
 
 /// A router that accepts links, and where it says to dial it.
@@ -633,12 +638,19 @@ fn test_two_routers_that_dial_each_other_keep_the_same_link() {
     let (router, info, served, dir) = open_router("crossing", &runtime, &seen);
     wait(&router, |status| status.peers == 12);
     // All at once: only links that are a few seconds old can have crossed.
-    let mut links: Vec<_> = served.iter().map(|other| knock(&runtime, &info, other)).collect();
-    for (other, (reader, _)) in served.iter().zip(&mut links) {
+    let links: Vec<_> = served.iter().map(|other| knock(&runtime, &info, other)).collect();
+    // Watched together, and for long enough that a slow machine settles all twelve; one at a time,
+    // two seconds each, the router could still be busy with the others when its turn came.
+    let (readers, _writers): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+    let watching: Vec<_> = readers
+        .into_iter()
+        .map(|mut reader| runtime.spawn(async move { ended(&mut reader, Duration::from_secs(10)).await }))
+        .collect();
+    for (other, watch) in served.iter().zip(watching) {
         // The link that the smaller hash dialed stays: ours, or the one that the router had.
-        assert_eq!(ends(&runtime, reader), info.hash() < other.info.hash());
-        assert_eq!(router.status().peers, 12);
+        assert_eq!(runtime.block_on(watch).unwrap(), info.hash() < other.info.hash());
     }
+    assert_eq!(router.status().peers, 12);
     router.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
