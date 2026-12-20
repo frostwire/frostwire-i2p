@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - The NetDB keeps router infos the way Java I2P does: for less long the more routers it
+    knows (1 h plus 26 h x 90 / known, after the first hour), drops firewalled, address-less
+    or introduced ones older than 54 minutes, UDP-only ones older than 75 minutes and
+    those with a broken NTCP2 IV, and when full lets a newer router replace the oldest.
+
   - Transit admission follows Java I2P: it weighs the transit rate of the last 15
     seconds and what our tunnels are expected to carry against 90% of the share, takes
     tunnels freely below 83% full and refuses ever more often above. A short burst that

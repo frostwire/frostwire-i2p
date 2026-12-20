@@ -201,7 +201,8 @@ pub struct Core {
 
 impl Core {
     /// A router with no links yet. `info` describes it and `keys` are its own.
-    pub fn new(keys: Keys, info: RouterInfo, netdb: NetDb, now: u64) -> Self {
+    pub fn new(keys: Keys, info: RouterInfo, mut netdb: NetDb, now: u64) -> Self {
+        netdb.set_started(now);
         Self {
             now,
             started: now,

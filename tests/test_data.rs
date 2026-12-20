@@ -396,3 +396,63 @@ fn test_router_infos_offer_ipv6_addresses_only_to_routers_that_talk_ipv6() {
     let local = [address("SSU2", "fd00::1", "9001")];
     assert!(!RouterInfo::create(&keys, NOW_MS, &local, &options).unwrap().dialable_on(true), "not public");
 }
+
+#[test]
+fn test_netdb_drops_router_infos_that_java_i2p_drops() {
+    let mut netdb = NetDb::new(Hash([0; 32]));
+    let later = NOW_MS + 55 * 60_000;
+    // Over 54 minutes old: one that says nobody can dial it, or has no address, is of no use.
+    assert!(!netdb.add(describe(&Keys::router(), 1, "LU"), later), "firewalled");
+    assert!(netdb.add(describe(&Keys::router(), 2, "LR"), later));
+    let options = Mapping::of(&[("netId", "2"), ("caps", "LR"), ("router.version", "0.9.71")]);
+    let bare = RouterInfo::create(&Keys::router(), NOW_MS, &[], &options).unwrap();
+    assert!(!netdb.add(bare.clone(), later), "no address");
+    assert!(netdb.add(bare, NOW_MS + 1000));
+    // An NTCP2 address whose IV is not 16 bytes is broken, however new.
+    let key = base64_encode(KeyPair::generate().public());
+    let iv = base64_encode(&[7; 8]);
+    let options_a =
+        [("host", "11.1.7.7"), ("port", "9999"), ("s", key.as_str()), ("i", iv.as_str()), ("v", "2")];
+    let broken = Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options_a) };
+    let info = RouterInfo::create(&Keys::router(), NOW_MS, &[broken], &options).unwrap();
+    assert!(!netdb.add(info, NOW_MS + 1000), "bad IV");
+}
+
+#[test]
+fn test_netdb_keeps_router_infos_for_less_long_the_more_it_knows() {
+    let mut netdb = NetDb::new(Hash([0; 32]));
+    netdb.set_started(NOW_MS - 2 * 3_600_000);
+    for number in 0..1000 {
+        assert!(netdb.add(describe(&Keys::router(), number, "PR"), NOW_MS));
+    }
+    // As in Java I2P: 1 h + 26 h x 90 / (known + 1), about 3 h 20 min here.
+    let hours = |count: u64| NOW_MS + count * 3_600_000;
+    assert!(netdb.add(describe(&Keys::router(), 1001, "PR"), hours(3)));
+    assert!(!netdb.add(describe(&Keys::router(), 1002, "PR"), hours(4)));
+    // Over 75 minutes old with no NTCP2 address and no introducers: gone too.
+    let intro = base64_encode(&[3; 32]);
+    let key = base64_encode(KeyPair::generate().public());
+    let udp =
+        [("host", "11.2.7.7"), ("port", "9999"), ("s", key.as_str()), ("i", intro.as_str()), ("v", "2")];
+    let udp = Address { cost: 8, style: "SSU2".into(), options: Mapping::of(&udp) };
+    let options = Mapping::of(&[("netId", "2"), ("caps", "PR"), ("router.version", "0.9.71")]);
+    let udp_only = RouterInfo::create(&Keys::router(), NOW_MS, &[udp], &options).unwrap();
+    assert!(!netdb.add(udp_only.clone(), NOW_MS + 76 * 60_000));
+    assert!(netdb.add(udp_only, NOW_MS + 74 * 60_000));
+}
+
+#[test]
+fn test_a_full_netdb_makes_room_for_newer_routers() {
+    let mut netdb = NetDb::new(Hash([0; 32]));
+    let mut number = 0;
+    while netdb.add(describe(&Keys::router(), number, "PR"), NOW_MS) {
+        number += 1;
+    }
+    let full = netdb.len();
+    assert!(full >= 1000, "{full}");
+    let options = Mapping::of(&[("netId", "2"), ("caps", "PR"), ("router.version", "0.9.71")]);
+    let newer = describe(&Keys::router(), number + 1, "PR");
+    let newer = RouterInfo::create(&Keys::router(), NOW_MS + 1000, newer.addresses(), &options).unwrap();
+    assert!(netdb.add(newer, NOW_MS + 1000));
+    assert_eq!(netdb.len(), full);
+}

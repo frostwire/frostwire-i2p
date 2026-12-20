@@ -22,8 +22,24 @@ const MAX_AGE_WHEN_POOR: u64 = 14 * 24 * 3_600_000;
 const POOR: usize = 100;
 /// How far in the future a router info may be dated, in milliseconds.
 const MAX_FUTURE: u64 = 2 * 60_000 + 60_000;
-/// The most routers we keep.
+/// The most routers we keep. When full, a newer router takes the place of the oldest.
 const MAX_ROUTERS: usize = 4000;
+/// The shortest that router infos are kept once we know many routers, in milliseconds, as Java I2P.
+const MIN_AGE_LIMIT: u64 = 3_600_000;
+/// Java I2P keeps router infos for 1 h + 26 h x this / (routers known + 1).
+const AGE_LIMIT_ROUTERS: u64 = 90;
+/// Beyond this many routers, router infos are kept for [`MIN_AGE_LIMIT`].
+const MANY_ROUTERS: usize = 5000;
+/// Older than this, a router info that says nobody can dial the router, or that has no address or
+/// only introducers, is of no use, in milliseconds.
+const OLD_UNREACHABLE: u64 = 54 * 60_000;
+/// Older than this, one without an NTCP2 address is of no use either, in milliseconds.
+const OLD_UDP_ONLY: u64 = 75 * 60_000;
+/// How long the router must run before router infos expire by how many routers it knows, in
+/// milliseconds: a router that starts with an old NetDB must not throw it away.
+const SETTLED: u64 = 3_600_000;
+/// The length of an NTCP2 IV in base64.
+const IV_BASE64: usize = 24;
 /// How long a router rests after it failed, in milliseconds. Doubles with each further failure.
 const REST: u64 = 10 * 60_000;
 /// The same for a floodfill that missed a question. Only a few hold a given entry, so doing without
@@ -73,6 +89,8 @@ pub struct NetDb {
     us: Option<Hash>,
     /// Whether we reach IPv6 addresses.
     ipv6: bool,
+    /// When the router started, in milliseconds since the epoch.
+    started: u64,
 }
 
 /// The key under which an entry is stored today: closeness changes at midnight UTC, so that nobody
@@ -101,6 +119,50 @@ impl NetDb {
         Self { us: Some(us), ..Self::default() }
     }
 
+    /// When the router started. Router infos expire by how many routers we know only an hour after
+    /// that, as in Java I2P; before, they are kept for up to 27 hours.
+    ///
+    /// ```
+    /// let mut netdb = i2p::netdb::NetDb::new(i2p::data::Hash([0; 32]));
+    /// netdb.set_started(1_800_000_000_000);
+    /// assert!(netdb.is_empty());
+    /// ```
+    pub const fn set_started(&mut self, now: u64) {
+        self.started = now;
+    }
+
+    /// How old a router info may be: 14 days while we know few routers, 27 hours in our first hour,
+    /// then as in Java I2P 1 h + 26 h x 90 / (routers + 1), and 1 h beyond 5000 routers.
+    fn age_limit(&self, now: u64) -> u64 {
+        let known = self.routers.len();
+        if known < POOR {
+            MAX_AGE_WHEN_POOR
+        } else if now.saturating_sub(self.started) < SETTLED {
+            MAX_AGE
+        } else if known > MANY_ROUTERS {
+            MIN_AGE_LIMIT
+        } else {
+            let scaled = (MAX_AGE - MIN_AGE_LIMIT) * AGE_LIMIT_ROUTERS / (known as u64 + 1);
+            MAX_AGE.min(MIN_AGE_LIMIT + scaled)
+        }
+    }
+
+    /// Whether a router info is current and usable, by the rules of Java I2P's
+    /// `KademliaNetworkDatabaseFacade.validate`.
+    fn current(&self, info: &RouterInfo, now: u64) -> bool {
+        let age = now.saturating_sub(info.published());
+        let settled = now.saturating_sub(self.started) >= SETTLED;
+        let ntcp2 = || info.addresses().iter().filter(|address| address.style == "NTCP2");
+        let unreachable =
+            info.addresses().is_empty() || info.caps().contains('U') || info.introduced().is_some();
+        let broken_iv =
+            ntcp2().any(|address| address.options.get("i").is_some_and(|iv| iv.len() != IV_BASE64));
+        age <= self.age_limit(now)
+            && !(age > OLD_UNREACHABLE && unreachable)
+            && !(settled && age > OLD_UDP_ONLY && ntcp2().next().is_none())
+            && !broken_iv
+    }
+
     /// Whether we reach IPv6 addresses too, and so routers that others reach only over IPv6.
     pub fn set_ipv6(&mut self, ipv6: bool) {
         self.ipv6 = ipv6;
@@ -111,19 +173,25 @@ impl NetDb {
         self.ipv6
     }
 
-    /// Keeps a verified router info if it is usable and news. Returns whether it was kept.
+    /// Keeps a verified router info if it is usable and news. Returns whether it was kept. When
+    /// full, a router info takes the place of the oldest if it is newer.
     pub fn add(&mut self, info: RouterInfo, now: u64) -> bool {
         let hash = info.hash();
         let known = self.routers.get(&hash);
-        let limit = if self.routers.len() < POOR { MAX_AGE_WHEN_POOR } else { MAX_AGE };
         if Some(hash) == self.us
             || info.options().get("netId") != Some(NETWORK_ID)
             || info.published() > now.saturating_add(MAX_FUTURE)
-            || info.published().saturating_add(limit) < now
+            || !self.current(&info, now)
             || known.is_some_and(|known| known.published() >= info.published())
-            || (known.is_none() && self.routers.len() >= MAX_ROUTERS)
         {
             return false;
+        }
+        if known.is_none() && self.routers.len() >= MAX_ROUTERS {
+            let oldest = self.routers.iter().min_by_key(|(_, known)| known.published());
+            let Some((&oldest, _)) = oldest.filter(|(_, known)| known.published() < info.published()) else {
+                return false;
+            };
+            self.routers.remove(&oldest);
         }
         self.routers.insert(hash, info);
         true
@@ -243,7 +311,15 @@ impl NetDb {
     /// Forgets stale routers.
     pub fn expire(&mut self, now: u64) {
         if self.routers.len() > POOR {
-            self.routers.retain(|_, info| info.published().saturating_add(MAX_AGE) >= now);
+            let stale: Vec<Hash> = self
+                .routers
+                .iter()
+                .filter(|(_, info)| !self.current(info, now))
+                .map(|(hash, _)| *hash)
+                .collect();
+            for hash in stale {
+                self.routers.remove(&hash);
+            }
         }
         self.profiles.retain(|hash, profile| self.routers.contains_key(hash) || profile.resting(now));
     }
