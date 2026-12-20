@@ -504,3 +504,20 @@ fn test_admission_limit_preserves_existing_tunnels() {
     assert_eq!(lone.transit().limit, 0);
     assert_eq!(i2p::Config::new("unused").transit_budget(u32::MAX, 255).share, u32::MAX);
 }
+
+#[test]
+fn test_the_congestion_letter_follows_how_full_transit_is_as_in_java_i2p() {
+    use i2p::core::TransitStats;
+    let load = |tunnels, limit| TransitStats { tunnels, limit, ..TransitStats::default() }.congestion();
+    // Sharing nothing: E, which replaced G in Java I2P.
+    assert_eq!(load(0, 0), Some('E'));
+    assert_eq!(load(0, 512), None);
+    assert_eq!(load(409, 512), None);
+    // Over 80% of the limit: D. Over 90%: E.
+    assert_eq!(load(410, 512), Some('D'));
+    assert_eq!(load(461, 512), Some('E'));
+    assert_eq!(load(600, 512), Some('E'));
+    // A limit of 50 tunnels or fewer is always moderately congested.
+    assert_eq!(load(0, 50), Some('D'));
+    assert_eq!(load(46, 50), Some('E'));
+}

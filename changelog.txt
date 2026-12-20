@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - Publish the congestion caps that Java I2P publishes: D when over 80% of the transit
+    tunnel limit is used, E over 90% or when the router takes part in no tunnel (in place
+    of G). Others then route around a busy router instead of being refused by it.
+
   - Status counts links that others opened over NTCP2 and over SSU2 separately, so you
     can tell whether others reach the router on both transports.
 

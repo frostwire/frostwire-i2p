@@ -824,6 +824,8 @@ struct Driver {
     accepted: u64,
     /// Those of them over SSU2.
     accepted_udp: u64,
+    /// The congestion letter of the caps we publish.
+    congestion: Option<char>,
     /// Our router info, for handshakes.
     info: RouterInfo,
     /// When it was signed.
@@ -908,7 +910,10 @@ impl Driver {
             ipv6: None,
             talks_ipv6: ipv6.is_some(),
         });
-        let info = describe(&keys, &transport, public, &iv, false, config.share, ssu2.as_ref())?;
+        // Before the first transit tunnel, only a router that shares nothing is congested.
+        let congestion = (u64::from(config.share) * 1024 < crate::core::MIN_SHARE).then_some('E');
+        let standing = Standing { reached: false, share: config.share, congestion };
+        let info = describe(&keys, &transport, public, &iv, standing, ssu2.as_ref())?;
         let udp = unstarted.zip(udp_port).map(|(unstarted, port)| Udp {
             socket: None,
             unstarted: Some(unstarted),
@@ -937,6 +942,7 @@ impl Driver {
             door: Arc::new(Door::new(transport, info.hash(), iv)),
             accepted: 0,
             accepted_udp: 0,
+            congestion: None,
             info,
             renewed: Instant::now(),
             core,
@@ -1515,9 +1521,11 @@ impl Driver {
             ipv6: self.udp6_published().filter(|_| self.listener6.is_some()),
             talks_ipv6: self.ipv6.is_some(),
         });
-        if let Ok(info) =
-            describe(&self.keys, &self.door.keys, public, &self.door.iv, reached, share, ssu2.as_ref())
-        {
+        let congestion = self.core.counters().transit.congestion();
+        self.congestion = congestion;
+        let (keys, door) = (&self.keys, &self.door);
+        let standing = Standing { reached, share, congestion };
+        if let Ok(info) = describe(keys, &door.keys, public, &door.iv, standing, ssu2.as_ref()) {
             self.core.set_info(info.clone());
             if let Some(udp) = &mut self.udp {
                 udp.endpoint.set_info(info.clone());
@@ -1529,6 +1537,9 @@ impl Driver {
     /// Updates the status, reseeds, renews our router info and saves, whenever each is due.
     fn housekeeping(&mut self, events: &mpsc::Sender<Event>) {
         let counters = self.core.counters();
+        if counters.transit.congestion() != self.congestion {
+            self.renew(); // Our caps tell how busy we are; set_info republishes within a minute.
+        }
         let ready = self.core.ready();
         let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.public);
         let accepted_udp = self.accepted_udp;
@@ -1915,8 +1926,9 @@ fn can_be_dialed(at: SocketAddr) -> bool {
 }
 
 /// What we tell the network about us: the bandwidth class of our share; `U` if nobody can dial
-/// us, `R` once somebody has; and `G` if we take part in no tunnel of others.
-pub(crate) fn caps(share: u32, public: bool, reached: bool) -> String {
+/// us, `R` once somebody has; and how congested our transit is, `E` if we take part in no tunnel
+/// of others (see [`TransitStats::congestion`](crate::core::TransitStats::congestion)).
+pub(crate) fn caps(share: u32, public: bool, reached: bool, congestion: Option<char>) -> String {
     let class = match share {
         0..12 => 'K',
         12..=48 => 'L',
@@ -1931,8 +1943,8 @@ pub(crate) fn caps(share: u32, public: bool, reached: bool) -> String {
         (true, true) => "R",
         (true, false) => "",
     };
-    let rejecting = if u64::from(share) * 1024 < crate::core::MIN_SHARE { "G" } else { "" };
-    format!("{class}{reach}{rejecting}")
+    let congestion = congestion.map_or_else(String::new, String::from);
+    format!("{class}{reach}{congestion}")
 }
 
 /// What we publish for SSU2.
@@ -1952,6 +1964,17 @@ struct Ssu2Address {
     talks_ipv6: bool,
 }
 
+/// What our caps say besides our addresses.
+#[derive(Clone, Copy)]
+struct Standing {
+    /// Whether somebody has dialed us.
+    reached: bool,
+    /// KiB/s we share.
+    share: u32,
+    /// How congested our transit is.
+    congestion: Option<char>,
+}
+
 /// Signs a router info that says what we are: where to dial us, whether that has worked, and what
 /// we share.
 fn describe(
@@ -1959,12 +1982,12 @@ fn describe(
     transport: &KeyPair,
     public: Option<SocketAddr>,
     iv: &[u8; 16],
-    reached: bool,
-    share: u32,
+    standing: Standing,
     ssu2: Option<&Ssu2Address>,
 ) -> Result<RouterInfo> {
+    let Standing { reached, share, congestion } = standing;
     let reachable = public.is_some() || ssu2.is_some_and(|ssu2| ssu2.public.is_some() || ssu2.ipv6.is_some());
-    let caps = caps(share, reachable, reached);
+    let caps = caps(share, reachable, reached, congestion);
     let options = Mapping::of(&[("caps", &*caps), ("netId", "2"), ("router.version", ROUTER_VERSION)]);
     let key = base64_encode(transport.public());
     let address = if let Some(at) = public {

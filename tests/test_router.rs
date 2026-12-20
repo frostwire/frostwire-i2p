@@ -731,7 +731,7 @@ fn test_a_router_that_shares_nothing_says_so() {
     let config = Config::new(&dir).ipv6(false).reseed(false).listen(false).share(0);
     let router = Router::start_via(config, home).unwrap();
     until(|| !seen.dialers.lock().unwrap().is_empty(), "it dials nobody");
-    assert_eq!(seen.dialers.lock().unwrap()[0].caps(), "KUG");
+    assert_eq!(seen.dialers.lock().unwrap()[0].caps(), "KUE");
     let status = wait(&router, |status| status.peers > 0);
     assert_eq!((status.transit_tunnels, status.transit_accepted, status.transit_bytes), (0, 0, 0));
     router.stop_gracefully(Duration::from_secs(5));

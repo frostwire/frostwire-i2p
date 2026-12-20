@@ -90,6 +90,29 @@ pub struct TransitStats {
     pub dropped: u64,
 }
 
+impl TransitStats {
+    /// The congestion letter of our caps, as Java I2P publishes it: `E` when we take part in no
+    /// tunnel or over 90% of our limit is used, `D` over 80% or with a limit of 50 or fewer, else
+    /// none. Java routers mostly leave out `E` routers and prefer others to `D` ones, which costs
+    /// us less in their profiles than refusing their requests.
+    ///
+    /// ```
+    /// use i2p::core::TransitStats;
+    /// let stats = TransitStats { tunnels: 470, limit: 512, ..TransitStats::default() };
+    /// assert_eq!(stats.congestion(), Some('E'));
+    /// ```
+    #[must_use]
+    pub const fn congestion(&self) -> Option<char> {
+        if self.limit == 0 || self.tunnels * 10 > self.limit * 9 {
+            Some('E')
+        } else if self.tunnels * 10 > self.limit * 8 || self.limit <= 50 {
+            Some('D')
+        } else {
+            None
+        }
+    }
+}
+
 /// A tunnel of somebody else, as one hop sees it.
 struct Participant {
     /// Our place in it.
