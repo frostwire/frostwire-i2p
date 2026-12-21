@@ -20,9 +20,10 @@ use crate::wire::{Put, Reader};
 
 /// The Noise protocol name.
 const NOISE_IK: &str = "Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256";
-/// How many tags beyond the last message that came a session listens for, and how many before it, for
-/// those that come late.
+/// How many tags beyond the furthest message that came a session listens for.
 const LOOKAHEAD: usize = 256;
+/// How far behind it a message may be, times the above. A tunnel that stalls delivers late.
+const LOOKBEHIND: usize = 2;
 /// How many replies to one New Session message we listen for.
 const REPLY_LOOKAHEAD: usize = 12;
 /// Messages in one direction after which the sender proposes new Diffie-Hellman keys.
@@ -827,7 +828,7 @@ impl Sessions {
             set.waiting.push_back((number, tag));
             self.tags.insert(tag, TagEntry { peer: *peer, set: serial, number, key });
         }
-        let behind = |(number, _): &mut (u16, _)| usize::from(*number) + ahead < set.reached;
+        let behind = |(number, _): &mut (u16, _)| usize::from(*number) + ahead * LOOKBEHIND < set.reached;
         while let Some((_, tag)) = set.waiting.pop_front_if(behind) {
             self.tags.remove(&tag);
         }
