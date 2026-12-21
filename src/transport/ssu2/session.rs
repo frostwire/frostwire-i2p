@@ -334,12 +334,18 @@ impl Session {
         true
     }
 
+    /// Whether a packet holds this block. What counts is its size as [`Block::size`] gives it: that
+    /// of a router info before it is zipped.
+    pub fn fits(&self, block: &Block) -> bool {
+        block.size() <= self.max_payload().saturating_sub(RESERVE)
+    }
+
     /// Queues a block that must arrive, such as a relay or peer test block. One too big for a
     /// packet is dropped, as is one more than [`MAX_CONTROLS`].
     pub fn send_control(&mut self, block: Block) {
         // A block that no packet holds would block the queue for good. The limit is for a peer that
         // goes on asking and acknowledges none of our answers.
-        if block.size() <= self.max_payload().saturating_sub(RESERVE) && self.controls.len() < MAX_CONTROLS {
+        if self.fits(&block) && self.controls.len() < MAX_CONTROLS {
             self.controls.push_back(block);
         }
     }

@@ -279,7 +279,8 @@ impl Endpoint {
     fn send_info(&mut self, id: u64, data: Vec<u8>, now: u64) {
         let Some(open) = self.open.get_mut(&id) else { return };
         let block = Block::RouterInfo { data, flood: false };
-        if blocks::write(std::slice::from_ref(&block)).len() <= MAX_INFO_BLOCK {
+        // One that is small only when zipped would not go into a packet: see `Session::fits`.
+        if open.session.fits(&block) && blocks::write(std::slice::from_ref(&block)).len() <= MAX_INFO_BLOCK {
             open.session.send_control(block);
         } else if let Block::RouterInfo { data, .. } = block
             && let Ok(info) = RouterInfo::parse(&data)

@@ -1309,3 +1309,12 @@ fn test_an_introduction_keeps_its_id_when_charlies_token_is_of_no_use() {
     talk((&bob, &mut session), &mut alice, &mut [charlie], &mut now, 5_000);
     assert_eq!(alice.ups(), vec![id], "the driver waits for this ID");
 }
+
+#[test]
+fn test_a_router_info_that_only_fits_a_block_zipped_still_reaches_charlie() {
+    // Long options that say little: about 1700 bytes, 450 of them zipped.
+    let pad = "x".repeat(200);
+    let options = ["p0", "p1", "p2", "p3", "p4"].map(|name| (name, pad.as_str()));
+    let net = peer_test(Node::with(public(1), &options, 0), |_, _, _| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Reachable, Some(public(1)))]);
+}
