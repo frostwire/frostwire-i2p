@@ -20,7 +20,8 @@ use crate::wire::{Put, Reader};
 
 /// The Noise protocol name.
 const NOISE_IK: &str = "Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256";
-/// How many tags ahead a session listens for.
+/// How many tags beyond the last message that came a session listens for, and how many before it, for
+/// those that come late.
 const LOOKAHEAD: usize = 256;
 /// How many replies to one New Session message we listen for.
 const REPLY_LOOKAHEAD: usize = 12;
@@ -145,6 +146,8 @@ struct Listening {
     kind: SetKind,
     /// Tags registered and not yet used, oldest first.
     waiting: VecDeque<(u16, [u8; 8])>,
+    /// The number after that of the furthest message that came.
+    reached: usize,
     /// When to stop listening, if the set was replaced, in milliseconds.
     until: Option<u64>,
 }
@@ -486,6 +489,9 @@ impl Sessions {
             SetKind::Reply(serial) => self.answer(&entry, serial, tag, &mut reader),
             SetKind::Session => self.session(&entry, tag, reader.take_rest(), now),
         };
+        if let Some(set) = self.sets.get_mut(&entry.set) {
+            set.reached = set.reached.max(usize::from(entry.number) + 1);
+        }
         self.extend(entry.set, &entry.peer);
         received
     }
@@ -802,28 +808,27 @@ impl Sessions {
 
     /// Starts listening under a new set that already has its serial number.
     fn listen_as(&mut self, serial: u64, peer: &PeerKey, tags: TagSet, kind: SetKind) {
-        self.sets
-            .insert(serial, Listening { peer: *peer, tags, kind, waiting: VecDeque::new(), until: None });
+        self.sets.insert(
+            serial,
+            Listening { peer: *peer, tags, kind, waiting: VecDeque::new(), reached: 0, until: None },
+        );
         self.extend(serial, peer);
     }
 
-    /// Registers tags until the set listens far enough ahead of the last one used, and forgets the
-    /// oldest ones that never came.
+    /// Registers tags until the set listens far enough ahead of the furthest message that came, and
+    /// forgets those too far behind it. As in Java I2P, messages that got lost take no places
+    /// from those to come: once they had taken all, nothing could be read any more.
     fn extend(&mut self, serial: u64, peer: &PeerKey) {
         let Some(set) = self.sets.get_mut(&serial) else { return };
         let ahead = if set.kind == SetKind::Session { LOOKAHEAD } else { REPLY_LOOKAHEAD };
         set.waiting.retain(|(_, tag)| self.tags.contains_key(tag));
-        while set.waiting.len() < ahead {
+        while (set.tags.next as usize) < set.reached + ahead {
             let Some((number, tag, key)) = set.tags.advance() else { break };
             set.waiting.push_back((number, tag));
             self.tags.insert(tag, TagEntry { peer: *peer, set: serial, number, key });
         }
-        // Messages that got lost leave their tags behind; give them up once half the window is
-        // made of them, so that the window keeps moving.
-        if let (Some((oldest, _)), Some((newest, _))) = (set.waiting.front(), set.waiting.back())
-            && usize::from(newest - oldest) > ahead * 2
-            && let Some((_, tag)) = set.waiting.pop_front()
-        {
+        let behind = |(number, _): &mut (u16, _)| usize::from(*number) + ahead < set.reached;
+        while let Some((_, tag)) = set.waiting.pop_front_if(behind) {
             self.tags.remove(&tag);
         }
     }

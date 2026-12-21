@@ -204,6 +204,38 @@ fn test_replays_and_stale_handshakes_are_refused() {
     assert!(pair.bob.decrypt(&[0; 7], NOW).is_err());
 }
 
+/// Seen on the live network: a transfer that had lost 256 messages, one here and one there, stood
+/// still, as the tags of these had taken every place that the next ones needed.
+#[test]
+fn test_messages_lost_over_time_do_not_use_up_the_window() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    pair.ask("hello");
+    pair.answer("hi");
+    pair.ask("picked");
+    let send = |pair: &mut Pair| pair.alice.encrypt(&bob, &says("x"), pair.now).unwrap();
+    // Three of five arrive, and those that come late still count.
+    let mut late = Vec::new();
+    for at in 0..2_000 {
+        let message = send(&mut pair);
+        match at % 5 {
+            0 => {}
+            1 => late.push((at, message)),
+            _ => assert!(pair.bob.decrypt(&message, pair.now).is_ok(), "message {at}"),
+        }
+        if late.first().is_some_and(|(sent, _)| at - sent >= 200) {
+            let (number, message) = late.remove(0);
+            assert!(pair.bob.decrypt(&message, pair.now).is_ok(), "message {number}, late");
+        }
+    }
+    // After such losses a whole window may get lost, too.
+    for _ in 0..200 {
+        send(&mut pair);
+    }
+    let message = send(&mut pair);
+    assert!(pair.bob.decrypt(&message, pair.now).is_ok());
+}
+
 #[test]
 fn test_a_peer_that_lost_the_session_gets_a_new_one() {
     let mut pair = Pair::new();
