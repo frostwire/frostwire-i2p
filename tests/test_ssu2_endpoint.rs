@@ -1547,3 +1547,31 @@ fn test_polling_the_relays_stays_cheap_with_many_sessions_and_tags() {
     }
     assert!(started.elapsed() < std::time::Duration::from_millis(300), "{:?}", started.elapsed());
 }
+
+#[test]
+fn test_a_dial_that_gets_a_retry_still_asks_for_a_relay_tag() {
+    let mut net = Net::of(vec![
+        Node::with(public(1), &[], 0),
+        Node::with(public(2), &[("caps", "BC")], 0),
+        Node::with(public(3), &[("caps", "BC")], 0),
+        Node::with(public(4), &[("caps", "BC")], 0),
+    ]);
+    // Sessions that leave a token of each, for the next dials.
+    for i in 1..4 {
+        let id = net.dial_between(0, i);
+        net.run(1_000, |_| true);
+        let now = net.now;
+        net.nodes[0].endpoint.close(id, now);
+        net.run(1_000, |_| true);
+    }
+    let now = net.now;
+    net.nodes[0].endpoint.want_introducers(true, now);
+    // Two of them no longer answer, and the first forgot its token, so it sends a Retry.
+    net.nodes[1].restart();
+    for i in [2, 3, 1] {
+        net.dial_between(0, i);
+    }
+    net.run_between(5_000, |_, _, to| to < 2);
+    let introducers = net.nodes[0].endpoint.introducers();
+    assert_eq!(introducers.iter().map(|it| it.router).collect::<Vec<_>>(), vec![net.nodes[1].hash]);
+}

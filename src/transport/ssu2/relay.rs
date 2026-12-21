@@ -319,8 +319,10 @@ impl Relays {
     }
 
     /// Charlie: whether to ask for a tag in the Session Request of the dial `id` to `info`: we
-    /// want introducers, and it introduces others. If so, the request counts as asked.
+    /// want introducers, and it introduces others. If so, the request counts as asked. A dial that
+    /// got a Retry makes a second Session Request, which asks if the first did.
     pub fn ask_at_once(&mut self, info: &RouterInfo, id: u64, now: u64) -> bool {
+        self.asked.remove(&id);
         let room = MAX_INTRODUCERS.saturating_sub(self.ours.len()).saturating_sub(self.asked.len());
         let ask = self.wanted && room > 0 && introduces_others(info);
         if ask {
