@@ -264,6 +264,44 @@ fn test_handshakes_under_way_are_few() {
     assert!(!pair.bob.must_wait(&alice, NOW));
 }
 
+#[test]
+fn test_a_clock_that_turns_back_does_not_hold_up_handshakes() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    pair.ask("one");
+    pair.ask("two");
+    assert!(pair.alice.must_wait(&bob, NOW));
+    let now = NOW - 30 * 60_000;
+    pair.alice.clock_moved(now);
+    assert!(!pair.alice.must_wait(&bob, now + 3_000));
+    // And they are forgotten in time.
+    pair.alice.expire(now + 200_000);
+    pair.now = now + 200_000;
+    assert!(!pair.alice.must_wait(&bob, pair.now));
+    pair.ask("three");
+    assert!(!pair.alice.must_wait(&bob, pair.now), "the only one under way");
+}
+
+#[test]
+fn test_a_lost_session_is_noticed_after_the_clock_turned_back() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    pair.ask("hello");
+    pair.answer("hi");
+    pair.ask("picked");
+    pair.now -= 30 * 60_000;
+    pair.alice.clock_moved(pair.now);
+    // Bob says nothing any more. Long before the clock is where it was, Alice starts over.
+    for _ in 0..300 {
+        pair.now += 1_000;
+        pair.alice.encrypt(&bob, &says("still there?"), pair.now).unwrap();
+        if !pair.alice.established(&bob) {
+            return;
+        }
+    }
+    panic!("the session was never replaced");
+}
+
 /// Seen on the live network: the answers of a slow peer took 34 s. By then we had forgotten the
 /// handshakes that they belonged to, because we had made so many more, and so on for minutes.
 #[test]

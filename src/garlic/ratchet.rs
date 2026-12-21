@@ -754,6 +754,25 @@ impl Sessions {
         self.drop_sets(|set| matches!(set.kind, SetKind::Reply(serial) if unanswered.contains(&serial)));
     }
 
+    /// The clock turned back to `now`. What we noted since then counts from now: in the future, it
+    /// would hold up handshakes and hide lost sessions until the clock is there again.
+    pub fn clock_moved(&mut self, now: u64) {
+        let turn = |at: &mut u64| *at = now.min(*at);
+        for peer in self.peers.values_mut() {
+            [&mut peer.heard, &mut peer.used, &mut peer.unheard_since].into_iter().for_each(turn);
+            peer.owes_since.iter_mut().for_each(turn);
+            peer.asked.iter_mut().for_each(|asked| turn(&mut asked.since));
+            for invited in &mut peer.invited {
+                turn(&mut invited.since);
+                invited.offered.iter_mut().for_each(|offer| turn(&mut offer.since));
+            }
+        }
+        self.sets.values_mut().filter_map(|set| set.until.as_mut()).for_each(|until| {
+            *until = now.saturating_add(OLD_SET_LIFETIME).min(*until);
+        });
+        self.seen_at.iter_mut().for_each(|(at, _)| turn(at));
+    }
+
     /// Drops all state about a peer.
     pub fn forget(&mut self, key: &PeerKey) {
         self.peers.remove(key);

@@ -31,6 +31,8 @@ const RECEIVE_BUFFER: usize = 512 * 1024;
 /// How many may wait before we take no more. A peer that stops when it is told to never gets there:
 /// at most 128 packets of 1812 bytes are on their way from us, and few more from others.
 const RECEIVE_LIMIT: usize = 3 * RECEIVE_BUFFER;
+/// How far in the future the date of a lease set may be, in seconds: we refuse more from others.
+const DATED_AHEAD: u32 = 180;
 /// The most streams of one destination.
 const MAX_STREAMS: usize = 1024;
 /// Silent leases to remember for each peer; a lease set holds up to 16.
@@ -235,6 +237,9 @@ pub(super) struct Client {
     external: Option<(Hash, mpsc::Sender<Vec<Lease>>)>,
     /// Its current lease set.
     lease_set: Option<LeaseSet>,
+    /// The date of the last lease set from before the clock turned back, in seconds: the next needs
+    /// a later one.
+    dated: u32,
     /// Since when the lease set waits to be rebuilt, in milliseconds.
     changed: Option<u64>,
     /// Acknowledgement IDs of stores under way.
@@ -256,10 +261,20 @@ pub(super) struct Client {
 }
 
 impl Client {
-    /// The clock turned back to `now`. Our lease set carries a date in the future, which others
-    /// refuse, so there must be a new one as soon as there are tunnels.
+    /// The clock turned back to `now`. Our lease set carries a date in the future, and its tunnels
+    /// are gone, so there must be a new one as soon as there are others. Others take no older one in
+    /// place of what they have, so if the date is one they accept, the next goes on from there.
     pub(super) fn clock_moved(&mut self, now: u64) {
-        self.lease_set = None;
+        let dated = self.lease_set.take().map(|set| set.published);
+        self.dated = dated.filter(|dated| *dated <= seconds(now).saturating_add(DATED_AHEAD)).unwrap_or(0);
+        self.sessions.clock_moved(now);
+        for peer in self.peers.values_mut() {
+            let given = &mut peer.given.2;
+            for at in [&mut peer.refreshed, &mut peer.used, given] {
+                *at = now.min(*at);
+            }
+            peer.silent.clear();
+        }
         self.changed = Some(now);
         self.stored = false;
         self.stored_at.clear();
@@ -360,6 +375,7 @@ impl Core {
             payloads: None,
             external: None,
             lease_set: None,
+            dated: 0,
             changed: None,
             tokens: Vec::new(),
             stored_at: HashSet::new(),
@@ -619,7 +635,7 @@ impl Core {
             return;
         }
         client.changed = None;
-        let previous = client.lease_set.as_ref().map_or(0, |set| set.published);
+        let previous = client.lease_set.as_ref().map_or(client.dated, |set| set.published);
         let published = seconds(self.now).max(previous.saturating_add(1));
         let leases = &leases[..leases.len().min(16)];
         if let Ok(set) = LeaseSet::create(&client.keys, client.sessions.public(), leases, published) {
