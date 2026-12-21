@@ -665,6 +665,12 @@ impl Core {
     fn poll_stream(&mut self, client: &mut Client, number: u32) {
         let now = self.now;
         let Some(connection) = client.streams.get_mut(&number) else { return };
+        if connection.opening.as_ref().is_some_and(|(reply, _)| reply.is_closed()) {
+            // Whoever wanted the stream has given up. The peer has not answered, so there is nobody
+            // to tell.
+            client.streams.remove(&number);
+            return;
+        }
         let waiting = connection.buffered.load(Ordering::Acquire);
         if waiting > RECEIVE_BUFFER {
             connection.stream.choke(true, now);

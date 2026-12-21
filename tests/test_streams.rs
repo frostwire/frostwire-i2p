@@ -229,3 +229,17 @@ fn test_datagrams_flow_although_nobody_answers_them() {
     }
     assert_eq!(count, 150);
 }
+
+/// Regression: a caller that had given up kept its stream, and the attempts to open it, for five
+/// minutes.
+#[test]
+fn test_an_attempt_that_nobody_waits_for_ends() {
+    let mut net = Net::new(40, 2, 40);
+    let (alice, bob) = (open(&mut net, 0), open(&mut net, 1));
+    net.cores[1].1.close_client(bob.client);
+    let answer = dial(&mut net, &alice, bob.keys.public());
+    net.run(5, |_| false);
+    assert_eq!(streams(&net, 0), 1);
+    drop(answer);
+    assert!(net.run(2, |net| streams(net, 0) == 0));
+}
