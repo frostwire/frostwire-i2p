@@ -2210,23 +2210,41 @@ fn families(ssu2: Option<&Ssu2Address>) -> &'static str {
 /// Loads the router's keys, or makes new ones the first time.
 fn load_keys(path: &Path) -> Result<(Keys, KeyPair)> {
     match std::fs::read(path).map(zeroize::Zeroizing::new) {
-        Ok(data) => {
+        // An empty file, which earlier versions could leave on a full disk, holds no identity.
+        Ok(data) if !data.is_empty() => {
             let (secret, keys) = data.split_first_chunk::<32>().ok_or(Error::Truncated)?;
             Ok((Keys::from_bytes(keys)?, KeyPair::from_secret(&crate::crypto::Key::new(*secret))))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => {
             let (keys, transport) = (Keys::router(), KeyPair::generate());
             let mut data = zeroize::Zeroizing::new(transport.secret().to_vec());
             data.extend_from_slice(&keys.to_bytes());
             write_private(path, &data)?;
             Ok((keys, transport))
         }
-        Err(error) => Err(error.into()),
     }
 }
 
-/// Writes a file that only its owner can read.
+/// Writes a file that only its owner can read: all of it or nothing, even if the disk is full or
+/// the power fails.
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    let partial = path.with_extension("part");
+    // One that an earlier attempt left may have other permissions.
+    match std::fs::remove_file(&partial) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    let written = write_new_private(&partial, data).and_then(|()| Ok(std::fs::rename(&partial, path)?));
+    if written.is_err() {
+        // Part of a secret is of no use to anybody. The first error is the one to report.
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
+/// Creates a file that only its owner can read, and waits until it is on the disk.
+fn write_new_private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

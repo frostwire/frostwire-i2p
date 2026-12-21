@@ -805,6 +805,35 @@ fn test_addresses_that_nobody_can_dial_are_refused() {
 }
 
 #[test]
+fn test_keys_that_were_never_written_whole_do_not_stop_the_router() {
+    let dir = data_dir("keys");
+    let start = || {
+        let router = Router::start(Config::new(&dir).reseed(false).listen(false))?;
+        until(|| router.status().info.is_some(), "it describes itself");
+        let us = router.status().info.unwrap().hash();
+        router.stop();
+        Ok::<_, Error>(us)
+    };
+    // What a full disk left of a first start: nothing in the file, or a part beside it.
+    std::fs::write(dir.join("router.keys"), "").unwrap();
+    std::fs::write(dir.join("router.part"), "half").unwrap();
+    let us = start().unwrap();
+    assert!(!dir.join("router.part").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("router.keys")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(start().unwrap(), us, "the identity stays");
+    // Keys that somebody damaged are not replaced: they may still be of use to their owner.
+    std::fs::write(dir.join("router.keys"), "damaged").unwrap();
+    assert!(start().is_err());
+    assert_eq!(std::fs::read(dir.join("router.keys")).unwrap(), b"damaged");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn test_every_error_explains_itself() {
     use std::error::Error as _;
     let io = || std::io::Error::other("disk full");
