@@ -566,7 +566,12 @@ fn open_router(
     seen: &Arc<Seen>,
 ) -> (Router, RouterInfo, Vec<Served>, PathBuf) {
     let (dir, served) = surrounded(name, runtime, seen);
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // The router listens for SSU2 on the port of NTCP2: one free for both, else it runs without
+    // SSU2 (seen on Windows).
+    let free = (0..100)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap())
+        .find(|free| std::net::UdpSocket::bind(free).is_ok())
+        .unwrap();
     let public = SocketAddr::new("11.77.7.7".parse().unwrap(), free.port());
     let router =
         Router::start_via(Config::new(&dir).ipv6(false).reseed(false).incoming(free, public), home).unwrap();
