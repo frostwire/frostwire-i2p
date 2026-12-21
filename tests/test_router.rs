@@ -19,6 +19,7 @@ use common::net::describe;
 use i2p::crypto::{KeyPair, random};
 use i2p::data::{Address, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
+use i2p::i2np::{Body, Message};
 use i2p::netdb::NetDb;
 use i2p::reseed::reseed_from;
 use i2p::transport::link::{LinkReader, LinkWriter, dial};
@@ -43,6 +44,8 @@ struct Seen {
     dialers: Mutex<Vec<RouterInfo>>,
     /// Close links as soon as something comes in.
     unfriendly: AtomicBool,
+    /// Greet with a few messages: the router soon closes links that bring next to nothing.
+    chatty: AtomicBool,
     messages: AtomicUsize,
     goodbyes: AtomicUsize,
 }
@@ -80,6 +83,11 @@ async fn serve_with(number: usize, seen: Arc<Seen>, extra: Vec<Address>) -> Serv
             seen.dialers.lock().unwrap().push(bob.alice.1.clone());
             let hello = [bob.sealer.keepalive(now()).unwrap(), bob.sealer.router_info(&ours).unwrap()];
             bob.socket.write_all(&hello.concat()).await.unwrap();
+            for id in 0..if seen.chatty.load(Ordering::Relaxed) { 3 } else { 0 } {
+                let status = Body::DeliveryStatus { id, time: now_ms() };
+                let message = Message::new(now_ms() + 60_000, status);
+                bob.socket.write_all(&bob.sealer.message(&message.to_short()).unwrap()).await.unwrap();
+            }
             while let Some(blocks) = bob.next().await {
                 if seen.unfriendly.load(Ordering::Relaxed) {
                     break;
@@ -171,7 +179,11 @@ fn home(at: SocketAddr) -> SocketAddr {
 }
 
 fn wait(router: &Router, what: impl Fn(&Status) -> bool) -> Status {
-    let end = Instant::now() + Duration::from_secs(30);
+    wait_up_to(30, router, what)
+}
+
+fn wait_up_to(seconds: u64, router: &Router, what: impl Fn(&Status) -> bool) -> Status {
+    let end = Instant::now() + Duration::from_secs(seconds);
     loop {
         let status = router.status();
         if what(&status) {
@@ -670,8 +682,11 @@ fn test_others_can_dial_a_router_that_listens_over_ssu2() {
 #[test]
 fn test_two_routers_that_dial_each_other_keep_the_same_link() {
     let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    // All twelve links have to be there at once. The router dials whom its tunnels happen to need, so
+    // the last one may take half a minute; the others have to stay until then.
+    seen.chatty.store(true, Ordering::Relaxed);
     let (router, info, served, dir) = open_router("crossing", &runtime, &seen);
-    wait(&router, |status| status.peers == 12);
+    wait_up_to(180, &router, |status| status.peers == 12);
     // All at once: only links that are a few seconds old can have crossed.
     let links: Vec<_> = served.iter().map(|other| knock(&runtime, &info, other)).collect();
     // Watched together, and for long enough that a slow machine settles all twelve; one at a time,
