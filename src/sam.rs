@@ -229,13 +229,10 @@ impl Client {
                     tokio::time::timeout(COMMAND_TIMEOUT, self.reader.read_exact(&mut bytes))
                         .await
                         .map_err(|_| Error::Timeout)??;
-                    mode.send(
-                        &ep,
-                        &line,
-                        line.get("DESTINATION").ok_or(Error::Invalid("destination"))?,
-                        &bytes,
-                    )
-                    .await?;
+                    // Like UDP: there is no reply, and one that cannot be sent, for example because
+                    // too many wait for the same offline destination, does not end the session.
+                    let to = line.get("DESTINATION").unwrap_or_default();
+                    let _ = mode.send(&ep, &line, to, &bytes).await;
                 }
                 ("DEST", "GENERATE") => self.generate(&line).await?,
                 ("SESSION", "CREATE") => self.create_session(&line).await?,

@@ -718,3 +718,20 @@ fn test_stream_session_port_defaults_and_override() {
         assert!(server.line().ends_with(&format!("FROM_PORT=81 TO_PORT={expected}")));
     }
 }
+
+/// Regression: one datagram that could not be sent ended the session and its tunnels.
+#[test]
+fn test_datagrams_that_cannot_be_sent_do_not_end_the_session() {
+    let bridge = Bridge::new("unsendable");
+    let mut client = bridge.client();
+    assert!(client.ask("SESSION CREATE STYLE=RAW ID=r DESTINATION=TRANSIENT").contains("RESULT=OK"));
+    let offline = Keys::destination().public().to_base64();
+    client.0.get_mut().write_all(b"RAW SEND DESTINATION=nonsense SIZE=1\nx").unwrap();
+    assert_eq!(client.ask("PING one"), "PONG one");
+    // More than may wait for a lease set.
+    for _ in 0..100 {
+        let line = format!("RAW SEND DESTINATION={offline} SIZE=1\nx");
+        client.0.get_mut().write_all(line.as_bytes()).unwrap();
+    }
+    assert_eq!(client.ask("PING two"), "PONG two");
+}
