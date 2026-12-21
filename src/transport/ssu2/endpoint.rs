@@ -573,9 +573,10 @@ impl Endpoint {
         }
     }
 
-    /// Ends a session or a dial. Nothing is reported for it.
+    /// Ends a session, a dial or an introduction. Nothing is reported for it.
     pub fn close(&mut self, id: u64, now: u64) {
         self.dialing.remove(&id);
+        self.relays.cancel(id);
         if let Some(mut open) = self.open.remove(&id)
             && let Some(packet) = open.session.close(reason::NORMAL, now)
         {

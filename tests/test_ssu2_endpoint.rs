@@ -1365,3 +1365,16 @@ fn test_an_older_router_info_does_not_replace_a_newer_one() {
     net.run(30_000, |_| true);
     assert_eq!(net.nodes[0].tested(), vec![(Reachability::Reachable, Some(public(1)))]);
 }
+
+#[test]
+fn test_a_closed_introduction_opens_nothing() {
+    let (mut net, charlie) = relay_net();
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let (id, _) = net.nodes[0].endpoint.introduce(&charlie, &[], net.now);
+    let now = net.now;
+    net.nodes[0].endpoint.close(id, now);
+    net.run(5_000, |_| true);
+    assert!(!net.nodes[0].ups().contains(&id));
+    assert_eq!(net.nodes[0].endpoint.sessions(), 1, "only the one with Bob");
+}

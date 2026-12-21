@@ -370,6 +370,12 @@ impl Relays {
         Some((id, dial))
     }
 
+    /// Alice: ends the introduction that [`Relays::introduce`] called `id`. Whoever answers it later
+    /// answers nobody.
+    pub fn cancel(&mut self, id: u64) {
+        self.alice.retain(|_, intro| intro.id != id);
+    }
+
     /// A relay block that came over the session `from`.
     pub fn in_session(&mut self, context: &Context<'_>, from: u64, block: Block) -> Vec<Act> {
         match block {
