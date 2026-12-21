@@ -143,3 +143,17 @@ fn test_nobody_answering_a_search_means_no_gateway() {
         assert!(find_gateway(silent.local_addr().unwrap()).await.is_none());
     });
 }
+
+#[test]
+fn test_a_relative_url_starts_where_the_description_is() {
+    let path = |text: &str, base: &str| {
+        let base = Url { path: base.to_owned(), ..self::base() };
+        parse_url(text, Some(&base)).map(|url| url.path)
+    };
+    assert_eq!(path("ctl/IPConn", "/rootDesc.xml").as_deref(), Some("/ctl/IPConn"));
+    assert_eq!(path("ctl/IPConn", "/upnp/desc.xml?a=/b").as_deref(), Some("/upnp/ctl/IPConn"));
+    assert_eq!(path("ctl?to=http://x/", "/").as_deref(), Some("/ctl?to=http://x/"));
+    assert_eq!(path("https://192.168.1.1/ctl", "/"), None, "another scheme is not a relative URL");
+    assert_eq!(path("", "/rootDesc.xml"), None);
+    assert_eq!(parse_url("ctl/IPConn", None), None);
+}

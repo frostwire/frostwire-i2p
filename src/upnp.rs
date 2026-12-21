@@ -81,14 +81,25 @@ pub fn location(answer: &[u8]) -> Option<&str> {
     })
 }
 
-/// Parses `http://a.b.c.d[:port]/path`; a path alone is resolved against `base`.
+/// Parses `http://a.b.c.d[:port]/path`; a path alone is resolved against `base`, one without a
+/// leading `/` from the directory of its path.
 pub fn parse_url(text: &str, base: Option<&Url>) -> Option<Url> {
     let text = text.trim();
     if text.starts_with('/') {
         let base = base?;
         return Some(Url { path: text.to_owned(), ..base.clone() });
     }
-    let rest = text.strip_prefix("http://").or_else(|| text.strip_prefix("HTTP://"))?;
+    let Some(rest) = text.strip_prefix("http://").or_else(|| text.strip_prefix("HTTP://")) else {
+        // A colon in the first part of a path would make it a scheme.
+        let first = text.split(['/', '?', '#']).next()?;
+        if text.is_empty() || first.contains(':') {
+            return None;
+        }
+        let base = base?;
+        let path = base.path.split(['?', '#']).next()?;
+        let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+        return Some(Url { path: format!("{directory}/{text}"), ..base.clone() });
+    };
     let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, port.parse().ok()?),
