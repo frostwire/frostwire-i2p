@@ -8,6 +8,8 @@ mod common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use common::bob::{Bob, Fault, respond};
 use common::net::describe;
@@ -17,8 +19,10 @@ use i2p::encoding::base64_encode;
 use i2p::i2np::{Body, Message};
 use i2p::transport::link::{Door, LinkReader, LinkWriter, dial};
 use i2p::transport::ntcp2::{Block, Initiator, Peer, Responder, read_blocks};
+use i2p::write_link;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const NOW: u32 = common::NOW;
@@ -151,6 +155,31 @@ async fn test_we_answer_a_router_that_dials_us() {
         our_writer.send(&frame).await.unwrap();
         let (blocks, _) = reader.next().await.unwrap();
         assert!(matches!(&blocks[..], [Block::I2np(got)] if got.to_short() == message.to_short()));
+    }
+}
+
+#[tokio::test]
+async fn test_a_router_that_never_reads_does_not_hold_a_link() {
+    let (keys, transport) = (Keys::router(), KeyPair::generate());
+    let info = firewalled(&keys, &transport, "2");
+    let ms = Duration::from_millis;
+    // Whether we still want the link, or have closed it: neither may last.
+    for (wanted, patience) in [(true, (ms(300), ms(60_000))), (false, (ms(60_000), ms(300)))] {
+        let (door, peer) = door();
+        let (at, answering) = open(&door).await;
+        let _deaf = dial(at, &peer, &transport, &info, || NOW).await.unwrap();
+        let (_, _reader, writer) = answering.await.unwrap().unwrap();
+        let (queue, outgoing) = mpsc::channel(1024);
+        for _ in 0..1000 {
+            let message = Message::new(u64::from(NOW) * 1000, Body::Data(vec![7; 30_000]));
+            queue.try_send(message).unwrap();
+        }
+        let queue = wanted.then_some(queue);
+        let sent = AtomicU64::new(0);
+        let writing = write_link(writer, outgoing, &sent, patience);
+        tokio::time::timeout(ms(5_000), writing).await.expect("the task ends");
+        assert!(sent.into_inner() < 30_000_000, "it cannot have accepted all");
+        drop(queue);
     }
 }
 

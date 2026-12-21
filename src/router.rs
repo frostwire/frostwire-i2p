@@ -81,6 +81,9 @@ const EVENT_QUEUE: usize = 4096;
 const KEEPALIVE: Duration = Duration::from_secs(100);
 /// A link that brings nothing for this long is dead.
 const LINK_DEAD: Duration = Duration::from_mins(15);
+/// How long a router may take to accept one frame, and to accept what is left once we close the
+/// link. One that never reads would otherwise hold the task and its queue for as long as it likes.
+const LINK_PATIENCE: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(5));
 /// How long stopping may take before remaining tasks are cut off.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to prefer the other transport to a router after a dial failed.
@@ -1767,11 +1770,11 @@ async fn run_link(
     router: Hash,
     generation: u64,
     mut reader: LinkReader,
-    mut writer: LinkWriter,
+    writer: LinkWriter,
     shared: &Shared,
     events: &mpsc::Sender<Event>,
 ) {
-    let (queue, mut outgoing) = mpsc::channel::<Message>(LINK_QUEUE);
+    let (queue, outgoing) = mpsc::channel::<Message>(LINK_QUEUE);
     if events.send(Event::Up(router, generation, queue)).await.is_err() {
         return;
     }
@@ -1792,28 +1795,47 @@ async fn run_link(
             }
         }
     };
-    let writing = async {
-        loop {
-            let frame = match tokio::time::timeout(KEEPALIVE, outgoing.recv()).await {
-                Ok(Some(message)) => writer.sealer.message(&message.to_short()),
-                Err(_) => writer.sealer.keepalive(seconds(now_ms())),
-                Ok(None) => break,
-            };
-            let Ok(frame) = frame else { break };
-            if writer.send(&frame).await.is_err() {
-                return;
-            }
-            shared.sent.fetch_add(u64::try_from(frame.len()).unwrap_or(0), Ordering::Relaxed);
-        }
-        if let Ok(frame) = writer.sealer.termination(0, 0) {
-            let _ = writer.send(&frame).await;
-        }
-        writer.shutdown().await;
-    };
     tokio::select! {
         () = reading => {}
-        () = writing => {}
+        () = write_link(writer, outgoing, &shared.sent, LINK_PATIENCE) => {}
     }
+}
+
+/// Sends the messages of a queue over a link, and says goodbye once the queue is closed. Ends
+/// early if the router does not accept a frame within the first `patience`, or what is left after
+/// closing within the second. Counts the bytes in `sent`. Public for tests only.
+#[doc(hidden)]
+pub async fn write_link(
+    mut writer: LinkWriter,
+    mut outgoing: mpsc::Receiver<Message>,
+    sent: &AtomicU64,
+    patience: (Duration, Duration),
+) {
+    let mut end = None;
+    loop {
+        let message = tokio::time::timeout(KEEPALIVE, outgoing.recv()).await;
+        if outgoing.is_closed() && end.is_none() {
+            end = Some(tokio::time::Instant::now() + patience.1);
+        }
+        let last = matches!(message, Ok(None));
+        let frame = match message {
+            Ok(Some(message)) => writer.sealer.message(&message.to_short()),
+            Ok(None) => writer.sealer.termination(0, 0),
+            Err(_) => writer.sealer.keepalive(seconds(now_ms())),
+        };
+        let Ok(frame) = frame else { break };
+        let limit = tokio::time::Instant::now() + patience.0;
+        let limit = end.map_or(limit, |end| end.min(limit));
+        // A frame that went out in part cannot be followed by another.
+        if !matches!(tokio::time::timeout_at(limit, writer.send(&frame)).await, Ok(Ok(()))) {
+            return;
+        }
+        sent.fetch_add(u64::try_from(frame.len()).unwrap_or(0), Ordering::Relaxed);
+        if last {
+            break;
+        }
+    }
+    writer.shutdown().await;
 }
 
 /// Binds the port for links from others: the one configured, else the one kept in the data

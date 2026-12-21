@@ -390,6 +390,8 @@ pub mod upnp;
 pub mod wire;
 
 pub use error::{Error, Result};
+#[doc(hidden)]
+pub use router::write_link;
 pub use router::{Config, Router, State, Status};
 pub use transport::ssu2::peer_test::Reachability;
 
