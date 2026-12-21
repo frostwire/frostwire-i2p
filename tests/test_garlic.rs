@@ -334,3 +334,41 @@ fn test_an_acknowledgement_is_owed_until_something_is_sent() {
     assert_eq!(pair.alice.decrypt(&sealed, NOW).unwrap().payload.acks.len(), 1);
     assert!(pair.bob.owed(NOW + 9_000).is_empty());
 }
+
+/// Regression: two bits of the key on the wire are random and mean nothing. With one of them changed,
+/// a handshake was new to us, and we answered it instead of using the session.
+#[test]
+fn test_a_replay_with_other_random_bits_is_refused() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    let first = pair.alice.encrypt(&bob, &says("once"), NOW).unwrap();
+    pair.bob.decrypt(&first, NOW).unwrap();
+    pair.answer("hi");
+    pair.ask("in the session");
+    for bits in [0x40, 0x80, 0xc0] {
+        let mut again = first.clone();
+        again[31] ^= bits;
+        assert!(pair.bob.decrypt(&again, NOW + 60_000).is_err(), "{bits:#x}");
+    }
+    assert!(pair.answer("still in the session") < 100);
+}
+
+/// Regression: a handshake that came after the session stood was answered for three minutes, each time
+/// with another handshake, although the peer went on using the session.
+#[test]
+fn test_a_late_handshake_does_not_replace_a_session_in_use() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    pair.ask("one");
+    let late = pair.alice.encrypt(&bob, &says("two"), NOW).unwrap();
+    pair.answer("hi");
+    pair.ask("in the session");
+    pair.bob.decrypt(&late, NOW).unwrap();
+    let mut handshakes = 0;
+    for _ in 0..100 {
+        pair.now += 1_000;
+        pair.ask("still in the session");
+        handshakes += u32::from(pair.answer("me too") > 100);
+    }
+    assert!(handshakes <= 6, "{handshakes} handshakes");
+}

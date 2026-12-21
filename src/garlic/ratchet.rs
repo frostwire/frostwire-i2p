@@ -7,7 +7,7 @@
 //! the other answers with a *New Session Reply*; from then on every message costs one symmetric
 //! key, found by an eight-byte tag. [`Sessions`] holds all sessions of one local destination.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use zeroize::Zeroize as _;
 
@@ -41,6 +41,12 @@ const OPENING: (usize, u64) = (2, 3_000);
 const MAX_ACKS: usize = 16;
 /// How old, and how far in the future, a New Session message may be, in seconds.
 const NEW_SESSION_AGE: (u32, u32) = (300, 120);
+/// The most New Session messages remembered to recognise them when they come again. With more than
+/// that in seven minutes the oldest are forgotten.
+const MAX_SEEN: usize = 32_768;
+/// When messages still come in the session this long after a New Session message, in milliseconds, the
+/// peer uses the session, and the other message was only late.
+const STILL_USED: u64 = 5_000;
 /// How long an unanswered handshake stays usable, in milliseconds.
 const PENDING_LIFETIME: u64 = 180_000;
 /// How long a replaced tag set still receives, in milliseconds.
@@ -301,8 +307,11 @@ pub struct Sessions {
     tags: HashMap<[u8; 8], TagEntry>,
     /// The sets those tags come from.
     sets: HashMap<u64, Listening>,
-    /// Ephemeral keys of recent New Session messages, against replays, with when they came.
-    seen: HashMap<[u8; 32], u64>,
+    /// Ephemeral keys of recent New Session messages, against replays. The decoded ones: two bits of
+    /// what is on the wire mean nothing, so anybody can change them.
+    seen: HashSet<[u8; 32]>,
+    /// The same keys and when they came, oldest first.
+    seen_at: VecDeque<(u64, [u8; 32])>,
     /// Numbers sets and handshakes.
     serial: u64,
 }
@@ -310,8 +319,8 @@ pub struct Sessions {
 impl Sessions {
     /// No sessions yet.
     pub fn new(keys: KeyPair) -> Self {
-        let (peers, tags, sets, seen) = Default::default();
-        Self { keys, peers, tags, sets, seen, serial: 0 }
+        let (peers, tags, sets, seen, seen_at) = Default::default();
+        Self { keys, peers, tags, sets, seen, seen_at, serial: 0 }
     }
 
     /// Our static public key.
@@ -516,15 +525,23 @@ impl Sessions {
             let at = invited.offered.iter().position(|offer| offer.set == entry.set)?;
             Some(invited.offered.swap_remove(at).send)
         });
+        let chosen = offer.is_some();
+        let current = peer.receiving.set == Some(entry.set) && peer.sending.is_some();
+        let late = |invited: &mut Invited| now.saturating_sub(invited.since) >= STILL_USED;
+        let settled: Vec<Invited> = if chosen {
+            std::mem::take(&mut peer.invited)
+        } else if current {
+            peer.invited.extract_if(.., late).collect()
+        } else {
+            Vec::new()
+        };
         if let Some(send) = offer {
             peer.sending = Some(Sending::new(send));
-            let others: Vec<u64> = std::mem::take(&mut peer.invited)
-                .into_iter()
-                .flat_map(|invited| invited.offered.into_iter().map(|offer| offer.set))
-                .collect();
-            for set in others {
-                self.drop_set(Some(set));
-            }
+        }
+        for offer in settled.into_iter().flat_map(|invited| invited.offered) {
+            self.drop_set(Some(offer.set));
+        }
+        if chosen {
             self.start_receiving(&entry.peer, entry.set);
         }
         let set_id = self.sets.get(&entry.set).map_or(0, |set| set.tags.id);
@@ -591,10 +608,10 @@ impl Sessions {
         let mut reader = Reader::new(data);
         let wire: [u8; 32] = reader.array()?;
         let sealed_key = reader.bytes(48)?;
-        if self.seen.contains_key(&wire) {
+        let ephemeral = HiddenKeyPair::decode(&wire);
+        if self.seen.contains(&ephemeral) {
             return Err(Error::Crypto("replayed session"));
         }
-        let ephemeral = HiddenKeyPair::decode(&wire);
         let mut noise = Noise::new(NOISE_IK, self.keys.public());
         noise.mix_hash(&ephemeral);
         let key = noise.mix_key(&*self.keys.dh(&ephemeral)?);
@@ -615,7 +632,7 @@ impl Sessions {
         {
             return Err(Error::Crypto("session is too old"));
         }
-        self.seen.insert(wire, now);
+        self.remember(ephemeral, now);
         if anonymous {
             return Ok(Received { peer: None, payload });
         }
@@ -635,6 +652,17 @@ impl Sessions {
         Ok(Received { peer: Some(theirs), payload })
     }
 
+    /// Notes a New Session message by its ephemeral key.
+    fn remember(&mut self, ephemeral: [u8; 32], now: u64) {
+        if self.seen_at.len() >= MAX_SEEN
+            && let Some((_, oldest)) = self.seen_at.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(ephemeral);
+        self.seen_at.push_back((now, ephemeral));
+    }
+
     /// The peers that wait for an acknowledgement or a key, when nothing else was sent to them.
     /// Encrypting an empty list of cloves to them settles it.
     pub fn owed(&self, now: u64) -> Vec<PeerKey> {
@@ -649,7 +677,9 @@ impl Sessions {
     pub fn expire(&mut self, now: u64) {
         let old = |since: u64, limit: u64| now.saturating_sub(since) > limit;
         let replay_window = u64::from(NEW_SESSION_AGE.0 + NEW_SESSION_AGE.1) * 1000;
-        self.seen.retain(|_, since| !old(*since, replay_window));
+        while let Some((_, key)) = self.seen_at.pop_front_if(|(since, _)| old(*since, replay_window)) {
+            self.seen.remove(&key);
+        }
         let idle: Vec<_> = self
             .peers
             .iter()
