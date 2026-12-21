@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - SSU2: a packet is read as Session Confirmed only if its packet number is 0, as in Java I2P.
+    About one Session Request in 550 that Alice sent again was taken for Session Confirmed, and
+    the handshake failed.
+
   - A change of congestion letter in the router's caps (D, E) is published at most every 30
     minutes, as Java I2P looks at its caps only when it republishes its router info. On the live
     network the link count crossed the D threshold back and forth and republished the router

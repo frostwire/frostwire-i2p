@@ -418,7 +418,11 @@ impl Responder {
         let k2 = self.confirmed_k2.as_ref().ok_or(Error::Invalid("no Session Created yet"))?;
         let header = peek(packet, k2).ok_or(Error::Truncated)?;
         let (number, count) = (usize::from(header.flags[0] >> 4), usize::from(header.flags[0] & 15));
-        if header.kind != SESSION_CONFIRMED || header.destination != self.ours_id || number >= count {
+        // As in Java I2P, packet number 0 too: a Session Request sent again, unmasked with the wrong
+        // key, says Session Confirmed once in 256.
+        let ours =
+            header.kind == SESSION_CONFIRMED && header.number == 0 && header.destination == self.ours_id;
+        if !ours || number >= count {
             return Err(Error::Invalid("not our Session Confirmed"));
         }
         if self.fragments.is_empty() {

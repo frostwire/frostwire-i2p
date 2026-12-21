@@ -766,3 +766,30 @@ fn test_lost_control_blocks_are_sent_again() {
     let blocks: Vec<&Event> = link.got.1.iter().filter(|event| matches!(event, Event::Block(_))).collect();
     assert_eq!(blocks.len(), 2, "{blocks:?}");
 }
+
+#[test]
+fn test_only_packet_number_0_can_be_session_confirmed_as_java_i2p() {
+    let (alice, bob) = (Side::new(None), Side::new(Some("198.51.100.1")));
+    let mut alice_side = Initiator::new(&alice.keys, &alice.intro, &bob.peer(), 0, None, NOW, &[]).unwrap();
+    let mut packet = alice_side.request.clone();
+    connection_id(&mut packet, &bob.intro).unwrap();
+    unmask_request(&mut packet, &bob.intro).unwrap();
+    let (mut bob_side, _) = Responder::accept(&bob.keys, &bob.intro, &packet).unwrap();
+    let mut created = bob_side.create(alice_at(), NOW, &[]).unwrap();
+    connection_id(&mut created, &bob.intro).unwrap();
+    alice_side.read_created(&mut created).unwrap();
+    // What Bob makes of anything else for his connection ID, such as a Session Request Alice sent
+    // again: the rest of its header, unmasked with the wrong key, reads as random bytes. Its type
+    // says Session Confirmed once in 256; Java I2P also wants packet number 0, as every Session
+    // Confirmed fragment carries.
+    for _ in 0..5000 {
+        let mut other = random::<120>();
+        other[..8].copy_from_slice(&bob_side.ours_id.to_be_bytes());
+        assert!(bob_side.add_fragment(&mut other).is_err(), "taken for Session Confirmed");
+    }
+    let (packets, _) = alice_side.confirm(&alice.info, &[], 1280).unwrap();
+    let mut first = packets[0].clone();
+    connection_id(&mut first, &bob.intro).unwrap();
+    assert!(bob_side.add_fragment(&mut first).unwrap());
+    bob_side.confirm().unwrap();
+}
