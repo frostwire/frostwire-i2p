@@ -104,6 +104,9 @@ pub enum Output {
 /// publish public addresses; everywhere else, an address leads where it says.
 pub type Route = std::sync::Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>;
 
+/// An open session as [`Context::sessions`] lists it: ID, router and address.
+type Listed = (u64, Hash, SocketAddr);
+
 /// What the peer test and relay machinery see of the endpoint.
 macro_rules! context {
     ($self:ident, $now:expr, $sessions:expr) => {
@@ -535,7 +538,7 @@ impl Endpoint {
     }
 
     /// The open sessions: ID, router and address.
-    fn session_list(&self) -> Vec<(u64, Hash, SocketAddr)> {
+    fn session_list(&self) -> Vec<Listed> {
         self.open.iter().map(|(id, open)| (*id, open.router, open.session.peer)).collect()
     }
 
@@ -629,9 +632,7 @@ impl Endpoint {
                 // Alice: Bob heard Session Confirmed.
                 open.confirming = None;
                 let router = open.router;
-                for event in events {
-                    self.on_event(id, router, event, now);
-                }
+                self.on_events(id, router, events, now);
             }
             Err(_) => {
                 // Bob: Session Confirmed again, because our acknowledgement was lost.
@@ -645,7 +646,24 @@ impl Endpoint {
     }
 
     /// What a session's packet brought.
-    fn on_event(&mut self, id: u64, router: Hash, event: Event, now: u64) {
+    fn on_events(&mut self, id: u64, router: Hash, events: Vec<Event>, now: u64) {
+        // One packet can hold hundreds of blocks that need the list: it is made once, if at all.
+        let mut sessions = None;
+        for event in events {
+            self.on_event(id, router, event, &mut sessions, now);
+        }
+    }
+
+    /// One thing that a session's packet brought. `sessions` is [`Endpoint::session_list`], once
+    /// something has needed it.
+    fn on_event(
+        &mut self,
+        id: u64,
+        router: Hash,
+        event: Event,
+        sessions: &mut Option<Vec<Listed>>,
+        now: u64,
+    ) {
         match event {
             Event::Message(message) => {
                 if let Body::Store(Store { entry: Entry::Router(zipped), .. }) = &message.body
@@ -672,8 +690,8 @@ impl Endpoint {
                 self.out.push_back(Output::Info(data));
             }
             Event::Block(Block::PeerTest { number, code, hash, data }) => {
-                let sessions = self.session_list();
-                let context = context!(self, now, &sessions);
+                let sessions = sessions.get_or_insert_with(|| self.session_list());
+                let context = context!(self, now, sessions);
                 let todo = self.tests.in_session(&context, id, number, code, hash, data);
                 self.apply(todo, now);
             }
@@ -684,8 +702,8 @@ impl Endpoint {
                 | Block::RelayIntro { .. }
                 | Block::RelayResponse { .. }),
             ) => {
-                let sessions = self.session_list();
-                let context = context!(self, now, &sessions);
+                let sessions = sessions.get_or_insert_with(|| self.session_list());
+                let context = context!(self, now, sessions);
                 let acts = self.relays.in_session(&context, id, block);
                 self.act(acts, now);
             }
@@ -741,9 +759,7 @@ impl Endpoint {
         self.learn(info.clone());
         self.out.push_back(Output::Accepted { id, info: Box::new(info) });
         let asked = wants_tag.then_some(Block::RelayTagRequest);
-        for block in blocks.into_iter().chain(asked) {
-            self.on_event(id, router, Event::Block(block), now);
-        }
+        self.on_events(id, router, blocks.into_iter().chain(asked).map(Event::Block).collect(), now);
     }
 
     /// A Peer Test message out of session: 5 or 7 for a test of ours, 6 for one we answer.
@@ -921,7 +937,7 @@ impl Endpoint {
             match block {
                 Block::Address(at) => self.out.push_back(Output::Observed(router, at)),
                 // An introducer may answer our tag request right away.
-                block @ Block::RelayTag(_) => self.on_event(ours, router, Event::Block(block), now),
+                block @ Block::RelayTag(_) => self.on_events(ours, router, vec![Event::Block(block)], now),
                 _ => {}
             }
         }

@@ -43,6 +43,9 @@ const HELPER_FOR: u64 = 15_000;
 const INFO_FOR: u64 = 3_000;
 /// Routers that we keep a tag for, as Bob.
 const MAX_TAGS: usize = 256;
+/// How often we forget the tags of sessions that ended, in ms. With 256 tags and a thousand
+/// sessions that takes too long to do for every datagram.
+const SWEEP_EVERY: u64 = 1_000;
 /// Introductions at once in each role.
 const MAX_PENDING: usize = 64;
 /// How far a timestamp may be from our clock, in seconds.
@@ -294,6 +297,8 @@ pub struct Relays {
     waiting: Vec<Waiting>,
     /// When we agreed to introductions lately, as Charlie.
     agreed: Vec<u64>,
+    /// When we last forgot the tags of sessions that ended, in ms.
+    swept: u64,
 }
 
 impl Relays {
@@ -607,10 +612,15 @@ impl Relays {
     pub fn poll(&mut self, context: &Context<'_>) -> Vec<Act> {
         // Tags and introducers live as long as their session.
         let open = |id: &u64| context.sessions.iter().any(|(ours, ..)| ours == id);
-        self.tags.retain(|_, session| open(session));
+        // Tags may wait to go: a request for one whose session ended is refused anyway.
+        if context.now.saturating_sub(self.swept) >= SWEEP_EVERY {
+            self.swept = context.now;
+            let open: HashSet<u64> = context.sessions.iter().map(|(id, ..)| *id).collect();
+            self.tags.retain(|_, session| open.contains(session));
+            self.silent.retain(|session| open.contains(session));
+        }
         let before = self.ours.len();
         self.ours.retain(|ours| open(&ours.session));
-        self.silent.retain(open);
         let mut todo = if self.ours.len() == before { Vec::new() } else { vec![Act::Introducers] };
         let waiting = std::mem::take(&mut self.waiting);
         for (bob, alice, data, deadline) in waiting {

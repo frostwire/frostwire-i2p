@@ -16,8 +16,8 @@ use i2p::transport::ssu2::blocks::{self, Block};
 use i2p::transport::ssu2::endpoint::{Endpoint, Output};
 use i2p::transport::ssu2::handshake::{Initiator, Peer, connection_id, open_long, seal_long};
 use i2p::transport::ssu2::header::{self, Header, nonce_ids};
-use i2p::transport::ssu2::peer_test::{endpoint_bytes, parse, signed_part};
-use i2p::transport::ssu2::relay::parse_request;
+use i2p::transport::ssu2::peer_test::{Context, endpoint_bytes, parse, signed_part};
+use i2p::transport::ssu2::relay::{Relays, parse_request};
 use i2p::transport::ssu2::session::{Event, Session};
 
 const NOW: u64 = 1_800_000_000_000;
@@ -1516,4 +1516,34 @@ fn test_old_peer_test_messages_are_refused() {
         }
         assert_eq!(sends(&mut charlie, now).iter().any(|(to, _)| *to == alice.at), sent, "{age}");
     }
+}
+
+#[test]
+fn test_polling_the_relays_stays_cheap_with_many_sessions_and_tags() {
+    let node = Node::helper(1);
+    let sessions: Vec<(u64, Hash, SocketAddr)> = (0..1_100).map(|id| (id, Hash(random()), at(1))).collect();
+    let infos = std::collections::HashMap::new();
+    let context = |now| Context {
+        keys: &node.identity,
+        us: node.hash,
+        now,
+        sessions: &sessions,
+        infos: &infos,
+        address: None,
+        reachable: true,
+        ipv6: false,
+        route: &|at| at,
+    };
+    let mut relays = Relays::default();
+    for (id, ..) in sessions.iter().rev().take(256) {
+        relays.in_session(&context(NOW), *id, Block::RelayTagRequest);
+    }
+    // One second of a busy driver. Looking through all sessions for each tag took about 1 s here.
+    let started = std::time::Instant::now();
+    for _ in 0..30 {
+        for n in 0..1_000 {
+            relays.poll(&context(NOW + n));
+        }
+    }
+    assert!(started.elapsed() < std::time::Duration::from_millis(300), "{:?}", started.elapsed());
 }
