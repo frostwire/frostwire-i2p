@@ -15,9 +15,9 @@ COVERAGE_FUNCTIONS?=90
 COVERAGE_REGIONS?=90
 COVERAGE_DIR=target/coverage
 # The modules that are not `#[doc(hidden)]`.
-PUBLIC_API=src/router.rs src/error.rs src/encoding.rs src/data/mod.rs src/data/identity.rs
+PUBLIC_API=src/router.rs src/error.rs src/clock.rs src/encoding.rs src/data/mod.rs src/data/identity.rs
 # The crate page and the public modules: each opens with a guide and an example.
-PUBLIC_MODULES=src/lib.rs src/encoding.rs src/data/mod.rs
+PUBLIC_MODULES=src/lib.rs src/clock.rs src/encoding.rs src/data/mod.rs
 LIVE_DIR?=$(HOME)/.cache/frostwire-i2p-live
 HOSTS?=udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p
 

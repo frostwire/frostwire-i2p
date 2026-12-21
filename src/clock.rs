@@ -56,6 +56,11 @@ type Samples = (VecDeque<(Hash, i64)>, Option<Instant>);
 pub static SHARED: Clock = Clock::new();
 
 /// A clock that other routers correct. See the [module](self) docs.
+///
+/// ```
+/// let clock = i2p::clock::Clock::new();
+/// assert_eq!(clock.offset_ms(), 0); // Nobody has told it anything.
+/// ```
 #[derive(Debug)]
 pub struct Clock {
     /// Milliseconds added to the system clock.

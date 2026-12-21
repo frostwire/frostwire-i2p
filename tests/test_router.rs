@@ -688,6 +688,8 @@ fn test_two_routers_that_dial_each_other_keep_the_same_link() {
         assert_eq!(runtime.block_on(watch).unwrap(), ours_stays);
         ours += usize::from(ours_stays);
     }
+    // Links that did not stay are not counted.
+    assert_eq!(router.status().links_accepted, (served.len() - ours) as u64);
     // Every link we kept open is one of the router's. A link the router dialed itself may since
     // have closed for a good reason: one that brought only a build it refused, or a floodfill's
     // confirmation of our router info, goes after 10 idle seconds, as Java I2P's mayDisconnect().
@@ -923,6 +925,16 @@ fn test_a_public_address_that_changes_is_published_again() {
     wait(&router, |status| status.public_address.is_none());
     router.stop();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_whole_ipv6_network_counts_as_one_stranger() {
+    let network = |ip: &str| i2p::neighborhood(ip.parse().unwrap());
+    assert_eq!(network("2001:db8:1:2::1"), network("2001:db8:1:2:ffff:ffff:ffff:ffff"));
+    assert_ne!(network("2001:db8:1:2::1"), network("2001:db8:1:3::1"));
+    assert_ne!(network("11.1.1.1"), network("11.1.1.2"));
+    // A socket for both families names IPv4 addresses like this.
+    assert_eq!(network("::ffff:11.1.1.1"), network("11.1.1.1"));
 }
 
 #[test]

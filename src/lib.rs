@@ -392,9 +392,9 @@ pub mod upnp;
 pub mod wire;
 
 pub use error::{Error, Result};
-#[doc(hidden)]
-pub use router::write_link;
 pub use router::{Config, Router, State, Status};
+#[doc(hidden)]
+pub use router::{neighborhood, write_link};
 pub use transport::ssu2::peer_test::Reachability;
 
 /// The README's example, compiled by `cargo test --doc` so that it stays true.

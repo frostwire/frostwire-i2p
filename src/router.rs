@@ -871,6 +871,8 @@ struct Driver {
     clock: u64,
     /// NTCP2 static key, and what else it takes to answer dialers.
     door: Arc<Door>,
+    /// Whether any router has dialed us and shaken hands, whether or not its link could stay.
+    reached: bool,
     /// Links that others opened.
     accepted: u64,
     /// Those of them over SSU2.
@@ -990,6 +992,7 @@ impl Driver {
             keys,
             clock: now_ms(),
             door: Arc::new(Door::new(transport, info.hash(), iv)),
+            reached: false,
             accepted: 0,
             accepted_udp: 0,
             congestion,
@@ -1337,9 +1340,7 @@ impl Driver {
     /// Whether to take a router that dialed us over a transport. Makes room for it if so.
     fn admit(&mut self, info: RouterInfo, transport: Transport) -> bool {
         let (router, now) = (info.hash(), now_ms());
-        self.accepted += 1;
-        self.accepted_udp += u64::from(transport == Transport::Ssu2);
-        if self.accepted == 1 {
+        if !std::mem::replace(&mut self.reached, true) {
             self.renew(); // Now we know that the address we publish works.
         }
         self.core.netdb.add(info, now);
@@ -1357,7 +1358,12 @@ impl Driver {
                 self.end(link);
             }
         }
-        self.core.link_offered(router, now)
+        let stays = self.core.link_offered(router, now);
+        if stays {
+            self.accepted += 1;
+            self.accepted_udp += u64::from(transport == Transport::Ssu2);
+        }
+        stays
     }
 
     /// Takes in a router that dialed us over NTCP2.
@@ -1645,7 +1651,7 @@ impl Driver {
 
     /// Signs a new router info.
     fn renew(&mut self) {
-        let (public, reached, share) = (self.ntcp2_public(), self.accepted > 0, self.config.share);
+        let (public, reached, share) = (self.ntcp2_public(), self.reached, self.config.share);
         let ssu2 = self.udp.as_ref().map(|udp| Ssu2Address {
             key: *udp.endpoint.static_key(),
             intro: *udp.endpoint.intro_key(),
@@ -2078,13 +2084,14 @@ async fn listen(listener: TcpListener, door: Arc<Door>, events: mpsc::Sender<Eve
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 };
-                let count = from.entry(at.ip()).or_default();
+                let network = neighborhood(at.ip());
+                let count = from.entry(network).or_default();
                 if *count < MAX_GREETING.1 {
                     *count += 1;
                     let (door, events) = (door.clone(), events.clone());
                     greeting.spawn(async move {
                         greet(socket, &door, &events).await;
-                        at.ip()
+                        network
                     });
                 }
             }
@@ -2106,6 +2113,16 @@ async fn greet(socket: TcpStream, door: &Door, events: &mpsc::Sender<Event>) {
     if let Ok(link) = door.answer(socket, || seconds(now_ms())).await {
         // The driver may have stopped listening.
         let _ = events.send(Event::Accepted(Box::new(link))).await;
+    }
+}
+
+/// Those we count as one stranger: an IPv4 address, or the /64 of an IPv6 address, which is what a
+/// single customer gets and can take any number of addresses from. Public for tests only.
+#[doc(hidden)]
+pub const fn neighborhood(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
+        v4 @ IpAddr::V4(_) => v4,
     }
 }
 
