@@ -489,6 +489,11 @@ impl Session {
             size: 0,
             started: now,
         });
+        let known = number.map_or(partial.first.is_some(), |number| partial.rest.contains_key(&number));
+        if known {
+            // Sent again, as our acknowledgement was lost. It must not count twice.
+            return;
+        }
         let size = partial.size.saturating_add(data.len());
         if size > MAX_MESSAGE || usize::from(number.unwrap_or(0)) >= MAX_FRAGMENTS {
             self.partial.remove(&id);

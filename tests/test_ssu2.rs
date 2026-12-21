@@ -824,3 +824,20 @@ fn test_a_message_that_takes_too_long_to_arrive_is_forgotten() {
         assert_eq!(Link::messages(&link.got.1).len(), delivered, "after {wait} ms");
     }
 }
+
+#[test]
+fn test_a_big_message_whose_first_fragments_come_twice_arrives() {
+    let mut link = Link::new();
+    link.run(500, |_| 1);
+    link.alice.send(&data(60_000, 1), link.now);
+    // The first flight arrives, but Bob's acknowledgement of it is lost: Alice sends it again.
+    for (_, mut packet) in link.alice.poll(link.now) {
+        connection_id(&mut packet, &link.intros.1).unwrap();
+        link.got.1.extend(link.bob.receive(&mut packet, alice_at(), link.now).unwrap());
+    }
+    link.bob.poll(link.now);
+    link.now += 1;
+    link.run(20_000, |_| 1);
+    assert_eq!(Link::messages(&link.got.1).len(), 1);
+    assert_eq!(link.alice.backlog(), 0);
+}
