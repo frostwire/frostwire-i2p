@@ -122,7 +122,7 @@ struct Fragment {
 struct Sent {
     /// When, in ms.
     at: u64,
-    /// Its size.
+    /// Its size, as far as it counts in `in_flight`: 0 after a retransmission timeout.
     size: usize,
     /// Whether it counts for congestion control and must be acknowledged.
     eliciting: bool,
@@ -721,7 +721,7 @@ impl Session {
     pub fn poll(&mut self, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
         let mut out = Vec::new();
         self.expire(now);
-        // A retransmission timeout: everything in flight is lost, the window starts over.
+        // A retransmission timeout: what waited that long is lost, the window starts over.
         let rto = self.rtt.2;
         let timed_out: Vec<u32> = self
             .flying
@@ -732,6 +732,13 @@ impl Session {
         if !timed_out.is_empty() {
             self.lose(&timed_out);
             self.window.0 = MIN_WINDOW;
+            // Packets sent a little later may still be acknowledged, but no longer count: they
+            // would fill the small window, and nothing could go out until they time out too, after
+            // twice the wait.
+            for sent in self.flying.values_mut() {
+                sent.size = 0;
+            }
+            self.in_flight = 0;
             self.rtt.2 = self.rtt.2.saturating_mul(2).min(RTO.2);
             self.timeouts = self.timeouts.saturating_add(1);
         }

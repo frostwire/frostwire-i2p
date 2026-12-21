@@ -793,3 +793,17 @@ fn test_only_packet_number_0_can_be_session_confirmed_as_java_i2p() {
     assert!(bob_side.add_fragment(&mut first).unwrap());
     bob_side.confirm().unwrap();
 }
+
+#[test]
+fn test_a_session_recovers_soon_after_an_outage() {
+    let mut link = Link::new();
+    link.run(500, |_| 1);
+    // For a second nothing arrives, while Alice sends a message every 100 ms.
+    for n in 0..10 {
+        link.alice.send(&data(1_300, n), link.now);
+        link.run(100, |_| 0);
+    }
+    // The next retransmission comes 2 s after the first, and brings everything with it.
+    link.run(3_000, |_| 1);
+    assert_eq!(Link::messages(&link.got.1).len(), 10);
+}
