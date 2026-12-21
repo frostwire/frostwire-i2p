@@ -47,6 +47,8 @@ const BAN_SKEW: u64 = 3_600_000;
 /// How long a router of another network is banned, in milliseconds. Java I2P bans it until it
 /// restarts; a day keeps the list from growing without end.
 const BAN_OTHER_NETWORK: u64 = 24 * 3_600_000;
+/// The most routers banned at a time; then the ban that ends soonest gives way.
+const MAX_BANNED: usize = 4000;
 /// How long a router rests after it failed, in milliseconds. Doubles with each further failure.
 const REST: u64 = 10 * 60_000;
 /// The same for a floodfill that missed a question. Only a few hold a given entry, so doing without
@@ -216,6 +218,10 @@ impl NetDb {
     /// ```
     pub fn ban(&mut self, router: Hash, until: u64) {
         self.routers.remove(&router);
+        if self.banned.len() >= MAX_BANNED && !self.banned.contains_key(&router) {
+            let soonest = self.banned.iter().min_by_key(|(_, until)| **until).map(|(router, _)| *router);
+            soonest.and_then(|router| self.banned.remove(&router));
+        }
         let ban = self.banned.entry(router).or_default();
         *ban = (*ban).max(until);
     }
@@ -241,7 +247,7 @@ impl NetDb {
     }
 
     /// Keeps a verified router info if it is usable and news. Returns whether it was kept. When
-    /// full, a router info takes the place of the oldest if it is newer.
+    /// full, a router info takes the place of the oldest that never served us, if it is newer.
     pub fn add(&mut self, info: RouterInfo, now: u64) -> bool {
         let hash = info.hash();
         if Some(hash) == self.us || self.banned(&hash, now) {
@@ -259,7 +265,10 @@ impl NetDb {
             return false;
         }
         if known.is_none() && self.routers.len() >= MAX_ROUTERS {
-            let oldest = self.routers.iter().min_by_key(|(_, known)| known.published());
+            // One that has served us never goes for one we know nothing of: routers cost nothing to
+            // make up, and enough of them would push out all others.
+            let unproven = self.routers.iter().filter(|(hash, _)| !self.proven(hash));
+            let oldest = unproven.min_by_key(|(_, known)| known.published());
             let Some((&oldest, _)) = oldest.filter(|(_, known)| known.published() < info.published()) else {
                 return false;
             };
@@ -308,20 +317,40 @@ impl NetDb {
         self.profiles.values_mut().for_each(|profile| profile.failures = 0);
     }
 
+    /// Whether a router has done what we asked before.
+    fn proven(&self, hash: &Hash) -> bool {
+        self.profiles.get(hash).is_some_and(|profile| profile.accepted > 0)
+    }
+
     /// Whether a router should be left alone for now.
     fn resting(&self, hash: &Hash, now: u64) -> bool {
         self.profiles.get(hash).is_some_and(|profile| profile.resting(now))
     }
 
+    /// Whether a router can be asked as a floodfill.
+    fn is_usable_floodfill(info: &RouterInfo) -> bool {
+        info.is_floodfill() && info.version() >= MIN_VERSION && info.identity().x25519().is_some()
+    }
+
+    /// The floodfills closest to a key today, of some routers.
+    pub fn closest_floodfills_of(&self, routers: &[Hash], key: &Hash, count: usize, now: u64) -> Vec<Hash> {
+        let target = routing_key(key, now);
+        let known = routers.iter().filter(|hash| self.get(hash).is_some_and(Self::is_usable_floodfill));
+        let mut near: Vec<_> = known.map(|hash| (target.distance(hash), *hash)).collect();
+        near.sort_unstable();
+        near.into_iter().take(count).map(|(_, hash)| hash).collect()
+    }
+
     /// The floodfills closest to a key today, without the excluded ones.
     pub fn closest_floodfills(&self, key: &Hash, count: usize, skip: &HashSet<Hash>, now: u64) -> Vec<Hash> {
+        if count == 0 {
+            return Vec::new();
+        }
         let target = routing_key(key, now);
         let mut near: Vec<_> = self
             .routers
             .values()
-            .filter(|info| {
-                info.is_floodfill() && info.version() >= MIN_VERSION && info.identity().x25519().is_some()
-            })
+            .filter(|info| Self::is_usable_floodfill(info))
             .map(RouterInfo::hash)
             .filter(|hash| !skip.contains(hash) && !self.profiles.get(hash).is_some_and(|p| p.silent(now)))
             .map(|hash| (target.distance(&hash), hash))
@@ -375,15 +404,14 @@ impl NetDb {
                 // Floodfills have the NetDB to serve: Java I2P spares them three times in four.
                 && (!exploratory || !info.is_floodfill() || random_below(4) == 0)
                 && info.network().is_some()
-                && info.restrictions().is_disjoint(restricted)
                 && self.can_be_hop(info, now)
+                && info.restrictions().is_disjoint(restricted) // The dearest check last.
         };
         let usable: Vec<&RouterInfo> = match only {
             Some(only) => only.iter().filter_map(|hash| self.routers.get(hash)).filter(usable).collect(),
             None => self.routers.values().filter(usable).collect(),
         };
-        let proven =
-            |info: &&&RouterInfo| self.profiles.get(&info.hash()).is_some_and(|profile| profile.accepted > 0);
+        let proven = |info: &&&RouterInfo| self.proven(&info.hash());
         let good: Vec<&RouterInfo> = usable.iter().filter(proven).copied().collect();
         // Known good routers most of the time, but keep discovering others.
         let from = if good.len() >= ENOUGH_PROVEN && random_below(8) != 0 { good } else { usable };

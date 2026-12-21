@@ -680,7 +680,7 @@ fn test_a_router_that_uses_its_whole_share_for_a_while_refuses_new_tunnels() {
 }
 
 #[test]
-fn test_a_router_asked_directly_for_a_router_info_answers_as_java_i2p_does() {
+fn test_a_router_asked_directly_for_a_router_info_tells_only_of_itself_and_its_links() {
     let mut lone = Lone::new(64);
     let (us, asker, known) = (lone.core.router_info().hash(), lone.others[0], lone.others[1]);
     let expires = lone.now + 600_000;
@@ -692,12 +692,17 @@ fn test_a_router_asked_directly_for_a_router_info_answers_as_java_i2p_does() {
         Body::Store(store) => Some(store.key),
         _ => None,
     };
-    // Our own router info, and one we know.
+    // Our own router info, and that of a router we have a link with. One we merely know may have
+    // been given to us through a tunnel, by somebody who now asks around for who has it.
     let answer = lone.send(ask(us, (asker, None), LookupKind::Router, None), asker);
     assert_eq!(answer.iter().map(stored).collect::<Vec<_>>(), [Some(us)]);
     let answer = lone.send(ask(known, (asker, None), LookupKind::Router, None), asker);
+    assert_eq!(answer.iter().map(stored).collect::<Vec<_>>(), [None]);
+    assert!(lone.core.want_link(known, lone.now));
+    lone.collect_all();
+    let answer = lone.send(ask(known, (asker, None), LookupKind::Router, None), asker);
     assert_eq!(answer.iter().map(stored).collect::<Vec<_>>(), [Some(known)]);
-    // One we do not know: the floodfills closest to it.
+    // One we do not know: the floodfills closest to it that we have links with.
     let answer = lone.send(ask(Hash([9; 32]), (asker, None), LookupKind::Router, None), asker);
     assert!(
         matches!(&answer[..], [Message { body: Body::SearchReply { peers, from, .. }, .. }] if !peers.is_empty() && *from == us),
@@ -716,9 +721,16 @@ fn test_a_router_asked_directly_for_a_router_info_answers_as_java_i2p_does() {
     assert!(lone.send(ask(Hash([9; 32]), (asker, None), LookupKind::Explore, None), asker).is_empty());
     // Fourteen lookups in three minutes per asker, as Java I2P's LookupThrottler.
     let other = lone.others[2];
-    let answered =
-        (0..20).filter(|_| !lone.send(ask(us, (other, None), LookupKind::Router, None), other).is_empty());
+    let own = ask(us, (other, None), LookupKind::Router, None);
+    let answered = (0..20).filter(|_| !lone.send_from(other, own.clone(), other).is_empty());
     assert_eq!(answered.count(), 14);
+    // Naming another tunnel each time, or another router, does not get anybody more.
+    let (sender, victim) = (lone.others[3], lone.others[4]);
+    let answers = (1..=100u32).filter(|tunnel| {
+        let lookup = ask(us, (victim, Some(*tunnel)), LookupKind::Router, None);
+        !lone.send_from(sender, lookup, victim).is_empty()
+    });
+    assert_eq!(answers.count(), 14);
 }
 
 #[test]

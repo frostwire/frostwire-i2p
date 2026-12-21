@@ -133,7 +133,7 @@ pub struct Store {
 }
 
 /// What a lookup is after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LookupKind {
     /// Anything under the key. Deprecated.
     Any,
@@ -469,7 +469,7 @@ impl Lookup {
         }
     }
 
-    /// Reads the payload. A floodfill needs this; we only use it to test what we send.
+    /// Reads the payload of a lookup that another router sent us.
     fn read(reader: &mut Reader<'_>) -> Result<Self> {
         let key = Hash(reader.array()?);
         let to = Hash(reader.array()?);

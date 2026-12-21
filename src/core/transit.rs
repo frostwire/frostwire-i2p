@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{Core, Traffic, Via};
+use super::{Core, Traffic};
 use crate::data::Hash;
 use crate::data::Mapping;
 use crate::garlic::{Clove, seal_tagged};
@@ -607,7 +607,7 @@ impl Core {
     /// link we have, or one we open while under [`PASS_ON_LINKS_PERCENT`] of our links are in use,
     /// as Java I2P's `BuildHandler` drops a refusal to a next hop it has no link to past
     /// `haveOutboundCapacity(96)`.
-    fn may_link_for_others(&self, router: &Hash) -> bool {
+    pub(super) fn may_link_for_others(&self, router: &Hash) -> bool {
         self.links.contains_key(router) || self.links.len() * 100 < self.max_links() * PASS_ON_LINKS_PERCENT
     }
 
@@ -646,9 +646,9 @@ impl Core {
         }
     }
 
-    /// Counts a transit message lost, and why; our own messages are not counted.
+    /// Counts a transit message lost, and why; our own messages and answers are not counted.
     pub(crate) fn lost(&mut self, traffic: Traffic, why: Lost) {
-        if traffic == Traffic::Own {
+        if matches!(traffic, Traffic::Own | Traffic::Answer) {
             return;
         }
         let stats = &mut self.transit.stats;
@@ -762,7 +762,7 @@ impl Core {
     fn delivered_to_us(&mut self, message: Message) {
         match message.body {
             Body::ShortBuild(records) => self.build_requested(records),
-            Body::Garlic(data) => self.garlic(&data, Via::Link),
+            Body::Garlic(data) => self.router_garlic(&data),
             _ => {}
         }
     }
@@ -850,6 +850,8 @@ impl Core {
         let now = self.now;
         self.transit.tunnels.retain(|_, participant| participant.expires > now);
         self.transit.seen.retain(|_, until| *until > now);
+        // A creator could otherwise leave halves of messages in our memory until its tunnel ends.
+        self.transit.tunnels.values_mut().for_each(|participant| participant.assembler.expire(now));
         let parked = std::mem::take(&mut self.transit.parked);
         for (router, message, until, traffic) in parked {
             if until <= now {

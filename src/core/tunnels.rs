@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{ClientId, Core, TagUse, Via};
+use super::{ClientId, Core, TagUse};
 use crate::crypto::{random_below, random_id};
 use crate::data::{Hash, Lease, Mapping};
 use crate::garlic::{Clove, seal_tagged, seal_to_router};
@@ -192,9 +192,16 @@ impl Tunnels {
         self.inbound.contains_key(&id)
     }
 
-    /// Whether answers to one of our builds come under this message ID.
-    pub fn awaits(&self, id: u32) -> bool {
-        self.pending.contains_key(&id)
+    /// Whether `from` is the last hop of an inbound tunnel that we build under this message ID, and
+    /// so brings the answers. From anyone else it is a request like any other: the ID of a build is
+    /// known to its hops, who could tell from our silence that it is ours.
+    pub fn awaits(&self, id: u32, from: &Hash) -> bool {
+        self.pending.get(&id).is_some_and(|it| it.inbound.is_some() && it.hops.last() == Some(from))
+    }
+
+    /// Whether the answers to an outbound build of ours come under this message ID.
+    pub fn awaits_reply(&self, id: u32) -> bool {
+        self.pending.get(&id).is_some_and(|it| it.inbound.is_none())
     }
 
     /// Whether somebody has tunnels both ways.
@@ -312,6 +319,7 @@ impl Core {
             .collect();
         let Some(hops) = hops else { return };
         let our_end = random_id();
+        let mut through_owner = None;
         let direction = if inbound {
             Direction::Inbound { us: self.us(), tunnel: our_end }
         } else {
@@ -320,12 +328,13 @@ impl Core {
                 .or_else(|| choose(&self.tunnels.inbound, None, self.now));
             let Some(reply) = reply.and_then(|id| self.tunnels.inbound.get(&id)) else { return };
             let Some(gateway) = reply.hops.first() else { return };
+            through_owner = reply.owner;
             Direction::Outbound { reply_gateway: *gateway, reply_tunnel: reply.entry_id }
         };
         let options = self.bandwidth_options(owner, inbound, hops.len());
         let Ok(build) = Build::with_options(&hops, direction, seconds(self.now), &options) else { return };
         if let Some((key, tag)) = &build.reply_garlic {
-            self.expect_with(key.clone(), *tag, TagUse::Build);
+            self.expect_with(key.clone(), *tag, TagUse::Build, through_owner);
         }
         let message = self.message(Body::ShortBuild(build.records.clone()));
         let (first, key) = (hops[0].router, hops[0].key);
@@ -558,8 +567,8 @@ impl Core {
         if let Some(outbound) = self.tunnels.outbound.get_mut(&out) {
             outbound.tested = now;
         }
-        let id = random_id();
-        let (key, tag) = self.expect(TagUse::Test);
+        let (id, owner) = (random_id(), inbound.owner);
+        let (key, tag) = self.expect(TagUse::Test, owner);
         let status = Clove::local(self.message(Body::DeliveryStatus { id, time: now }));
         let garlic = self.message(Body::Garlic(seal_tagged(&key, &tag, &[status])));
         if self.send_through(out, &[(delivery, garlic)]) {
@@ -567,9 +576,9 @@ impl Core {
         }
     }
 
-    /// A test came back. Returns false when `id` belongs to no test.
-    pub(super) fn test_passed(&mut self, id: u32) -> bool {
-        let Some(test) = self.tunnels.tests.remove(&id) else { return false };
+    /// A test came back.
+    pub(super) fn test_passed(&mut self, id: u32) {
+        let Some(test) = self.tunnels.tests.remove(&id) else { return };
         self.tunnels.stats.tests_passed += 1;
         let delay = self.now.saturating_sub(test.since);
         let (out, back) = test.tunnels;
@@ -578,7 +587,6 @@ impl Core {
             tunnel.failures = 0;
             tunnel.delay = Some(delay);
         }
-        true
     }
 
     /// A test did not come back: one of the two tunnels is broken, or both.
@@ -649,6 +657,7 @@ impl Core {
         self.tunnels.inbound.retain(|_, tunnel| tunnel.owner != Some(owner));
         self.tunnels.outbound.retain(|_, tunnel| tunnel.owner != Some(owner));
         self.tunnels.pending.retain(|_, pending| pending.owner != Some(owner));
+        self.tunnels.carried.retain(|(it, _), _| *it != Some(owner));
     }
 
     // ---- Using tunnels ----
@@ -750,7 +759,7 @@ impl Core {
             if delivery == Delivery::Local
                 && let Ok(message) = Message::from_standard(&message)
             {
-                self.handle(message, Via::Tunnel(owner));
+                self.tunnel_message(message, owner);
             }
         }
     }

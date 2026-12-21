@@ -1,5 +1,28 @@
 0.1.7 unreleased
 
+  - What reaches the router is judged by the way it came. Messages out of a destination's own
+    tunnels no longer change what the router knows or answers elsewhere, a one-time answer counts
+    only for what was asked and only out of the tunnel it was asked for, and answers to a tunnel
+    build count only from its last hop. Before, a peer or floodfill could find out which router a
+    destination lives on.
+
+  - Each destination has its own lease sets and searches, so that destinations of one router
+    cannot be linked by what they need not look up.
+
+  - The router answers lookups with its own router info or that of a router it has a link with, and
+    names only floodfills it has links with. An answer no longer makes a router eligible as the hop
+    next to us, and the limit of 14 answers in 3 minutes counts per router, not per tunnel.
+
+  - A full NetDB lets go of routers that never served us first, so made-up router infos cannot
+    push out the good ones. The list of banned routers holds at most 4000.
+
+  - A floodfill that names a destination's hash as a router no longer blocks connections to that
+    destination, and a search that has asked every floodfill it may ask ends at once, not after a
+    minute.
+
+  - Unfinished messages at the end of a tunnel we carry are dropped in time even if the tunnel
+    falls silent.
+
   - SSU2: a packet is read as Session Confirmed only if its packet number is 0, as in Java I2P.
     About one Session Request in 550 that Alice sent again was taken for Session Confirmed, and
     the handshake failed.

@@ -24,11 +24,11 @@ use crate::crypto::{Key, random, random_id};
 use crate::data::{Destination, Hash, Keys, RouterInfo};
 use crate::error::{Error, Result};
 use crate::garlic::{Clove, Payload, Target, open_tagged};
-use crate::i2np::{Body, Entry, Message, Store, unpack_router};
+use crate::i2np::{Body, Entry, LookupKind, Message, Store, unpack_router};
 use crate::netdb::NetDb;
 
 use client::Client;
-use lookups::Lookups;
+use lookups::{Goal, Lookups};
 use transit::Transit;
 use tunnels::Tunnels;
 
@@ -84,6 +84,8 @@ pub enum Traffic {
     Build,
     /// Data carried on behalf of another router.
     Data,
+    /// The answer to a lookup of another router.
+    Answer,
 }
 
 /// What the driver must do.
@@ -105,19 +107,23 @@ pub type ClientId = u64;
 enum TagUse {
     /// Answers of an outbound build.
     Build,
-    /// Answer to a lookup.
-    Lookup,
+    /// Answer to a lookup of this search.
+    Lookup(Goal),
     /// A tunnel test.
     Test,
 }
 
-/// How a message reached us.
-#[derive(Debug, Clone, Copy)]
-enum Via {
-    /// Straight from a router.
-    Link,
-    /// Out of an inbound tunnel of the router or of a destination.
-    Tunnel(Option<ClientId>),
+/// An answer we expect under a one-time tag.
+struct Expected {
+    /// What opens it.
+    key: Key,
+    /// What it answers.
+    usage: TagUse,
+    /// Whose inbound tunnel it must come out of. Whoever answers knows no more than that tunnel;
+    /// if the answer also worked elsewhere, trying would tell them what else is ours.
+    through: Option<ClientId>,
+    /// Until when, in milliseconds.
+    until: u64,
 }
 
 /// Who opened a link, and for whom.
@@ -242,8 +248,8 @@ pub struct Core {
     tunnels: Tunnels,
     /// Tunnels of others that we are a hop of.
     transit: Transit,
-    /// Keys of answers we expect: key, use and expiry.
-    tags: HashMap<[u8; 8], (Key, TagUse, u64)>,
+    /// Answers we expect, by tag.
+    tags: HashMap<[u8; 8], Expected>,
     /// Running NetDB searches.
     lookups: Lookups,
     /// Local destinations.
@@ -571,116 +577,135 @@ impl Core {
         match message.body {
             Body::TunnelData { tunnel, data } => self.tunnel_data(from, tunnel, *data),
             Body::TunnelGateway { tunnel, inner } => self.transit_gateway(tunnel, &inner),
-            Body::ShortBuild(records) => self.short_build(message.id, records),
-            _ => self.handle(message, Via::Link),
+            Body::ShortBuild(records) => self.short_build(from, message.id, records),
+            // Routers send us their own router info. Any other is none of our business: we asked
+            // for it through a tunnel, or not at all.
+            Body::Store(store) if store.key == from => self.router_received(&store),
+            Body::DeliveryStatus { id, .. } => self.info_stored(id),
+            Body::Garlic(data) => self.router_garlic(&data),
+            Body::Lookup(lookup) => self.lookup_received(from, &lookup),
+            _ => {}
         }
         self.sender = None;
     }
 
-    /// Handles a message for us: directly, or out of one of our tunnels.
-    fn handle(&mut self, message: Message, via: Via) {
-        match message.body {
-            Body::Store(store) => self.store_received(&store),
-            Body::SearchReply { key, peers, from } => self.search_reply(key, &peers, from),
-            Body::DeliveryStatus { id, .. } => self.delivered(id),
-            Body::Garlic(data) => self.garlic(&data, via),
-            Body::ShortBuild(records) => self.build_answered(message.id, &records),
-            Body::Lookup(lookup) if matches!(via, Via::Link) => self.lookup_received(&lookup),
+    /// Handles a message out of one of our own inbound tunnels. Its sender knows a lease or a
+    /// reply tunnel and may look for the router behind it, so nothing that comes this way may
+    /// change what we do or answer anywhere else: the only plain messages are confirmations of
+    /// stores that went out for the same owner.
+    fn tunnel_message(&mut self, message: Message, owner: Option<ClientId>) {
+        match (message.body, owner) {
+            (Body::Garlic(data), _) => self.garlic(&data, owner),
+            (Body::DeliveryStatus { id, .. }, Some(client)) => self.lease_set_stored(client, id),
+            (Body::DeliveryStatus { id, .. }, None) => self.info_stored(id),
             _ => {}
         }
     }
 
-    /// Decrypts a garlic message and handles what is inside.
-    fn garlic(&mut self, data: &[u8], via: Via) {
-        let tag: Option<[u8; 8]> = data.first_chunk().copied();
-        if let Some((key, _, _)) = tag.and_then(|tag| self.tags.remove(&tag)) {
-            if let Ok(payload) = open_tagged(&key, data) {
-                if let Via::Tunnel(owner) = via {
-                    self.answer_heard(owner);
-                }
-                self.tagged(payload);
+    /// Decrypts a garlic message out of a tunnel of `owner` and handles what is inside.
+    fn garlic(&mut self, data: &[u8], owner: Option<ClientId>) {
+        let tag = data
+            .first_chunk::<8>()
+            .filter(|tag| self.tags.get(*tag).is_some_and(|it| it.through == owner && it.until > self.now));
+        if let Some(expected) = tag.and_then(|tag| self.tags.remove(tag)) {
+            if let Ok(payload) = open_tagged(&expected.key, data) {
+                self.answer_heard(owner);
+                self.answered(expected.usage, payload);
             }
-        } else if let Via::Tunnel(Some(client)) = via {
+        } else if let Some(client) = owner {
             self.client_garlic(client, data);
-        } else if let Some(keys) = self.keys.crypto()
-            && let Ok(payload) = crate::garlic::open_as_router(keys, data)
-        {
-            self.tagged(payload);
         }
     }
 
-    /// Handles cloves that are not part of a destination's session.
-    fn tagged(&mut self, payload: Payload) {
+    /// Garlic for our router's own key: the creator of an inbound tunnel hides from its gateway
+    /// who asks. Nobody else has a reason to write to us like this.
+    fn router_garlic(&mut self, data: &[u8]) {
+        let Some(keys) = self.keys.crypto() else { return };
+        let Ok(payload) = crate::garlic::open_as_router(keys, data) else { return };
         for Clove { target, message } in payload.cloves {
-            match (target, message.body) {
-                (Target::Local, Body::BuildReply(records)) => self.build_answered(message.id, &records),
-                (Target::Local, Body::Store(store)) => self.store_received(&store),
-                (Target::Local, Body::SearchReply { key, peers, from }) => {
-                    self.search_reply(key, &peers, from);
+            if let (Target::Local, Body::ShortBuild(records)) = (target, message.body) {
+                self.build_requested(records);
+            }
+        }
+    }
+
+    /// Handles the answer that came under a one-time tag. Only what we asked for under that tag
+    /// counts: a floodfill could otherwise have the router behind a destination do things that
+    /// show who it is.
+    fn answered(&mut self, usage: TagUse, payload: Payload) {
+        for Clove { target, message } in payload.cloves {
+            if target != Target::Local {
+                continue;
+            }
+            match (usage, message.body) {
+                (TagUse::Build, Body::BuildReply(records)) => {
+                    if self.tunnels.awaits_reply(message.id) {
+                        self.build_answered(message.id, &records);
+                    }
                 }
-                (Target::Local, Body::DeliveryStatus { id, .. }) => self.delivered(id),
-                // The creator of an inbound tunnel hides from its gateway who asks.
-                (Target::Local, Body::ShortBuild(records)) => self.short_build(message.id, records),
+                (TagUse::Lookup(goal), Body::Store(store)) if store.key == goal.key => {
+                    match (&store.entry, goal.kind) {
+                        (Entry::Router(_), LookupKind::Router) => self.router_received(&store),
+                        // The router itself keeps one only until a destination adopts it: a second
+                        // answer, after the search, would be there for the next destination.
+                        (Entry::LeaseSet(raw), LookupKind::LeaseSet)
+                            if goal.owner.is_some() || self.lookups.searches_for(&goal) =>
+                        {
+                            self.lease_set_received(goal.owner, store.key, raw);
+                        }
+                        _ => {}
+                    }
+                }
+                (TagUse::Lookup(goal), Body::SearchReply { key, peers, from }) if key == goal.key => {
+                    self.search_reply(goal, &peers, from);
+                }
+                (TagUse::Test, Body::DeliveryStatus { id, .. }) => self.test_passed(id),
                 _ => {}
             }
         }
     }
 
-    /// A build message from a router: the answers to one of our inbound builds, or a request to
-    /// be a hop of somebody else's tunnel.
-    fn short_build(&mut self, id: u32, records: Vec<crate::i2np::ShortRecord>) {
-        if self.tunnels.awaits(id) {
+    /// A build message from a router: the answers to one of our inbound builds, from its last hop,
+    /// or a request to be a hop of somebody else's tunnel.
+    fn short_build(&mut self, from: Hash, id: u32, records: Vec<crate::i2np::ShortRecord>) {
+        if self.tunnels.awaits(id, &from) {
             self.build_answered(id, &records);
         } else {
             self.build_requested(records);
         }
     }
 
-    /// Makes a key and a tag for an encrypted answer.
-    fn expect(&mut self, usage: TagUse) -> ([u8; 32], [u8; 8]) {
+    /// Makes a key and a tag for an encrypted answer that comes through a tunnel of `through`.
+    fn expect(&mut self, usage: TagUse, through: Option<ClientId>) -> ([u8; 32], [u8; 8]) {
         let (key, tag) = (random(), random());
-        self.expect_with(Key::new(key), tag, usage);
+        self.expect_with(Key::new(key), tag, usage, through);
         (key, tag)
     }
 
     /// Expects an answer under a given key and tag.
-    fn expect_with(&mut self, key: Key, tag: [u8; 8], usage: TagUse) {
-        self.tags.insert(tag, (key, usage, self.now + TAG_LIFETIME));
+    fn expect_with(&mut self, key: Key, tag: [u8; 8], usage: TagUse, through: Option<ClientId>) {
+        self.tags.insert(tag, Expected { key, usage, through, until: self.now + TAG_LIFETIME });
     }
 
-    /// Handles a NetDB entry somebody sent us.
-    fn store_received(&mut self, store: &Store) {
-        match &store.entry {
-            Entry::Router(packed) => {
-                let Ok(info) = unpack_router(packed) else { return };
-                if info.hash() != store.key {
-                    return;
-                }
-                let floodfill = info.is_floodfill();
-                self.netdb.add(info, self.now);
-                self.router_found(store.key, floodfill);
-            }
-            Entry::LeaseSet(raw) => self.lease_set_received(store.key, raw),
-            Entry::Other(_) => {}
+    /// Takes a router info that we asked for or that its own router sent.
+    fn router_received(&mut self, store: &Store) {
+        let Entry::Router(packed) = &store.entry else { return };
+        let Ok(info) = unpack_router(packed) else { return };
+        if info.hash() == store.key {
+            let floodfill = info.is_floodfill();
+            let news = self.netdb.add(info, self.now);
+            self.router_found(store.key, floodfill && news);
         }
     }
 
-    /// An acknowledgement: a tunnel test came back, or a floodfill stored something.
-    fn delivered(&mut self, id: u32) {
-        if !self.info_stored(id) && !self.test_passed(id) {
-            self.lease_set_stored(id);
-        }
-    }
-
-    /// A floodfill confirmed our router info. False if the token is not one of ours.
-    fn info_stored(&mut self, token: u32) -> bool {
-        let Some((floodfill, _)) = self.publication.pending.remove(&token) else { return false };
+    /// A floodfill confirmed our router info, if the token is one of ours.
+    fn info_stored(&mut self, token: u32) {
+        let Some((floodfill, _)) = self.publication.pending.remove(&token) else { return };
         // As Java I2P's StoreJob: a link opened only to store our router info need not stay.
         self.may_disconnect(floodfill);
         self.publication.confirmed += 1;
         self.publication.confirmed_total += 1;
         self.netdb.succeeded(&floodfill);
-        true
     }
 
     // ---- Time ----
@@ -696,7 +721,7 @@ impl Core {
         let elapsed = now.saturating_sub(self.housekeeping).min(10_000);
         self.housekeeping = now;
         self.adapt_link_idle(elapsed);
-        self.tags.retain(|_, (_, _, until)| *until > now);
+        self.tags.retain(|_, expected| expected.until > now);
         self.expire_tunnels();
         self.tick_transit();
         self.fill_pools();

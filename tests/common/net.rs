@@ -11,7 +11,7 @@ use i2p::crypto::{KeyPair, random_below};
 use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
 use i2p::garlic::{Clove, open_as_router, seal_tagged};
-use i2p::i2np::{Body, Entry, LookupKind, Message, Store};
+use i2p::i2np::{Body, Entry, LookupKind, Message, ShortRecord, Store};
 use i2p::netdb::{NetDb, routing_key};
 use i2p::tunnel::gateway::{Assembler, Delivery, Packer};
 
@@ -55,6 +55,14 @@ pub struct Net {
     pub loss: usize,
     /// How many more lease sets floodfills lose without a word.
     pub lost_stores: usize,
+    /// How often each lease set was looked up.
+    pub lease_lookups: HashMap<Hash, usize>,
+    /// Hostile floodfills: records of a tunnel build that they put into answers about lease sets.
+    pub forged_build: Option<Vec<ShortRecord>>,
+    /// Hostile floodfills: a hash they name as a router in every answer.
+    pub named_by_all: Option<Hash>,
+    /// Hostile endpoints: they keep the answers to outbound builds, whose message IDs land here.
+    pub held_replies: Option<Vec<u32>>,
 }
 
 /// A router info like a real one's.
@@ -68,6 +76,13 @@ pub fn describe(keys: &Keys, number: usize, caps: &str) -> RouterInfo {
     let address = Address { cost: 10, style: "NTCP2".into(), options: Mapping::of(&options) };
     let options = Mapping::of(&[("caps", caps), ("netId", "2"), ("router.version", "0.9.71")]);
     RouterInfo::create(keys, u64::from(NOW) * 1000, &[address], &options).unwrap()
+}
+
+impl Relay {
+    /// Whether it is the last hop of a tunnel that ends at `router`.
+    pub fn leads_to(&self, router: &Hash) -> bool {
+        self.tunnels.values().any(|(joined, _)| joined.next_router == *router)
+    }
 }
 
 impl Net {
@@ -111,7 +126,21 @@ impl Net {
             })
             .collect();
         let (flying, dialing, links, unreachable) = Default::default();
-        Self { now, relays, cores, flying, dialing, links, unreachable, loss: 0, lost_stores: 0 }
+        Self {
+            now,
+            relays,
+            cores,
+            flying,
+            dialing,
+            links,
+            unreachable,
+            loss: 0,
+            lost_stores: 0,
+            lease_lookups: HashMap::new(),
+            forged_build: None,
+            named_by_all: None,
+            held_replies: None,
+        }
     }
 
     /// Lets time pass in steps of 50 ms until `done` or for at most `seconds`.
@@ -195,18 +224,18 @@ impl Net {
         }
     }
 
-    fn send(&mut self, from: Hash, to: Hash, message: &Message) {
+    pub fn send(&mut self, from: Hash, to: Hash, message: &Message) {
         if random_below(1000) >= self.loss {
             self.flying.push((self.now + 50, from, to, message.to_short()));
         }
     }
 
-    fn message(&self, body: Body) -> Message {
+    pub fn message(&self, body: Body) -> Message {
         Message::new(self.now + 60_000, body)
     }
 
     /// Sends a message into a tunnel at its gateway.
-    fn enter_tunnel(&mut self, from: Hash, gateway: Hash, tunnel: u32, message: &Message) {
+    pub fn enter_tunnel(&mut self, from: Hash, gateway: Hash, tunnel: u32, message: &Message) {
         let message = self.message(Body::TunnelGateway { tunnel, inner: message.to_standard() });
         self.send(from, gateway, &message);
     }
@@ -224,6 +253,10 @@ impl Net {
                 let garlic = joined.garlic.clone();
                 relay.tunnels.insert(joined.receive_tunnel, (joined, Assembler::default()));
                 if let Some((key, tag)) = garlic {
+                    if let Some(held) = &mut self.held_replies {
+                        held.push(id);
+                        return;
+                    }
                     let reply = Message { id, ..self.message(Body::BuildReply(records)) };
                     let sealed = self.message(Body::Garlic(seal_tagged(&key, &tag, &[Clove::local(reply)])));
                     self.enter_tunnel(us, next, tunnel, &sealed);
@@ -278,6 +311,9 @@ impl Net {
             Body::Store(store) => self.store(us, &store),
             Body::Lookup(lookup) => {
                 relay.explored += usize::from(lookup.kind == LookupKind::Explore);
+                if lookup.kind == LookupKind::LeaseSet {
+                    *self.lease_lookups.entry(lookup.key).or_default() += 1;
+                }
                 let nobody = !self.relays.contains_key(&lookup.key);
                 let relay = self.relays.get_mut(&us).unwrap();
                 relay.sought += usize::from(lookup.kind == LookupKind::Router && nobody);
@@ -305,6 +341,16 @@ impl Net {
                         self.relays.get_mut(&us).unwrap().named.extend(peers.iter().copied());
                         Body::SearchReply { key: lookup.key, peers, from: us }
                     }
+                };
+                let body = match (body, self.named_by_all, &self.forged_build) {
+                    (_, _, Some(records)) if lookup.kind == LookupKind::LeaseSet => {
+                        Body::ShortBuild(records.clone())
+                    }
+                    (Body::SearchReply { key, mut peers, from }, Some(named), _) if key != named => {
+                        peers.insert(0, named);
+                        Body::SearchReply { key, peers, from }
+                    }
+                    (body, ..) => body,
                 };
                 let (key, tag) = lookup.encrypt.expect("lookups ask for encrypted answers");
                 let answer = Clove::local(self.message(body));

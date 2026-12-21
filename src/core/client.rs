@@ -545,11 +545,9 @@ impl Core {
     /// Sends an empty message to a peer that waits for an acknowledgement.
     fn send_owed(&mut self, client: &mut Client, key: &PeerKey) {
         let now = self.now;
-        let peer = client
-            .peers
-            .keys()
-            .copied()
-            .find(|peer| self.lease_set(peer).is_some_and(|set| set.x25519.as_ref() == Some(key)));
+        let peer = client.peers.keys().copied().find(|peer| {
+            self.lease_set(Some(client.id), peer).is_some_and(|set| set.x25519.as_ref() == Some(key))
+        });
         // Without a lease set there is no way to send it; a later message will carry it.
         let Some(peer) = peer else { return };
         if let Ok(sealed) = client.sessions.encrypt(key, &[], now) {
@@ -559,9 +557,10 @@ impl Core {
 
     // ---- Our lease set ----
 
-    /// A newer lease set of a peer arrived: streams that wait for a sign of life try again now.
-    pub(super) fn peer_moved(&mut self, peer: &Hash) {
-        let streams = self.clients.values_mut().flat_map(|client| client.streams.values_mut());
+    /// A newer lease set of a peer arrived for a destination: its streams that wait for a sign of life try again now.
+    pub(super) fn peer_moved(&mut self, id: ClientId, peer: &Hash) {
+        let Some(client) = self.clients.get_mut(&id) else { return };
+        let streams = client.streams.values_mut();
         streams.filter(|connection| connection.peer == *peer).for_each(|c| c.stream.path_changed());
     }
 
@@ -630,11 +629,9 @@ impl Core {
     }
 
     /// A floodfill confirmed a store.
-    pub(super) fn lease_set_stored(&mut self, token: u32) {
-        for client in self.clients.values_mut() {
-            if client.tokens.contains(&token) {
-                client.stored = true;
-            }
+    pub(super) fn lease_set_stored(&mut self, id: ClientId, token: u32) {
+        if let Some(client) = self.clients.get_mut(&id).filter(|client| client.tokens.contains(&token)) {
+            client.stored = true;
         }
     }
 
@@ -703,7 +700,8 @@ impl Core {
         let now = self.now;
         let peer = client.peers.entry(to).or_default();
         peer.used = now;
-        let Some(set) = self.lease_set(&to) else {
+        self.adopt_lease_set(client.id, &to);
+        let Some(set) = self.lease_set(Some(client.id), &to) else {
             for packet in packets {
                 if peer.waiting.len() < MAX_WAITING {
                     peer.waiting.push_back(packet);
@@ -743,7 +741,7 @@ impl Core {
         let waiting = client.peers.iter().filter(|(_, peer)| !peer.waiting.is_empty());
         let ready: Vec<Hash> = waiting
             .filter(|(peer, _)| {
-                let key = self.lease_set(peer).and_then(|set| set.x25519);
+                let key = self.lease_set(Some(client.id), peer).and_then(|set| set.x25519);
                 key.is_some_and(|key| !client.sessions.must_wait(&key, self.now))
             })
             .map(|(peer, _)| *peer)
@@ -759,7 +757,7 @@ impl Core {
     /// Sends encrypted messages through one of our tunnels into one of the peer's.
     fn send_garlic(&mut self, client: &mut Client, to: Hash, sealed: Vec<Vec<u8>>) {
         let now = seconds(self.now);
-        let Some(set) = self.lease_set(&to) else { return };
+        let Some(set) = self.lease_set(Some(client.id), &to) else { return };
         let Some(peer) = client.peers.get_mut(&to) else { return };
         let good = |lease: &Lease| lease.expires > now + LEASE_MARGIN;
         let current = peer.lease.filter(|lease| good(lease) && set.leases.contains(lease));
@@ -768,7 +766,7 @@ impl Core {
             peer.pick(&good)
         });
         let Some(lease) = lease else {
-            return self.forget_lease_set(&to); // The next packet looks for a newer one.
+            return self.forget_lease_set(client.id, &to); // The next packet looks for a newer one.
         };
         peer.switches += u64::from(peer.lease != Some(lease));
         peer.lease = Some(lease);
@@ -818,10 +816,9 @@ impl Core {
             match (target, message.body) {
                 (Target::Local, Body::Store(store)) => {
                     if let Entry::LeaseSet(raw) = &store.entry {
-                        self.lease_set_received(store.key, raw);
+                        self.lease_set_received(Some(id), store.key, raw);
                     }
                 }
-                (Target::Local, Body::DeliveryStatus { id, .. }) => self.delivered(id),
                 (Target::Destination(_) | Target::Local, Body::Data(data)) => {
                     self.with_client(id, |core, client| core.data(client, received.peer, &data));
                 }

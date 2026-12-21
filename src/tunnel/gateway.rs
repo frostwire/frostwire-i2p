@@ -181,6 +181,11 @@ pub struct Assembler {
 }
 
 impl Assembler {
+    /// Forgets messages whose missing pieces have not come in time. `now` is in milliseconds.
+    pub fn expire(&mut self, now: u64) {
+        self.partial.retain(|_, partial| now.saturating_sub(partial.since) < PARTIAL_LIFETIME);
+    }
+
     /// Takes a cell without layers; returns the messages it completes. `now` is in milliseconds.
     pub fn push(&mut self, cell: &Cell, now: u64) -> Result<Vec<(Delivery, Vec<u8>)>> {
         let mut reader = Reader::new(cell);
@@ -191,7 +196,7 @@ impl Assembler {
         if sha256(&[body, &iv])[..4] != checksum {
             return Err(Error::Crypto("tunnel cell checksum"));
         }
-        self.partial.retain(|_, partial| now.saturating_sub(partial.since) < PARTIAL_LIFETIME);
+        self.expire(now);
         let mut complete = Vec::new();
         while !reader.is_empty() {
             let flag = reader.u8()?;

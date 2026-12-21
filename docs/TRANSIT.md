@@ -36,8 +36,8 @@ Java I2P, in [issue #1](https://github.com/frostwire/frostwire-i2p/issues/1).
    | over 2000 | X | |
 
    The share also scales how many links the router keeps (50 per transport times the class factor,
-   as Java I2P) and how many transit tunnels it accepts. Raise `Config::transit_limit` (1000 by
-   default) only if the machine has memory to spare.
+   as Java I2P) and how many transit tunnels it accepts, 1000 at most. `Config::transit_limit` can
+   only lower that number.
 
    Near the link limit the router behaves as Java I2P does, so that it stays under it rather
    than at it:
