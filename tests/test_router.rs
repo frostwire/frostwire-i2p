@@ -673,11 +673,17 @@ fn test_two_routers_that_dial_each_other_keep_the_same_link() {
         .into_iter()
         .map(|mut reader| runtime.spawn(async move { ended(&mut reader, Duration::from_secs(10)).await }))
         .collect();
+    let mut ours = 0;
     for (other, watch) in served.iter().zip(watching) {
         // The link that the smaller hash dialed stays: ours, or the one that the router had.
-        assert_eq!(runtime.block_on(watch).unwrap(), info.hash() < other.info.hash());
+        let ours_stays = info.hash() < other.info.hash();
+        assert_eq!(runtime.block_on(watch).unwrap(), ours_stays);
+        ours += usize::from(ours_stays);
     }
-    assert_eq!(router.status().peers, 12);
+    // Every link we kept open is one of the router's. A link the router dialed itself may since
+    // have closed for a good reason: one that brought only a build it refused, or a floodfill's
+    // confirmation of our router info, goes after 10 idle seconds, as Java I2P's mayDisconnect().
+    assert!(router.status().peers >= ours, "{} links, {ours} of them ours", router.status().peers);
     router.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
