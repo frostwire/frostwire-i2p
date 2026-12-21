@@ -366,6 +366,10 @@ pub struct Status {
     pub ssu2_links_accepted: u64,
     /// Open links over SSU2, I2P's transport over UDP. The rest are NTCP2, over TCP.
     pub ssu2_links: usize,
+    /// How long a link may carry nothing now before the router closes it: 11 minutes while a
+    /// third of the links it may have or fewer are open, shrinking to 2 minutes as more are, as
+    /// Java I2P does.
+    pub link_idle: Duration,
     /// Whether others reach our UDP port, as the last peer test found; None before one ended.
     /// Other routers run the test for us, and it repeats every 20 minutes.
     pub udp_reachability: Option<Reachability>,
@@ -1634,6 +1638,7 @@ impl Driver {
             status.ntcp2_links_accepted = accepted - accepted_udp;
             status.ssu2_links_accepted = accepted_udp;
             status.ssu2_links = ssu2_links;
+            status.link_idle = Duration::from_millis(counters.link_idle);
             status.udp_reachability = udp_reachability;
             status.ipv6_reachability = ipv6_reachability;
             status.public_address = public;

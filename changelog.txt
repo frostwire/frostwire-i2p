@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - Idle links stay open up to 11 minutes while a third of the links the router may have or
+    fewer are open, and the time shrinks to 2 minutes as more open, as Java I2P's NTCP does. It
+    was a fixed 4 minutes: links closed too soon when there was room, and too late near the
+    limit. `Status::link_idle` says what it is now.
+
   - A tunnel the router is in may take the link of one that has carried nothing for 30 seconds
     and that no tunnel needs, and the share of links kept for others no longer holds it back. At
     the link limit on the live network, data for tunnels it carried was lost when the next hop's

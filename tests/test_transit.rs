@@ -944,3 +944,55 @@ fn test_a_tunnel_we_are_in_gets_a_link_before_one_that_carries_nothing() {
     assert!(matches!(passed[..], [Message { body: Body::TunnelData { .. }, .. }]), "{:?}", lone.transit());
     assert_eq!(lone.transit().failures.no_room, 0);
 }
+
+#[test]
+fn test_idle_links_stay_open_longer_with_room_and_close_sooner_near_the_limit_as_java_i2p() {
+    // 64 KiB/s: 300 links.
+    let mut lone = Lone::of(120, 64);
+    let wait = |lone: &mut Lone, seconds: u64| {
+        for _ in 0..seconds {
+            lone.now += 1_000;
+            lone.core.tick(lone.now);
+        }
+        lone.core.take_actions();
+    };
+    // Under a third of our links in use, an idle link stays up to 11 minutes, as Java's NTCP.
+    let quiet = Hash(random());
+    assert!(lone.core.link_offered(quiet, lone.now));
+    lone.core.link_up(quiet, lone.now);
+    wait(&mut lone, 10 * 60);
+    assert!(lone.core.is_linked(&quiet), "closed within 10 idle minutes with room to spare");
+    assert_eq!(lone.core.counters().link_idle, 11 * 60_000);
+    wait(&mut lone, 2 * 60);
+    assert!(!lone.core.is_linked(&quiet), "open after 12 idle minutes");
+    // Past a third, the idle time shrinks by 3 s every 2 s, so links opened together and idle
+    // since go once it falls below how long they have been idle: about 660 / 2.5 = 264 s later.
+    let mut busy = Vec::new();
+    loop {
+        let router = Hash(random());
+        if !lone.core.link_offered(router, lone.now) {
+            break;
+        }
+        lone.core.link_up(router, lone.now);
+        busy.push(router);
+    }
+    assert!(busy.len() >= 200);
+    let mut seconds = 0;
+    while busy.iter().all(|router| lone.core.is_linked(router)) {
+        wait(&mut lone, 1);
+        seconds += 1;
+        assert!(seconds < 600, "none closed in 10 minutes");
+    }
+    assert!((255..=275).contains(&seconds), "closed after {seconds} s");
+    // Never below 2 minutes.
+    let mut more = Vec::new();
+    for _ in 0..200 {
+        let router = Hash(random());
+        assert!(lone.core.link_offered(router, lone.now));
+        lone.core.link_up(router, lone.now);
+        more.push(router);
+    }
+    wait(&mut lone, 110);
+    assert!(more.iter().all(|router| lone.core.is_linked(router)), "closed within 2 minutes");
+    assert!(lone.core.counters().link_idle >= 120_000);
+}

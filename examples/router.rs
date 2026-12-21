@@ -22,12 +22,13 @@ const PACE: Duration = Duration::from_secs(10);
 /// One line for people.
 fn describe(s: &Status) -> String {
     format!(
-        "{:>6} s {:?} ready={} links={} ssu2={} accepted={} (ntcp2 {}, ssu2 {}) routers={} floodfills={} stores={}/{} clock={}ms tunnels={}/{} built={}/{} granted={} retried={} tests={}/{} destinations={} streams={} received={} sent={} public={} udp={} ipv6={} transit={} ({} accepted, {} refused, {} build responses queued, {} tunnels used, {} forwarding failures: {} builds, {} no room, {} unknown, {} not found, {} unreachable, {} link failed, {} queue full, {} bytes) {}",
+        "{:>6} s {:?} ready={} links={} ssu2={} idle={}s accepted={} (ntcp2 {}, ssu2 {}) routers={} floodfills={} stores={}/{} clock={}ms tunnels={}/{} built={}/{} granted={} retried={} tests={}/{} destinations={} streams={} received={} sent={} public={} udp={} ipv6={} transit={} ({} accepted, {} refused, {} build responses queued, {} tunnels used, {} forwarding failures: {} builds, {} no room, {} unknown, {} not found, {} unreachable, {} link failed, {} queue full, {} bytes) {}",
         s.uptime.as_secs(),
         s.state,
         s.tunnels_ready,
         s.peers,
         s.ssu2_links,
+        s.link_idle.as_secs(),
         s.links_accepted,
         s.ntcp2_links_accepted,
         s.ssu2_links_accepted,

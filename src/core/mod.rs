@@ -45,8 +45,15 @@ const MIN_LINKS: usize = 120;
 /// How long a link must have carried nothing before a new one may take its place when all are in
 /// use, in milliseconds.
 const EVICTABLE_AFTER: u64 = 30_000;
-/// How long a link may carry nothing before we close it, in milliseconds.
-const LINK_IDLE: u64 = 240_000;
+/// The longest a link may carry nothing before we close it, in milliseconds: Java I2P's NTCP
+/// `MAX_EXPIRE_IDLE_TIME`, where the idle time stays while a third of our links or fewer are in
+/// use.
+const MAX_LINK_IDLE: u64 = 11 * 60_000;
+/// The shortest, however many links are in use: Java I2P's NTCP `MIN_EXPIRE_IDLE_TIME`.
+const MIN_LINK_IDLE: u64 = 2 * 60_000;
+/// Below this share of our links in use, idle links may stay longer, as Java I2P's
+/// `haveCapacity(33)`; above it, they go sooner.
+const ROOMY_LINKS_PERCENT: usize = 33;
 /// How often we publish our own router info, in milliseconds.
 const PUBLISH_EVERY: u64 = 30 * 60_000;
 /// Coalesce changes to addresses and relay tags rather than flooding every change.
@@ -140,6 +147,9 @@ pub struct Counters {
     pub info_stores_sent: u64,
     /// Those that a floodfill confirmed, after which it floods our router info to the others.
     pub info_stores_confirmed: u64,
+    /// How long a link may carry nothing now before we close it, in milliseconds: from 2 minutes
+    /// when many links are in use to 11 when few are.
+    pub link_idle: u64,
 }
 
 /// Our router info on its way to the floodfills closest to it.
@@ -195,6 +205,9 @@ pub struct Core {
     publication: Publication,
     /// When the last housekeeping was.
     housekeeping: u64,
+    /// How long a link may carry nothing before we close it, in milliseconds; see
+    /// [`Self::adapt_link_idle`].
+    link_idle: u64,
     /// The router whose message is being handled, if it came over a link.
     sender: Option<Hash>,
 }
@@ -222,6 +235,7 @@ impl Core {
             info_changed: false,
             publication: Publication::default(),
             housekeeping: 0,
+            link_idle: MAX_LINK_IDLE,
             sender: None,
         }
     }
@@ -274,6 +288,7 @@ impl Core {
             transit: self.transit_stats(),
             info_stores_sent: self.publication.sent_total,
             info_stores_confirmed: self.publication.confirmed_total,
+            link_idle: self.link_idle,
         }
     }
 
@@ -435,14 +450,26 @@ impl Core {
         true
     }
 
-    /// Closes links that no tunnel needs.
+    /// Lets idle links stay longer while few are in use and makes them go sooner as more are, as
+    /// Java I2P's NTCP `EventPumper` does: every 2 seconds, one more second of idle time up to
+    /// [`MAX_LINK_IDLE`] while at most [`ROOMY_LINKS_PERCENT`] of our links are in use, else three
+    /// less down to [`MIN_LINK_IDLE`]. `elapsed` is the time since the last call.
+    fn adapt_link_idle(&mut self, elapsed: u64) {
+        self.link_idle = if self.links.len() * 100 < self.max_links() * ROOMY_LINKS_PERCENT {
+            (self.link_idle + elapsed / 2).min(MAX_LINK_IDLE)
+        } else {
+            self.link_idle.saturating_sub(elapsed * 3 / 2).max(MIN_LINK_IDLE)
+        };
+    }
+
+    /// Closes links that no tunnel needs and that carried nothing for [`Self::link_idle`].
     fn close_idle_links(&mut self) {
         let needed = self.needed_links();
         let idle: Vec<_> = self
             .links
             .iter()
             .filter(|(router, link)| {
-                link.up && !needed.contains(router) && self.now.saturating_sub(link.used) > LINK_IDLE
+                link.up && !needed.contains(router) && self.now.saturating_sub(link.used) > self.link_idle
             })
             .map(|(router, _)| *router)
             .collect();
@@ -584,7 +611,9 @@ impl Core {
         if now.saturating_sub(self.housekeeping) < 1000 {
             return;
         }
+        let elapsed = now.saturating_sub(self.housekeeping).min(10_000);
         self.housekeeping = now;
+        self.adapt_link_idle(elapsed);
         self.tags.retain(|_, (_, _, until)| *until > now);
         self.expire_tunnels();
         self.tick_transit();
