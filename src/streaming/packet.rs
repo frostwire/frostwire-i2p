@@ -171,8 +171,12 @@ impl Packet {
     }
 
     /// Checks that `sender` signed this packet: with the transient key that came along, else with
-    /// the one `known` from the packet that opened the stream, else with its own key.
+    /// the one `known` from the packet that opened the stream, else with its own key. A packet that
+    /// names another sender fails: its transient key is only vouched for by the one it names.
     pub fn verify(&self, sender: &Destination, known: Option<&TransientKey>) -> Result<()> {
+        if self.sender.as_ref().is_some_and(|named| named != sender) {
+            return Err(Error::Crypto("packet is from somebody else"));
+        }
         let signature = self.signature.as_ref().ok_or(Error::Crypto("packet is not signed"))?;
         match signature.transient.as_ref().or(known) {
             Some((kind, key)) => kind.verify(key, &signature.signed, &signature.bytes),

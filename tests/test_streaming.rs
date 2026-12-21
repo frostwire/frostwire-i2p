@@ -486,3 +486,12 @@ fn test_stop_is_repeated_while_it_holds_and_go_on_a_few_times() {
     };
     assert_eq!((signals(&mut wire, true), signals(&mut wire, false)), (10, 3));
 }
+
+/// Regression: a packet that brought a transient key was checked with that key, whoever it was from.
+#[test]
+fn test_a_transient_key_signs_only_for_the_destination_that_vouched_for_it() {
+    let (mallory, transient, victim) = (Keys::destination(), Keys::destination(), Keys::destination());
+    let packet = Packet::decode(&offline_syn(&mallory, &transient, NOW + 1), NOW).unwrap();
+    packet.verify(mallory.public(), None).unwrap();
+    assert!(packet.verify(victim.public(), None).is_err());
+}
