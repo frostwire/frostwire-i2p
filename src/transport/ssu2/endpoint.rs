@@ -7,8 +7,9 @@
 //! answer, a handshake we started, or a new router greeting us. [`Endpoint::poll`] returns what to
 //! send and what happened: sessions up and down, messages, router infos.
 //!
-//! A router that has no token from us gets a Retry with one before we keep any state for it, so a
-//! spoofed source address costs us one packet. Tokens are single use.
+//! A router that has no token from us gets a Retry with one before we start a handshake with it, so
+//! a spoofed source address costs us one packet and one entry in a table of fixed size. Tokens are
+//! single use.
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::collections::{HashMap, VecDeque};
@@ -36,7 +37,8 @@ const MAX_DIALING: usize = 64;
 /// Sessions at once: as many as the core allows links for the highest bandwidth class (2 x 50 x
 /// 14), so that it is the core that decides how many to keep.
 const MAX_SESSIONS: usize = 1400;
-/// Tokens we gave out and still accept.
+/// Tokens we gave out and still accept. Strangers get them too, so a new one takes the place of the
+/// oldest: whoever wants to crowd others out has to send this many requests per round trip.
 const MAX_ISSUED: usize = 4096;
 /// Tokens of others we keep.
 const MAX_KEPT: usize = 1024;
@@ -175,6 +177,16 @@ struct Confirming {
     deadline: u64,
 }
 
+/// A token we gave to an address.
+struct Issued {
+    /// The token.
+    token: u64,
+    /// When it expires, in seconds.
+    expires: u32,
+    /// Its number, in the order in which we gave them.
+    serial: u64,
+}
+
 /// Every SSU2 session of one socket.
 pub struct Endpoint {
     /// Our router identity, which signs peer tests and relay requests.
@@ -193,8 +205,10 @@ pub struct Endpoint {
     answering: HashMap<u64, Answering>,
     /// Sessions by our connection ID.
     open: HashMap<u64, Open>,
-    /// Tokens we gave, by address: the token and when it expires, in seconds.
-    issued: HashMap<SocketAddr, (u64, u32)>,
+    /// Tokens we gave, by address.
+    issued: HashMap<SocketAddr, Issued>,
+    /// How many tokens we ever gave, which tells the older from the newer.
+    issues: u64,
     /// Tokens others gave us, by their address.
     kept: HashMap<SocketAddr, (u64, u32)>,
     /// Router infos of the routers we talk to and of those they tell us about.
@@ -231,6 +245,7 @@ impl Endpoint {
             answering: HashMap::new(),
             open: HashMap::new(),
             issued: HashMap::new(),
+            issues: 0,
             kept: HashMap::new(),
             infos: HashMap::new(),
             tests: PeerTests::default(),
@@ -429,25 +444,27 @@ impl Endpoint {
     fn issue_token(&mut self, at: SocketAddr, lasts: u32, now: u64) -> (u64, u32) {
         let token = u64::from_be_bytes(random()).max(1);
         let expires = seconds(now).saturating_add(lasts);
-        self.issue(at, token, expires, now);
+        self.issue(at, token, expires);
         (token, expires)
     }
 
     /// Keeps a token we gave to an address, good until `expires`, in seconds.
-    fn issue(&mut self, at: SocketAddr, token: u64, expires: u32, now: u64) {
-        if self.issued.len() >= MAX_ISSUED {
-            let time = seconds(now);
-            self.issued.retain(|_, (_, expires)| *expires > time);
+    fn issue(&mut self, at: SocketAddr, token: u64, expires: u32) {
+        if self.issued.len() >= MAX_ISSUED
+            && !self.issued.contains_key(&at)
+            && let Some(oldest) =
+                self.issued.iter().min_by_key(|(_, issued)| issued.serial).map(|(at, _)| *at)
+        {
+            self.issued.remove(&oldest);
         }
-        if self.issued.len() < MAX_ISSUED {
-            self.issued.insert(at, (token, expires));
-        }
+        self.issues = self.issues.wrapping_add(1);
+        self.issued.insert(at, Issued { token, expires, serial: self.issues });
     }
 
     /// Whether a token is one we gave to this address and still good; it is used up.
     fn token_ok(&mut self, at: SocketAddr, token: u64, now: u64) -> bool {
         token != 0
-            && self.issued.get(&at).is_some_and(|(ours, expires)| *ours == token && *expires > seconds(now))
+            && self.issued.get(&at).is_some_and(|ours| ours.token == token && ours.expires > seconds(now))
             && self.issued.remove(&at).is_some()
     }
 
@@ -511,7 +528,7 @@ impl Endpoint {
                     self.dial_as(&info, at, now, Some(id));
                 }
                 Act::Failed(id, router) => self.out.push_back(Output::Down { id, router }),
-                Act::Issue(at, token, expires) => self.issue(at, token, expires, now),
+                Act::Issue(at, token, expires) => self.issue(at, token, expires),
                 Act::Introducers => self.out.push_back(Output::Introducers),
             }
         }

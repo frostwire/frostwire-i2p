@@ -13,6 +13,7 @@ use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
 use i2p::i2np::{Body, Message};
 use i2p::transport::ssu2::endpoint::{Endpoint, Output};
+use i2p::transport::ssu2::handshake::{Initiator, Peer};
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -1119,4 +1120,27 @@ fn test_a_hole_punch_nobody_asked_for_does_nothing() {
     // The real introduction still works.
     net.run(5_000, |_| true);
     assert!(net.nodes[0].ups().contains(&id));
+}
+
+/// The SSU2 keys of a node, as anyone reads them in its router info.
+fn peer(node: &Node) -> Peer {
+    Peer { static_key: *node.keys.public(), intro_key: node.intro }
+}
+
+fn secs(now: u64) -> u32 {
+    u32::try_from(now / 1000).unwrap()
+}
+
+#[test]
+fn test_strangers_cannot_use_up_the_tokens() {
+    let mut net = Net::new();
+    let bob = peer(&net.nodes[1]);
+    for port in 10_000..15_000 {
+        let (request, ..) = Initiator::token_request(&bob, secs(NOW)).unwrap();
+        net.nodes[1].endpoint.receive(SocketAddr::from(([11, 9, 9, 9], port)), &request, NOW);
+    }
+    net.nodes[1].endpoint.poll(NOW);
+    let id = net.dial();
+    net.run(5_000, |_| true);
+    assert_eq!(net.nodes[0].ups(), vec![id]);
 }

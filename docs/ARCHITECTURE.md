@@ -25,8 +25,10 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
 - **Either transport.** A router with both an NTCP2 and an SSU2 address is dialed over either, at
   random; after a failed dial we take the other one for ten minutes. Both use one port number, so
   that one UPnP request per protocol opens them.
-- **SSU2 keeps no state for strangers.** A router without a token from us gets a Retry with one,
-  so a spoofed source address costs us a packet, not a handshake. Tokens are single use.
+- **SSU2 starts no handshake with strangers.** A router without a token from us gets a Retry with
+  one, so a spoofed source address costs us a packet and an entry in a table of 4096 tokens, not a
+  handshake. When the table is full, a new token takes the place of the oldest. Tokens are single
+  use.
 - **Peer tests decide what we publish over UDP.** UPnP saying it forwards the port, or routers
   saying where they see us, is not enough: the SSU2 address carries a host only once a peer test
   found it reachable, or, for an address from UPnP or `Config::incoming`, until a test finds it is
