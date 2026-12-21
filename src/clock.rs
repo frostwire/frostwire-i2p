@@ -10,6 +10,11 @@
 //! cannot move it unless they are the majority. A shift by more than a day takes ten routers. It
 //! shifts only for ten seconds or more, then waits ten minutes before the next shift.
 //!
+//! Once routers have confirmed or corrected the clock, moving it again takes three quarters of the
+//! last fifteen: whoever could turn the clock of one router would see which destinations turn theirs
+//! with it. For the same reason the router asks only those it chose itself, never one that it dialed
+//! because somebody named it.
+//!
 //! ```
 //! use i2p::clock::Clock;
 //! use i2p::data::Hash;
@@ -45,8 +50,16 @@ const MIN_SHIFT: i64 = 10;
 /// How long after a shift the next may come.
 const BETWEEN_SHIFTS: Duration = Duration::from_mins(10);
 
-/// The latest skew of each router that spoke since the last shift, and when that shift was.
-type Samples = (VecDeque<(Hash, i64)>, Option<Instant>);
+/// What routers said about our clock.
+#[derive(Debug)]
+struct Samples {
+    /// The latest skew of each router that spoke since the last shift.
+    skews: VecDeque<(Hash, i64)>,
+    /// When that shift was.
+    shifted: Option<Instant>,
+    /// Whether routers have confirmed or corrected the clock since we started.
+    settled: bool,
+}
 
 /// The clock every router in this process reads: there is one system clock to correct.
 ///
@@ -83,7 +96,8 @@ impl Clock {
     /// ```
     #[must_use]
     pub const fn new() -> Self {
-        Self { offset: AtomicI64::new(0), samples: Mutex::new((VecDeque::new(), None)) }
+        let samples = Samples { skews: VecDeque::new(), shifted: None, settled: false };
+        Self { offset: AtomicI64::new(0), samples: Mutex::new(samples) }
     }
 
     /// Milliseconds since the epoch, corrected.
@@ -116,7 +130,7 @@ impl Clock {
     /// ```
     pub fn sample(&self, router: Hash, skew: i64) {
         let mut guard = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
-        let (samples, shifted) = &mut *guard;
+        let Samples { skews: samples, shifted, settled } = &mut *guard;
         samples.retain(|(known, _)| *known != router);
         // On the wire a time has 32 bits, so no skew is larger.
         samples.push_back((router, skew.clamp(-i64::from(u32::MAX), i64::from(u32::MAX))));
@@ -130,11 +144,23 @@ impl Clock {
         skews.sort_unstable();
         let Some(median) = skews.get(skews.len() / 2).copied() else { return };
         let agree = skews.iter().filter(|skew| (*skew - median).abs() <= AGREE).count();
-        let enough = median.abs() <= BIG_SHIFT || skews.len() >= MIN_SAMPLES_BIG;
-        if median.abs() >= MIN_SHIFT && agree * 2 > skews.len() && enough {
+        if agree * 2 <= skews.len() {
+            return;
+        }
+        if median.abs() < MIN_SHIFT {
+            *settled = true;
+            return;
+        }
+        let enough = if *settled {
+            skews.len() >= MAX_SAMPLES && agree * 4 >= skews.len() * 3
+        } else {
+            median.abs() <= BIG_SHIFT || skews.len() >= MIN_SAMPLES_BIG
+        };
+        if enough {
             self.offset.fetch_add(median * 1000, Ordering::Relaxed);
             samples.clear();
             *shifted = Some(Instant::now());
+            *settled = true;
         }
     }
 }

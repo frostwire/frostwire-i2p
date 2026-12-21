@@ -1317,16 +1317,23 @@ impl Driver {
         });
         let (door, our_info) = (self.door.clone(), self.info.clone());
         let (shared, events) = (self.shared.clone(), events.clone());
+        // Of a router that somebody made us dial we do not ask the time.
+        let chosen = self.core.chose(&router);
+        let sample = move |skew| {
+            if chosen {
+                crate::clock::SHARED.sample(router, skew);
+            }
+        };
         let abort = self.tasks.spawn(async move {
             if let Some((at, peer)) = target {
                 let clock = || seconds(now_ms());
                 match link::dial(at, &peer, &door.keys, &our_info, clock).await {
                     Ok((reader, writer, skew)) => {
-                        crate::clock::SHARED.sample(router, skew);
+                        sample(skew);
                         run_link(router, generation, reader, writer, &shared, &events).await;
                     }
                     // A wrong clock of ours is what most such failures mean, once enough routers say so.
-                    Err(Error::Skew(skew)) => crate::clock::SHARED.sample(router, skew),
+                    Err(Error::Skew(skew)) => sample(skew),
                     Err(_) => {}
                 }
             }

@@ -570,6 +570,12 @@ impl Core {
 
     // ---- Messages ----
 
+    /// Whether we have a link with a router, or are dialing it, because we chose it ourselves, and
+    /// not because it dialed us or somebody named it.
+    pub fn chose(&self, router: &Hash) -> bool {
+        self.links.get(router).is_some_and(Link::chosen)
+    }
+
     /// Takes the router info that `from` sent over a link: its own only. What it says about others
     /// is none of our business, or it could fill the NetDB with routers it made up.
     pub fn info_received(&mut self, from: Hash, raw: &[u8], now: u64) {

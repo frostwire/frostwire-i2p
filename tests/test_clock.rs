@@ -90,10 +90,25 @@ fn test_a_clock_set_wrong_after_days_is_soon_corrected() {
     for n in 0..100 {
         clock.sample(router(n), 0);
     }
-    for n in 100..108 {
+    // Once settled, a mere majority is not enough: it takes three quarters.
+    for n in 100..111 {
         clock.sample(router(n), 3600);
     }
+    assert_eq!(clock.offset_ms(), 0);
+    clock.sample(router(111), 3600);
     assert_eq!(clock.offset_ms(), 3_600_000);
+}
+
+#[test]
+fn test_only_routers_we_chose_are_asked_for_the_time() {
+    let mut net = settled();
+    let core = &mut net.cores[0].1;
+    let unlinked: Vec<Hash> = net.relays.keys().filter(|it| !core.is_linked(it)).copied().collect();
+    let (dialed_us, chosen) = (unlinked[0], net.relays.keys().find(|it| core.chose(it)));
+    assert!(chosen.is_some_and(|it| core.is_linked(it)));
+    assert!(core.link_offered(dialed_us, net.now) && !core.chose(&dialed_us));
+    assert!(core.want_link(unlinked[1], net.now) && !core.chose(&unlinked[1]));
+    assert!(!core.chose(&unlinked[2]));
 }
 
 #[test]
