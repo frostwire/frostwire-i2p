@@ -336,7 +336,7 @@ fn test_a_search_that_has_asked_everybody_ends() {
 }
 
 #[test]
-fn test_a_floodfill_named_to_one_destination_serves_that_one_only() {
+fn test_a_floodfill_named_in_a_search_serves_that_one_only() {
     for known in [false, true] {
         let mut net = Net::new(60, 1, 60);
         let secret = Keys::router();
@@ -349,7 +349,7 @@ fn test_a_floodfill_named_to_one_destination_serves_that_one_only() {
             assert!(net.cores[0].1.netdb.add(info, now));
         }
         // A looks for somebody near the secret floodfill, and the others name that one.
-        let keys = [keys_near(&net, &hash), keys_near(&net, &hash)];
+        let keys = [(); 3].map(|()| keys_near(&net, &hash));
         let _first = dial(&mut net, &a, keys[0].public());
         net.run(20, |_| false);
         // It is of use to A, and the one that named it cannot tell whether we knew it before.
@@ -358,13 +358,17 @@ fn test_a_floodfill_named_to_one_destination_serves_that_one_only() {
         if known {
             continue;
         }
-        // Neither the router nor B uses it.
+        // Neither the router nor B uses it, and A not for anybody else: whoever planted it would
+        // see whom A looks for.
         assert!(net.cores[0].1.netdb.get(&hash).is_none());
         net.secret = Some((hash, false));
         let asked = net.relays[&hash].lease_lookups;
-        let _second = dial(&mut net, &b, keys[1].public());
-        net.run(20, |_| false);
-        assert_eq!(net.relays[&hash].lease_lookups, asked);
+        for (site, keys) in [(&b, &keys[1]), (&a, &keys[2])] {
+            let _answer = dial(&mut net, site, keys.public());
+            net.run(20, |_| false);
+            assert!(net.lease_lookups[&keys.public().hash()] > 0);
+            assert_eq!(net.relays[&hash].lease_lookups, asked);
+        }
     }
 }
 

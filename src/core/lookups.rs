@@ -54,8 +54,6 @@ const FEW_FLOODFILLS: usize = 250;
 /// The most lease sets kept for each destination. Each has its own limit, as peers of one could
 /// otherwise push out what another holds and see it ask again.
 const MAX_LEASE_SETS: usize = 2000;
-/// The most floodfills kept for each destination that answers to its lookups named.
-const MAX_TOLD: usize = 256;
 /// The most routers that a destination fetches because of one answer. Other routers name three.
 const MAX_FOLLOWED: usize = 3;
 /// How long somebody who asks for a name waits, in milliseconds. SAM clients ask for one name at a
@@ -107,6 +105,11 @@ struct Search {
     exploring: bool,
     /// Routers that answers named and we did not know, and when we first heard of them.
     named: HashMap<Hash, u64>,
+    /// Those of them whose router infos came, if this is a search of a destination. They serve this
+    /// search only: a hostile floodfill could name one that nobody else has heard of. Whoever used
+    /// that one later would be on the same router, or be the same destination looking for somebody
+    /// else.
+    told: HashMap<Hash, RouterInfo>,
     /// When it started, in milliseconds since the epoch.
     since: u64,
     /// Who wants to know.
@@ -133,10 +136,6 @@ pub(super) struct Lookups {
     /// Lookups since the given time, by the router that sent them and by the router the answers go
     /// to.
     asked: (u64, HashMap<Hash, usize>, HashMap<Hash, usize>),
-    /// Floodfills that answers to a destination's lookups named, and when it got their router infos.
-    /// They serve its own lookups only: a hostile floodfill could name one that nobody else has
-    /// heard of, and whoever then uses that one is on the same router.
-    told: HashMap<ClientId, HashMap<Hash, (RouterInfo, u64)>>,
 }
 
 /// How many lookups one router may send us, and how many answers it may get, in [`ASKED_FOR`], as
@@ -307,6 +306,7 @@ impl Core {
             waiting: HashMap::new(),
             exploring: false,
             named: HashMap::new(),
+            told: HashMap::new(),
             since: self.now,
             waiters: waiter.into_iter().collect(),
         };
@@ -363,12 +363,8 @@ impl Core {
         for (floodfill, since, owner) in late {
             // If nothing has come back since, it is our tunnels that are broken. Blaming the
             // floodfills would leave nobody to ask once there are new ones.
-            if self.heard_since(owner, since) {
-                if self.netdb.get(&floodfill).is_some() {
-                    self.netdb.failed(&floodfill, now);
-                }
-                let told = goal.owner.and_then(|owner| self.lookups.told.get_mut(&owner));
-                told.and_then(|told| told.remove(&floodfill));
+            if self.heard_since(owner, since) && self.netdb.get(&floodfill).is_some() {
+                self.netdb.failed(&floodfill, now);
             }
         }
         let target = routing_key(&goal.key, now);
@@ -399,7 +395,7 @@ impl Core {
     /// The floodfills closest to a search's target among those its owner may ask.
     fn closest_to_ask(&self, goal: &Goal, target: &Hash, count: usize, asked: &HashSet<Hash>) -> Vec<Hash> {
         let mut near = self.netdb.closest_floodfills(&goal.key, count, asked, self.now);
-        let told = goal.owner.and_then(|owner| self.lookups.told.get(&owner)).into_iter().flatten();
+        let told = self.lookups.searches.get(goal).into_iter().flat_map(|search| &search.told);
         let new = told
             .map(|(floodfill, _)| *floodfill)
             .filter(|it| !asked.contains(it) && self.netdb.get(it).is_none());
@@ -409,7 +405,7 @@ impl Core {
         near
     }
 
-    /// Keeps a floodfill for the destination whose lookup led to it.
+    /// Keeps a floodfill for the searches of a destination in which it was named.
     pub(super) fn told_of(&mut self, owner: ClientId, store: &Store) {
         let Entry::Router(packed) = &store.entry else { return };
         let Ok(info) = unpack_router(packed) else { return };
@@ -417,20 +413,20 @@ impl Core {
             return;
         }
         self.lookups.searches.remove(&Goal::router(store.key, Some(owner)));
-        if NetDb::is_usable_floodfill(&info) {
-            let told = self.lookups.told.entry(owner).or_default();
-            if told.len() >= MAX_TOLD && !told.contains_key(&store.key) {
-                let oldest = told.iter().min_by_key(|(_, (_, since))| *since).map(|(router, _)| *router);
-                oldest.and_then(|router| told.remove(&router));
+        if NetDb::is_usable_floodfill(&info) && self.netdb.is_current(&info, self.now) {
+            for (goal, search) in &mut self.lookups.searches {
+                if goal.owner == Some(owner) && search.named.contains_key(&store.key) {
+                    search.told.insert(store.key, info.clone());
+                }
             }
-            told.insert(store.key, (info, self.now));
         }
         self.advance_searches();
     }
 
     /// The key to write to a floodfill with that a destination, or the router itself, may ask.
     pub(super) fn floodfill_key(&self, owner: Option<ClientId>, floodfill: &Hash) -> Option<[u8; 32]> {
-        let told = || self.lookups.told.get(&owner?)?.get(floodfill).map(|(info, _)| info);
+        let mut theirs = self.lookups.searches.iter().filter(|(goal, _)| goal.owner == owner);
+        let told = || theirs.find_map(|(_, search)| search.told.get(floodfill));
         self.netdb.get(floodfill).or_else(told)?.identity().x25519().copied()
     }
 
@@ -540,12 +536,10 @@ impl Core {
         closer.sort_unstable_by_key(|peer| target.distance(peer));
         closer.dedup();
         for peer in closer.into_iter().take(MAX_FOLLOWED) {
-            let told = goal.owner.and_then(|owner| self.lookups.told.get(&owner));
-            if told.is_some_and(|told| told.contains_key(&peer)) {
+            let Some(search) = self.lookups.searches.get_mut(&goal) else { return };
+            search.named.entry(peer).or_insert(self.now);
+            if search.told.contains_key(&peer) {
                 continue;
-            }
-            if let Some(search) = self.lookups.searches.get_mut(&goal) {
-                search.named.entry(peer).or_insert(self.now);
             }
             // Our own hash is fetched like any other: not to would tell who we are.
             self.find_router(Goal::router(peer, goal.owner), from, MAX_ROUTER_SEARCHES);
@@ -663,7 +657,6 @@ impl Core {
     /// Drops what belongs to a closed client.
     pub(super) fn forget_owner(&mut self, owner: ClientId) {
         self.lookups.heard.remove(&Some(owner));
-        self.lookups.told.remove(&owner);
         self.lookups.lease_sets.retain(|(it, _), _| *it != Some(owner));
         self.lookups.searches.retain(|goal, _| goal.owner != Some(owner));
     }

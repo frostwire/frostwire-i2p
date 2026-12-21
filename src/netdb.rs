@@ -194,6 +194,11 @@ impl NetDb {
             && !broken_address(info)
     }
 
+    /// Whether a router info is of our network, current and not from the future.
+    pub fn is_current(&self, info: &RouterInfo, now: u64) -> bool {
+        info.options().get("netId") == Some(NETWORK_ID) && self.fresh(info, now)
+    }
+
     /// Whether a router info is current and not from the future.
     fn fresh(&self, info: &RouterInfo, now: u64) -> bool {
         info.published() <= now.saturating_add(MAX_FUTURE) && self.current(info, now)
