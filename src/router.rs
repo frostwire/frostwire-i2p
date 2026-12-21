@@ -372,7 +372,8 @@ pub struct Status {
     /// The same for our IPv6 address, if this computer has one and [`Config::ipv6`] is on. Only
     /// an address found reachable is published.
     pub ipv6_reachability: Option<Reachability>,
-    /// The address others dial to reach us, once known; see [`Config::upnp`].
+    /// The address others dial to reach us, once known: from the gateway (see [`Config::upnp`]),
+    /// [`Config::incoming`], or a peer test that found reachable where other routers see us.
     pub public_address: Option<SocketAddr>,
     /// Tunnels of other routers that this one is a hop of now; see [`Config::share`].
     pub transit_tunnels: usize,
@@ -850,6 +851,8 @@ struct Driver {
     public: Option<SocketAddr>,
     /// The task that answers dialers.
     listener: Option<AbortHandle>,
+    /// The port it answers on.
+    tcp_port: Option<u16>,
     /// The task that finds the public address and keeps the port open at the gateway.
     reaching: Option<tokio::task::JoinHandle<()>>,
     /// Mappings to remove on shutdown, even when a later renewal failed.
@@ -956,6 +959,7 @@ impl Driver {
             saved: Instant::now(),
             public,
             listener: None,
+            tcp_port: None,
             reaching: None,
             mappings: Arc::default(),
             udp_public: public.is_some(),
@@ -1517,10 +1521,20 @@ impl Driver {
         }
     }
 
+    /// Where others dial us over NTCP2: the address that UPnP or [`Config::incoming`] gave, else,
+    /// as Java I2P's `i2np.ntcp.autoip`, the IPv4 address that a peer test found reachable for
+    /// SSU2, on the port we accept links on.
+    fn ntcp2_public(&self) -> Option<SocketAddr> {
+        self.public.or_else(|| {
+            let found = self.udp_published().filter(SocketAddr::is_ipv4)?;
+            Some(SocketAddr::new(found.ip(), self.tcp_port?))
+        })
+    }
+
     /// Signs a new router info.
     fn renew(&mut self) {
         self.renewed = Instant::now();
-        let (public, reached, share) = (self.public, self.accepted > 0, self.config.share);
+        let (public, reached, share) = (self.ntcp2_public(), self.accepted > 0, self.config.share);
         let ssu2 = self.udp.as_ref().map(|udp| Ssu2Address {
             key: *udp.endpoint.static_key(),
             intro: *udp.endpoint.intro_key(),
@@ -1549,7 +1563,7 @@ impl Driver {
             self.renew(); // Our caps tell how busy we are; set_info republishes within a minute.
         }
         let ready = self.core.ready();
-        let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.public);
+        let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.ntcp2_public());
         let accepted_udp = self.accepted_udp;
         let ssu2_links = self.udp.as_ref().map_or(0, |udp| udp.endpoint.sessions());
         let udp_reachability = self.udp_tested.map(|(_, result, _)| result);
@@ -1642,6 +1656,7 @@ impl Driver {
         let Ok(port) = listener.local_addr().map(|at| at.port()) else { return };
         let task = tokio::spawn(listen(listener, self.door.clone(), events.clone()));
         self.listener = Some(task.abort_handle());
+        self.tcp_port = Some(port);
         // Over IPv6 on the same port, published once peer tests find the address reachable.
         if let Some(candidate) = self.udp6_candidate()
             && let Some(listener6) = bind_tcp_v6(candidate.port())

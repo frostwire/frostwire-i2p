@@ -389,6 +389,29 @@ fn test_a_firewalled_router_finds_so_and_publishes_introducers() {
 }
 
 #[test]
+fn test_a_router_others_reach_at_an_address_they_see_publishes_it_for_both_transports() {
+    let runtime = Runtime::new().unwrap();
+    // No gateway, no configured address: only what the helpers see, as on a cloud server whose
+    // interface has a private address.
+    let cast = cast(&runtime, &["BC", "C", "C", "B", "B"], false, false);
+    let (router, dir) = among("autoip", cast[..3].to_vec(), |config| config.ipv6(false));
+    let status = wait(&router, |s| s.udp_reachability.is_some_and(|r| r != i2p::Reachability::Unknown));
+    assert_eq!(status.udp_reachability, Some(i2p::Reachability::Reachable));
+    let status = wait(&router, |s| s.info.as_ref().is_some_and(|info| info.ssu2().is_some()));
+    let info = status.info.unwrap();
+    let ssu2 = info.ssu2().and_then(Address::socket).unwrap();
+    // As Java I2P's i2np.ntcp.autoip: NTCP2 is published at the address SSU2 found reachable, on
+    // the port we accept links on, so that others can dial us over both transports.
+    let ntcp2 = info.ntcp2().and_then(Address::socket).expect("an NTCP2 address with a host");
+    assert_eq!((ntcp2.ip(), ssu2.ip().to_string()), (ssu2.ip(), US[0].to_owned()));
+    assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, ntcp2.port())).is_ok());
+    assert!(!info.caps().contains('U'));
+    assert_eq!(router.status().public_address, Some(ntcp2));
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn test_a_router_publishes_its_ipv6_address_once_others_reach_it() {
     if std::net::UdpSocket::bind("[::1]:0").is_err() {
         eprintln!("no IPv6 loopback here");
