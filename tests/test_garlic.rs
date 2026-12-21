@@ -283,6 +283,21 @@ fn test_a_clock_that_turns_back_does_not_hold_up_handshakes() {
 }
 
 #[test]
+fn test_a_handshake_cannot_be_repeated_after_the_clock_turned_back() {
+    let mut pair = Pair::new();
+    let (_, bob) = pair.keys();
+    let handshake = pair.alice.encrypt(&bob, &says("hello"), pair.now).unwrap();
+    pair.bob.decrypt(&handshake, pair.now).unwrap();
+    // Wrongly: the date in the handshake is right again half an hour later.
+    let wrong = NOW - 30 * 60_000;
+    pair.bob.clock_moved(wrong);
+    for now in (wrong..=NOW).step_by(10_000) {
+        pair.bob.expire(now);
+        assert!(pair.bob.decrypt(&handshake, now).is_err(), "after {} s", (now - wrong) / 1000);
+    }
+}
+
+#[test]
 fn test_a_lost_session_is_noticed_after_the_clock_turned_back() {
     let mut pair = Pair::new();
     let (_, bob) = pair.keys();

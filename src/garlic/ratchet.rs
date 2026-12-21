@@ -770,7 +770,8 @@ impl Sessions {
         self.sets.values_mut().filter_map(|set| set.until.as_mut()).for_each(|until| {
             *until = now.saturating_add(OLD_SET_LIFETIME).min(*until);
         });
-        self.seen_at.iter_mut().for_each(|(at, _)| turn(at));
+        // Handshakes we have seen keep their old times, and so stay longer: were the clock right
+        // before, and wrong now, they could be repeated once they are forgotten.
     }
 
     /// Drops all state about a peer.
