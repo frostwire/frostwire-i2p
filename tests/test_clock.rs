@@ -2,7 +2,7 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! The clock that other routers' clocks correct.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
 mod common;
 
@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::net::Net;
+use common::NOW;
+use common::net::{Net, describe};
 use i2p::clock::{Clock, SHARED};
 use i2p::core::{ClientId, ClientSettings, StreamHandle};
 use i2p::crypto::{KeyPair, random};
@@ -46,6 +47,70 @@ fn test_the_clock_follows_most_routers_and_ignores_a_few_liars() {
         clock.sample(router(n), 120);
     }
     assert_eq!(clock.offset_ms(), offset);
+}
+
+#[test]
+fn test_liars_cannot_move_the_clock_unless_they_are_the_majority() {
+    let year = 365 * 86_400;
+    // Two liars among the first five, which are enough to shift.
+    let clock = Clock::new();
+    for (n, skew) in [0, year, 1, year, 0].into_iter().enumerate() {
+        clock.sample(router(n as u8), skew);
+    }
+    assert_eq!(clock.offset_ms(), 0);
+    // Nor do routers count that all say something else.
+    let clock = Clock::new();
+    for n in 0..15 {
+        clock.sample(router(n), 300 * i64::from(n));
+    }
+    assert_eq!(clock.offset_ms(), 0);
+    // Honest routers correct a wrong time zone although two lie.
+    let clock = Clock::new();
+    for (n, skew) in [-7 * 3600, year, 1 - 7 * 3600, -year, -7 * 3600].into_iter().enumerate() {
+        clock.sample(router(n as u8), skew);
+    }
+    assert_eq!(clock.offset_ms(), -7 * 3_600_000);
+}
+
+#[test]
+fn test_a_clock_off_by_years_needs_ten_routers() {
+    let (clock, years) = (Clock::new(), 20 * 365 * 86_400);
+    for n in 0..10 {
+        assert_eq!(clock.offset_ms(), 0);
+        clock.sample(router(n), years);
+    }
+    assert_eq!(clock.offset_ms(), years * 1000);
+}
+
+#[test]
+fn test_a_clock_set_wrong_after_days_is_soon_corrected() {
+    let clock = Clock::new();
+    for n in 0..100 {
+        clock.sample(router(n), 0);
+    }
+    for n in 100..108 {
+        clock.sample(router(n), 3600);
+    }
+    assert_eq!(clock.offset_ms(), 3_600_000);
+}
+
+#[test]
+fn test_a_wrong_clock_does_not_empty_the_netdb() {
+    let now = u64::from(NOW) * 1000;
+    for wrong in [now + 121 * 86_400_000, now - 121 * 86_400_000] {
+        let mut netdb = NetDb::new(router(0));
+        netdb.set_started(now);
+        for number in 0..150 {
+            assert!(netdb.add(describe(&Keys::router(), number, "PR"), now));
+        }
+        assert!(netdb.add(describe(&Keys::router(), 150, "LU"), now));
+        assert_eq!((netdb.len(), netdb.fresh_routers(now)), (151, 151));
+        netdb.expire(wrong);
+        // Enough to ask for the time, and to go on with once it is right.
+        assert_eq!((netdb.len(), netdb.fresh_routers(wrong)), (100, 0));
+        assert_eq!(netdb.pick(200, wrong, |info| info.caps() == "PR").len(), 100);
+        assert_eq!(netdb.fresh_routers(now), 100);
+    }
 }
 
 #[test]

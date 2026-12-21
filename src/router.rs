@@ -58,7 +58,7 @@ const ROUTE_PROBE_V6: SocketAddr = SocketAddr::V6(std::net::SocketAddrV6::new(
 const MAX_GREETING: (usize, usize) = (64, 4);
 /// How long two routers may have taken to dial each other at once.
 const CROSSING: Duration = Duration::from_secs(20);
-/// Below this many routers we ask a reseed host for more.
+/// Below this many current routers we ask a reseed host for more.
 const RESEED_BELOW: usize = 40;
 /// How many routers one reseed should bring.
 const RESEED_WANTED: usize = 100;
@@ -1703,7 +1703,8 @@ impl Driver {
             status.uptime = uptime;
         });
         let may_reseed = self.reseeded.is_none_or(|at| at.elapsed() > RESEED_PAUSE);
-        if self.config.reseed && may_reseed && counters.routers < RESEED_BELOW {
+        // Routers with an old date may all be gone.
+        if self.config.reseed && may_reseed && self.core.netdb.fresh_routers(now_ms()) < RESEED_BELOW {
             self.reseeded = Some(Instant::now());
             let events = events.clone();
             tokio::task::spawn_blocking(move || {

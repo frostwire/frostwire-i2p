@@ -5,10 +5,10 @@
 //!
 //! I2P handshakes and tunnel builds fail when clocks differ by more than a minute or a few, so a
 //! computer whose clock is wrong would get no links at all. Like Java I2P when it cannot reach a
-//! time server, the router notes how far each router it dials is
-//! ahead of us, and once five have spoken shifts its own clock by the mean of the middle half of
-//! them, so that a few liars cannot move it. It shifts only for ten seconds or more, then waits ten
-//! minutes before the next shift.
+//! time server, the router notes how far each router it dials is ahead of us. Once five have spoken
+//! it shifts its own clock by the median, if more than half of them say about the same: liars
+//! cannot move it unless they are the majority. A shift by more than a day takes ten routers. It
+//! shifts only for ten seconds or more, then waits ten minutes before the next shift.
 //!
 //! ```
 //! use i2p::clock::Clock;
@@ -28,10 +28,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::data::Hash;
 
-/// How many routers' samples are kept.
-const MAX_SAMPLES: usize = 64;
+/// How many routers' samples are kept. Few, so that a clock that somebody sets wrong is outvoted
+/// soon.
+const MAX_SAMPLES: usize = 15;
 /// How many routers must have spoken before we shift.
 const MIN_SAMPLES: usize = 5;
+/// How many before a shift by more than [`BIG_SHIFT`]. A wrong time zone needs less than that; an
+/// empty battery, which sets a clock back by years, can wait for a few more routers.
+const MIN_SAMPLES_BIG: usize = 10;
+/// The largest shift that [`MIN_SAMPLES`] routers can make, in seconds.
+const BIG_SHIFT: i64 = 86_400;
+/// How far apart two routers that agree may be, in seconds. Routers refuse each other from 60 on.
+const AGREE: i64 = 60;
 /// The smallest shift worth making, in seconds.
 const MIN_SHIFT: i64 = 10;
 /// How long after a shift the next may come.
@@ -105,7 +113,8 @@ impl Clock {
         let mut guard = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
         let (samples, shifted) = &mut *guard;
         samples.retain(|(known, _)| *known != router);
-        samples.push_back((router, skew));
+        // On the wire a time has 32 bits, so no skew is larger.
+        samples.push_back((router, skew.clamp(-i64::from(u32::MAX), i64::from(u32::MAX))));
         if samples.len() > MAX_SAMPLES {
             samples.pop_front();
         }
@@ -114,11 +123,11 @@ impl Clock {
         }
         let mut skews: Vec<i64> = samples.iter().map(|(_, skew)| *skew).collect();
         skews.sort_unstable();
-        let cut = skews.len() / 4;
-        let middle = &skews[cut..skews.len() - cut];
-        let mean = middle.iter().sum::<i64>() / i64::try_from(middle.len()).unwrap_or(1);
-        if mean.abs() >= MIN_SHIFT {
-            self.offset.fetch_add(mean * 1000, Ordering::Relaxed);
+        let Some(median) = skews.get(skews.len() / 2).copied() else { return };
+        let agree = skews.iter().filter(|skew| (*skew - median).abs() <= AGREE).count();
+        let enough = median.abs() <= BIG_SHIFT || skews.len() >= MIN_SAMPLES_BIG;
+        if median.abs() >= MIN_SHIFT && agree * 2 > skews.len() && enough {
+            self.offset.fetch_add(median * 1000, Ordering::Relaxed);
             samples.clear();
             *shifted = Some(Instant::now());
         }

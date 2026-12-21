@@ -137,6 +137,11 @@ fn write_whole(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a router info says that nobody can dial the router, or only through others.
+fn unreachable(info: &RouterInfo) -> bool {
+    info.addresses().is_empty() || info.caps().contains('U') || info.introduced().is_some()
+}
+
 /// Whether a router info has an NTCP2 address whose IV is not 16 bytes.
 fn broken_address(info: &RouterInfo) -> bool {
     let mut ntcp2 = info.addresses().iter().filter(|address| address.style == "NTCP2");
@@ -183,12 +188,21 @@ impl NetDb {
         let age = now.saturating_sub(info.published());
         let settled = now.saturating_sub(self.started) >= SETTLED;
         let ntcp2 = info.addresses().iter().any(|address| address.style == "NTCP2");
-        let unreachable =
-            info.addresses().is_empty() || info.caps().contains('U') || info.introduced().is_some();
         age <= self.age_limit(now)
-            && !(age > OLD_UNREACHABLE && unreachable)
+            && !(age > OLD_UNREACHABLE && unreachable(info))
             && !(settled && age > OLD_UDP_ONLY && !ntcp2)
             && !broken_address(info)
+    }
+
+    /// Whether a router info is current and not from the future.
+    fn fresh(&self, info: &RouterInfo, now: u64) -> bool {
+        info.published() <= now.saturating_add(MAX_FUTURE) && self.current(info, now)
+    }
+
+    /// How many routers we know whose date is right by our clock. The others may be gone, or our
+    /// clock is wrong.
+    pub fn fresh_routers(&self, now: u64) -> usize {
+        self.routers.values().filter(|info| self.fresh(info, now)).count()
     }
 
     /// How long to ban a router for what its router info says, as Java I2P does: one of another
@@ -409,18 +423,27 @@ impl NetDb {
         (!from.is_empty()).then(|| from[random_below(from.len())].hash())
     }
 
+    /// Forgets routers whose date is too old, or too far ahead. If fewer than [`POOR`] would be
+    /// left, it may well be our clock that is wrong, and only other routers can tell: those that
+    /// can be dialed stay, the best dated first.
+    fn drop_stale(&mut self, now: u64) {
+        let mut stale: Vec<(bool, u64, Hash)> = (self.routers.iter())
+            .filter(|(_, info)| !self.fresh(info, now))
+            .map(|(hash, info)| (unreachable(info), info.published().abs_diff(now), *hash))
+            .collect();
+        stale.sort_unstable();
+        let spared = POOR.saturating_sub(self.routers.len() - stale.len());
+        for (at, (unreachable, _, hash)) in stale.iter().enumerate() {
+            if *unreachable || at >= spared {
+                self.routers.remove(hash);
+            }
+        }
+    }
+
     /// Forgets stale routers.
     pub fn expire(&mut self, now: u64) {
         if self.routers.len() > POOR {
-            let stale: Vec<Hash> = self
-                .routers
-                .iter()
-                .filter(|(_, info)| !self.current(info, now))
-                .map(|(hash, _)| *hash)
-                .collect();
-            for hash in stale {
-                self.routers.remove(&hash);
-            }
+            self.drop_stale(now);
         }
         self.profiles.retain(|hash, profile| self.routers.contains_key(hash) || profile.resting(now));
         self.banned.retain(|_, until| *until > now);
