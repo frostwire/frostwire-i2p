@@ -485,15 +485,16 @@ fn test_a_router_whose_ssu2_address_is_dead_is_reached_over_ntcp2() {
     let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false).upnp(false), home).unwrap();
     // A dial over SSU2 fails after 15 s; as Java I2P does, the router tries NTCP2 at once rather
     // than give up the messages waiting for the link. Each dial picks a transport at random: of
-    // twelve, some pick SSU2 first.
+    // twelve, some pick SSU2 first. Not all twelve need be linked at once: a link that brought
+    // only a build the router refused while it had no tunnels, or a floodfill's confirmation of its
+    // router info, closes after 10 idle seconds, as in Java I2P.
     let end = Instant::now() + Duration::from_secs(90);
-    while router.status().peers < 12 {
+    let reached = |status: &Status| status.dials_retried > 0 && status.peers >= 8;
+    while !reached(&router.status()) {
         assert!(Instant::now() < end, "{:?}", router.status());
         std::thread::sleep(Duration::from_millis(100));
     }
-    let status = router.status();
-    assert_eq!(status.ssu2_links, 0);
-    assert!(status.dials_retried > 0, "{status:?}");
+    assert_eq!(router.status().ssu2_links, 0, "every link is NTCP2");
     router.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
