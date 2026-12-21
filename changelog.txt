@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - Other routers may not open the last 5% of the router's links, even when an idle one could
+    make room, as Java I2P's transports refuse whoever dials past 95% of their limit: those links
+    are for the next hops of the tunnels the router carries.
+
   - A link that brought hardly anything but a build request the router refused or dropped, or
     that asked it to be a tunnel's gateway, or that it opened only to store its router info at a
     floodfill, closes after 10 idle seconds, as Java I2P's `mayDisconnect()`. A link another

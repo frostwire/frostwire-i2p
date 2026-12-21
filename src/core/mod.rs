@@ -58,6 +58,9 @@ const MAY_DISCONNECT_IDLE: u64 = 10_000;
 const MAY_DISCONNECT_RECEIVED: u32 = 2;
 /// Nor one that we sent more than this over, as Java I2P's NTCP.
 const MAY_DISCONNECT_SENT: u32 = 1;
+/// Past this share of our links in use, other routers may open no more, as Java I2P's NTCP and
+/// SSU refuse whoever dials past `haveCapacity(95)`.
+const INCOMING_LINKS_PERCENT: usize = 95;
 /// Below this share of our links in use, idle links may stay longer, as Java I2P's
 /// `haveCapacity(33)`; above it, they go sooner.
 const ROOMY_LINKS_PERCENT: usize = 33;
@@ -375,7 +378,9 @@ impl Core {
         if incoming >= self.max_links() * 3 / 4 && !self.make_room(true) {
             return false;
         }
-        if self.links.len() >= self.max_links() && !self.make_room(false) {
+        // As Java I2P's transports, nobody else may open the last of our links, however idle some
+        // are: they are for the next hops of what we carry.
+        if self.links.len() * 100 >= self.max_links() * INCOMING_LINKS_PERCENT {
             return false;
         }
         self.links.insert(router, Link::new(Opened::ByThem, now));

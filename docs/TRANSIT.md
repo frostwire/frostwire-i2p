@@ -39,6 +39,15 @@ Java I2P, in [issue #1](https://github.com/frostwire/frostwire-i2p/issues/1).
    as Java I2P) and how many transit tunnels it accepts. Raise `Config::transit_limit` (1000 by
    default) only if the machine has memory to spare.
 
+   Near the link limit the router behaves as Java I2P does, so that it stays under it rather
+   than at it:
+   - Idle links stay up to 11 minutes while a third of the limit or fewer are open; past that
+     the time shrinks to 2 minutes (`Status::link_idle`).
+   - A link that brought hardly anything but a build request we refused or dropped, or that we
+     opened only to store our router info, closes after 10 idle seconds.
+   - Other routers may not open the last 5% of the links: they are for the next hops of the
+     tunnels we carry.
+
 5. **Keep the clock right.** Handshakes fail when clocks differ by more than a minute. The router
    corrects itself from the routers it dials (`i2p::clock::SHARED.offset_ms()` says by how much),
    but a computer synchronized with NTP never needs it.

@@ -1068,3 +1068,28 @@ fn test_a_link_that_only_brought_a_build_we_refused_closes_after_10_seconds_as_j
     assert!(!lone.core.is_linked(&stranger.router), "a stranger's link stayed open near the limit");
     assert_eq!(open(&lone, &quiet), 8, "a link we opened closed within 2 minutes");
 }
+
+#[test]
+fn test_others_may_not_open_the_last_5_percent_of_our_links_as_java_i2p() {
+    // 64 KiB/s: 300 links. We open 80 of them, others the rest up to 95%.
+    let mut lone = Lone::of(120, 64);
+    for at in 0..80 {
+        if lone.core.want_link(lone.others[at], lone.now) {
+            lone.core.link_up(lone.others[at], lone.now);
+        }
+    }
+    while lone.core.counters().links < 285 {
+        let router = Hash(random());
+        assert!(lone.core.link_offered(router, lone.now), "refused below 95%");
+        lone.core.link_up(router, lone.now);
+    }
+    lone.core.take_actions();
+    // Java's transports turn away whoever dials past 95% of their limit, keeping the rest for
+    // the links we open, even when an idle one could make room.
+    lone.now += 60_000;
+    assert!(!lone.core.link_offered(Hash(random()), lone.now), "a stranger got one of the last 15 links");
+    let ours = lone.others[90];
+    assert!(lone.core.want_link(ours, lone.now));
+    lone.core.link_up(ours, lone.now);
+    assert!(lone.core.is_linked(&ours));
+}
