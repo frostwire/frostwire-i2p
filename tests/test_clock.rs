@@ -7,6 +7,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -111,6 +112,66 @@ fn test_a_wrong_clock_does_not_empty_the_netdb() {
         assert_eq!(netdb.pick(200, wrong, |info| info.caps() == "PR").len(), 100);
         assert_eq!(netdb.fresh_routers(now), 100);
     }
+}
+
+/// A NetDB file with these routers, and how to be rid of it.
+fn saved(name: &str, infos: impl IntoIterator<Item = RouterInfo>, now: u64) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("i2p-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut netdb = NetDb::new(router(0));
+    for info in infos {
+        assert!(netdb.add(info, now));
+    }
+    netdb.save(&dir.join("netdb.dat")).unwrap();
+    dir
+}
+
+#[test]
+fn test_a_wrong_clock_at_the_start_leaves_routers_to_ask_for_the_time() {
+    let (now, hour) = (u64::from(NOW) * 1000, 3_600_000);
+    let infos: Vec<_> = (0..20).map(|number| describe(&Keys::router(), number, "PR")).collect();
+    let dir = saved("early", infos.clone(), now);
+    let path = dir.join("netdb.dat");
+    // Hours behind, as with a wrong time zone; a year behind or ahead, as with an empty battery.
+    for wrong in [now - 7 * hour, now - 8760 * hour, now + 8760 * hour] {
+        let mut netdb = NetDb::new(router(0));
+        netdb.set_started(wrong);
+        assert_eq!(netdb.load(&path, wrong), 20);
+        assert_eq!(netdb.pick(30, wrong, |_| true).len(), 20);
+        // The same from a reseed file, which its signer vouches for.
+        assert_eq!(NetDb::new(router(0)).add_undated(infos.clone(), wrong), 20);
+        // Strangers are not believed as easily.
+        assert!(!netdb.add(describe(&Keys::router(), 21, "PR"), wrong));
+        netdb.save(&path).unwrap();
+        assert_eq!(NetDb::new(router(0)).load(&path, now), 20);
+    }
+    // Nor does a router that knows nobody overwrite what an earlier one knew.
+    NetDb::new(router(0)).save(&path).unwrap();
+    assert_eq!(NetDb::new(router(0)).load(&path, now), 20);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_router_info_from_the_future_gives_way_to_a_true_one() {
+    let now = u64::from(NOW) * 1000;
+    let (keys, options) = (Keys::router(), Mapping::of(&[("caps", "PR"), ("netId", "2")]));
+    let address = describe(&keys, 1, "PR").addresses().to_vec();
+    let dated = |at| RouterInfo::create(&keys, at, &address, &options).unwrap();
+    let mut netdb = NetDb::new(router(0));
+    assert_eq!(netdb.add_undated([dated(now + 7_200_000)], now), 1);
+    assert!(netdb.add(dated(now), now));
+    assert_eq!(netdb.get(&keys.public().hash()).unwrap().published(), now);
+}
+
+#[test]
+fn test_a_restart_after_hours_keeps_a_large_netdb() {
+    let now = u64::from(NOW) * 1000;
+    let infos = (0..1000).map(|number| describe(&Keys::router(), number, "PR"));
+    let (dir, later) = (saved("restart", infos, now), now + 10 * 3_600_000);
+    let mut netdb = NetDb::new(router(0));
+    netdb.set_started(later);
+    assert_eq!(netdb.load(&dir.join("netdb.dat"), later), 1000);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

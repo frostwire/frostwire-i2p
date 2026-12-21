@@ -271,10 +271,10 @@ impl NetDb {
             self.ban(hash, now.saturating_add(ban));
             return false;
         }
+        // One we hold from the future, by a clock that was wrong, gives way to one with a true date.
         let known = self.routers.get(&hash);
-        if info.published() > now.saturating_add(MAX_FUTURE)
-            || !self.current(&info, now)
-            || known.is_some_and(|known| known.published() >= info.published())
+        if !self.fresh(&info, now)
+            || known.is_some_and(|known| known.published() >= info.published() && self.fresh(known, now))
         {
             return false;
         }
@@ -290,6 +290,29 @@ impl NetDb {
         }
         self.routers.insert(hash, info);
         true
+    }
+
+    /// Keeps verified router infos from our own file or a signed reseed file, whatever their date:
+    /// if it is our clock that is wrong, these are the routers that can tell. Stale ones go if
+    /// enough others are current. Returns how many more routers we know now.
+    pub fn add_undated(&mut self, infos: impl IntoIterator<Item = RouterInfo>, now: u64) -> usize {
+        let before = self.routers.len();
+        for info in infos {
+            let hash = info.hash();
+            let usable = info.options().get("netId") == Some(NETWORK_ID) && !broken_address(&info);
+            if !usable || Some(hash) == self.us || self.banned(&hash, now) {
+                continue;
+            }
+            let better = match self.routers.get(&hash) {
+                Some(known) => info.published() > known.published(),
+                None => self.routers.len() < MAX_ROUTERS,
+            };
+            if better {
+                self.routers.insert(hash, info);
+            }
+        }
+        self.drop_stale(now);
+        self.routers.len().saturating_sub(before)
     }
 
     /// A router by hash.
@@ -450,8 +473,12 @@ impl NetDb {
     }
 
     /// Writes all routers into one file, each with its two-byte length, and what each router
-    /// did for us into a file beside it with the extension `profiles`.
+    /// did for us into a file beside it with the extension `profiles`. Without any router, a file
+    /// that is there stays as it is: what it holds is better than nothing.
     pub fn save(&self, path: &Path) -> Result<()> {
+        if self.routers.is_empty() && path.exists() {
+            return Ok(());
+        }
         let mut out = Vec::new();
         for info in self.routers.values() {
             if let Ok(len) = u16::try_from(info.as_bytes().len()) {
@@ -477,19 +504,19 @@ impl NetDb {
     pub fn load(&mut self, path: &Path, now: u64) -> usize {
         let data = std::fs::read(path).unwrap_or_default();
         let mut reader = crate::wire::Reader::new(&data);
-        let mut kept = 0;
+        let mut infos = Vec::new();
         while let Ok(raw) = reader.u16().and_then(|len| reader.bytes(usize::from(len))) {
-            if let Ok(info) = RouterInfo::parse(raw) {
-                kept += usize::from(self.add(info, now));
-            }
+            infos.extend(RouterInfo::parse(raw));
         }
+        let kept = self.add_undated(infos, now);
         let profiles = std::fs::read(path.with_extension(PROFILES)).unwrap_or_default();
         for record in profiles.as_chunks::<PROFILE_LEN>().0 {
             let field = |at: usize| -> [u8; 4] { record[at..at + 4].try_into().unwrap_or_default() };
             let profile = Profile {
                 accepted: u32::from_be_bytes(field(32)),
                 failures: u32::from_be_bytes(field(36)),
-                failed_at: u64::from_be_bytes(record[40..].try_into().unwrap_or_default()),
+                // A failure in the future would make it rest until then.
+                failed_at: u64::from_be_bytes(record[40..].try_into().unwrap_or_default()).min(now),
             };
             self.profiles.insert(Hash(record[..32].try_into().unwrap_or_default()), profile);
         }

@@ -945,6 +945,8 @@ impl Driver {
         });
         let mut netdb = NetDb::new(info.hash());
         netdb.set_ipv6(ipv6.is_some());
+        // Before loading: it is from then on that old router infos are kept for longer.
+        netdb.set_started(now_ms());
         netdb.load(&config.data_dir.join("netdb.dat"), now_ms());
         let mut core = Core::new(keys.clone(), info.clone(), netdb, now_ms());
         core.set_share(config.share);
@@ -1126,9 +1128,7 @@ impl Driver {
             Event::Info(from, raw) => self.core.info_received(from, &raw, now),
             Event::Accepted(link) => self.accept(*link, events),
             Event::Reseeded(Ok(infos)) => {
-                for info in infos {
-                    self.core.netdb.add(info, now);
-                }
+                self.core.netdb.add_undated(infos, now);
                 self.save();
             }
             Event::Reseeded(Err(error)) => {
