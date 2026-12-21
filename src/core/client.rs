@@ -17,6 +17,7 @@ use crate::data::{Destination, Hash, Keys, Lease, LeaseSet};
 use crate::error::{Error, Result};
 use crate::garlic::ratchet::{PeerKey, Sessions};
 use crate::garlic::{Clove, Target};
+use crate::handle::IN_USE;
 use crate::i2np::{Body, Entry, Message, Store, seconds};
 use crate::streaming::packet::{CLOSE, ECHO, Packet, RESET, SYN, TransientKey};
 use crate::streaming::stream::Stream;
@@ -311,7 +312,8 @@ impl Core {
     // ---- Opening and closing ----
 
     /// Opens a local destination. `ready` hears when others can reach it; `inbound` gets the
-    /// streams others open.
+    /// streams others open. One that is open already is refused: each would publish its own lease set
+    /// under the same name, and others would reach now one, now the other.
     pub fn open_client(
         &mut self,
         keys: Keys,
@@ -323,6 +325,14 @@ impl Core {
         self.now = now;
         let id = self.next_client;
         self.next_client += 1;
+        let hash = keys.public().hash();
+        let taken = |client: &Client| {
+            client.external.as_ref().map_or_else(|| client.keys.public().hash(), |(owner, _)| *owner) == hash
+        };
+        if self.clients.values().any(taken) {
+            drop(ready.send(Err(Error::Invalid(IN_USE)))); // The caller may have gone away.
+            return id;
+        }
         let client = Client {
             id,
             keys,

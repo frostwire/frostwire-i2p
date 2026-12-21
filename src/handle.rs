@@ -12,6 +12,9 @@ use crate::crypto::KeyPair;
 use crate::data::{Destination, Hash, Keys, Lease, LeaseSet};
 use crate::error::{Error, Result};
 
+/// What [`Error::Invalid`] says when a destination is opened that is open already.
+pub const IN_USE: &str = "destination in use";
+
 /// Something to do in the core.
 pub enum Command {
     /// Open a local destination.
@@ -222,6 +225,11 @@ impl Endpoint {
         let (tx, rx) = oneshot::channel();
         self.handle.call(Command::Payload(self.id, to, data, tx), rx).await?
     }
+    /// Closes the destination at once, although others may still hold this endpoint.
+    pub fn close(&self) {
+        self.handle.send_later(Command::Close(self.id));
+    }
+
     /// Waits for a stream that somebody else opens.
     pub async fn accept(&self) -> Result<StreamIo> {
         let stream = self.incoming.lock().await.recv().await.ok_or(Error::Stopped)?;
@@ -231,7 +239,7 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.handle.send_later(Command::Close(self.id));
+        self.close();
     }
 }
 

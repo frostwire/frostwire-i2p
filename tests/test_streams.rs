@@ -243,3 +243,14 @@ fn test_an_attempt_that_nobody_waits_for_ends() {
     drop(answer);
     assert!(net.run(2, |net| streams(net, 0) == 0));
 }
+
+/// Two sessions with one key would publish lease sets that contradict each other.
+#[test]
+fn test_a_destination_is_open_once_at_a_time() {
+    let mut net = Net::new(40, 1, 40);
+    let first = open(&mut net, 0);
+    let (_, second) = open_with(&mut net, 0, first.keys.clone());
+    assert!(second.is_err());
+    net.cores[0].1.close_client(first.client);
+    open_with(&mut net, 0, first.keys.clone()).1.unwrap();
+}

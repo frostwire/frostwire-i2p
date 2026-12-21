@@ -26,7 +26,7 @@ use tokio::sync::Semaphore;
 use crate::core::ClientSettings;
 use crate::data::{Destination, Hash, Keys};
 use crate::error::{Error, Result};
-use crate::handle::{Endpoint, Handle, StreamIo};
+use crate::handle::{Endpoint, Handle, IN_USE, StreamIo};
 pub use line::Line;
 
 /// The longest command we read. Private keys in base64 take about 900 bytes.
@@ -37,6 +37,9 @@ const MAX_CLIENTS: usize = 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a stream may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long to wait for a destination that is in use, and how often to look. A program that starts
+/// again may be back before we have noticed that it left.
+const IN_USE_PATIENCE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_millis(50));
 /// Our only signature type: Ed25519.
 const ED25519: &str = "7";
 /// Tunnels of a session that does not ask for a number.
@@ -120,7 +123,9 @@ struct Client {
 impl Drop for Client {
     fn drop(&mut self) {
         if let Some(id) = self.session.take() {
-            self.bridge.sessions.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            let session = self.bridge.sessions.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            // Whoever waits for a stream of it must not keep the destination in use.
+            session.inspect(|(endpoint, _)| endpoint.close());
         }
     }
 }
@@ -313,7 +318,7 @@ impl Client {
         let private = keys.to_base64();
         // A client that hangs up meanwhile gets its tunnels torn down.
         let opened = tokio::select! {
-            opened = self.bridge.handle.open(keys, settings) => opened,
+            opened = self.bridge.open(&keys, settings) => opened,
             _ = self.reader.fill_buf() => return Err(Error::Stopped),
         };
         match opened {
@@ -336,6 +341,7 @@ impl Client {
                 self.session = Some(id);
                 self.reply(&format!("SESSION STATUS RESULT=OK DESTINATION={private}")).await
             }
+            Err(Error::Invalid(IN_USE)) => self.reply(&refuse("DUPLICATED_DEST", IN_USE)).await,
             Err(error) => self.reply(&refuse("I2P_ERROR", &error.to_string())).await,
         }
     }
@@ -526,6 +532,19 @@ impl Bridge {
     }
     fn entry(&self, id: &str) -> Option<Session> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned()
+    }
+
+    /// Opens a destination, and waits a little if it is in use.
+    async fn open(&self, keys: &Keys, settings: ClientSettings) -> Result<Endpoint> {
+        let start = tokio::time::Instant::now();
+        loop {
+            match self.handle.open(keys.clone(), settings).await {
+                Err(Error::Invalid(IN_USE)) if start.elapsed() < IN_USE_PATIENCE.0 => {
+                    tokio::time::sleep(IN_USE_PATIENCE.1).await;
+                }
+                outcome => return outcome,
+            }
+        }
     }
 
     /// The destination behind a `.b32.i2p` name, an address book name, or itself in base64.

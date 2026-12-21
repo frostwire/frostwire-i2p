@@ -735,3 +735,21 @@ fn test_datagrams_that_cannot_be_sent_do_not_end_the_session() {
     }
     assert_eq!(client.ask("PING two"), "PONG two");
 }
+
+#[test]
+fn test_a_destination_is_refused_while_it_is_in_use_and_free_again_after() {
+    let bridge = Bridge::new("twice");
+    let private = Keys::destination().to_base64();
+    let create = |id: &str| format!("SESSION CREATE STYLE=STREAM ID={id} DESTINATION={private}");
+    let mut first = bridge.client();
+    assert!(first.ask(&create("a")).contains("RESULT=OK"));
+    // Somebody who waits for a stream does not keep the destination.
+    let mut accept = bridge.client();
+    assert_eq!(accept.ask("STREAM ACCEPT ID=a"), "STREAM STATUS RESULT=OK");
+    let mut second = bridge.client();
+    assert!(second.ask(&create("b")).contains("RESULT=DUPLICATED_DEST"));
+    // A program that starts again does not wait for us to notice that it left.
+    drop(first);
+    let mut again = bridge.client();
+    assert!(again.ask(&create("c")).contains("RESULT=OK"));
+}
