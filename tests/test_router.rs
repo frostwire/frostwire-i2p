@@ -881,6 +881,51 @@ fn test_reseeding_prefers_two_hosts_and_does_with_one() {
 }
 
 #[test]
+fn test_a_gateway_that_fails_once_is_asked_again() {
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let asked = Arc::new(Asked::default());
+    asked.failing.store(1, Ordering::Relaxed);
+    let ssdp = runtime.block_on(gateway("11.22.33.44", asked.clone()));
+    let (dir, _served) = surrounded("restarting", &runtime, &seen);
+    let config = Config::new(&dir).ipv6(false).reseed(false).ssdp(ssdp);
+    let router = Router::start_via(config.addresses(Duration::from_millis(400), || None), home).unwrap();
+    let status = wait(&router, |status| status.public_address.is_some());
+    assert!(status.last_error.unwrap().starts_with("UPnP: "), "it failed first");
+    // While it runs, too.
+    asked.failing.store(1, Ordering::Relaxed);
+    until(|| asked.failing.load(Ordering::Relaxed) == 0, "it asks no more");
+    let forwarded = || asked.calls.lock().unwrap().iter().filter(|call| call.starts_with("Add")).count();
+    let before = forwarded();
+    until(|| forwarded() > before, "it gives up");
+    wait(&router, |status| status.public_address.is_some());
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_a_public_address_that_changes_is_published_again() {
+    static LAST: AtomicUsize = AtomicUsize::new(1);
+    let find = || match LAST.load(Ordering::Relaxed) as u8 {
+        0 => None,
+        last => Some(IpAddr::V4(Ipv4Addr::new(11, 55, 5, last))),
+    };
+    let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    let (dir, _served) = surrounded("moving", &runtime, &seen);
+    // Nothing answers there: this network has no gateway.
+    let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let config = Config::new(&dir).ipv6(false).reseed(false).ssdp(nobody.local_addr().unwrap());
+    let router = Router::start_via(config.addresses(Duration::from_millis(100), find), home).unwrap();
+    let at = |status: &Status| status.public_address.map(|at| at.ip().to_string());
+    wait(&router, |status| at(status).as_deref() == Some("11.55.5.1"));
+    LAST.store(2, Ordering::Relaxed);
+    wait(&router, |status| at(status).as_deref() == Some("11.55.5.2"));
+    LAST.store(0, Ordering::Relaxed);
+    wait(&router, |status| status.public_address.is_none());
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn test_every_error_explains_itself() {
     use std::error::Error as _;
     let io = || std::io::Error::other("disk full");

@@ -151,6 +151,12 @@ pub struct Config {
     /// Where UPnP searches go; the SSDP multicast address unless a test says otherwise.
     #[doc(hidden)]
     pub ssdp: SocketAddr,
+    /// How often to look for our public address and ask the gateway again.
+    #[doc(hidden)]
+    pub mapping_renew: Duration,
+    /// Finds the IPv4 address of this computer that faces the internet.
+    #[doc(hidden)]
+    pub route_address: fn() -> Option<IpAddr>,
 }
 
 impl Config {
@@ -181,6 +187,8 @@ impl Config {
             ipv6_address: None,
             reseed_hosts: crate::reseed::HOSTS,
             ssdp: upnp::SSDP,
+            mapping_renew: MAPPING_RENEW,
+            route_address,
         }
     }
 
@@ -326,6 +334,14 @@ impl Config {
     #[must_use]
     pub const fn ssdp(mut self, at: SocketAddr) -> Self {
         self.ssdp = at;
+        self
+    }
+
+    /// Looks for our public address this often and in this way, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn addresses(mut self, every: Duration, find: fn() -> Option<IpAddr>) -> Self {
+        (self.mapping_renew, self.route_address) = (every, find);
         self
     }
 
@@ -1771,10 +1787,10 @@ impl Driver {
                 Some(tokio::spawn(listen(listener6, self.door.clone(), events.clone())).abort_handle());
         }
         if self.config.upnp {
-            let (ssdp, events) = (self.config.ssdp, events.clone());
+            let (config, events) = (self.config.clone(), events.clone());
             // UDP is forwarded only if it is on the same port, which is how routers publish it.
             let udp = self.udp.as_ref().is_some_and(|udp| udp.port == port);
-            self.reaching = Some(tokio::spawn(reach(port, udp, ssdp, events, self.mappings.clone())));
+            self.reaching = Some(tokio::spawn(reach(port, udp, config, events, self.mappings.clone())));
         }
     }
 
@@ -1935,49 +1951,73 @@ async fn receive(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> std::io::Resu
     }
 }
 
-/// Finds the address that others can dial to reach `port`, and tells the driver: our own if it is
-/// public, else the gateway's, whose port it keeps open for as long as the router runs. Each
-/// renewal asks the gateway's address again, which a provider may change.
-async fn reach(port: u16, udp: bool, ssdp: SocketAddr, events: mpsc::Sender<Event>, mappings: Arc<Mappings>) {
-    if let Some(ip) = route_address().filter(|ip| crate::data::is_public(*ip)) {
-        let _ = events.send(Event::Reachable(SocketAddr::new(ip, port), udp)).await;
-        return;
-    }
-    // No gateway that speaks UPnP: others reach us over links that we open.
-    let Some(gateway) = upnp::find_gateway(ssdp).await else { return };
-    let mut lease = MAPPING_LEASE;
+/// Keeps finding out where others can dial us: on a network interface, or at the gateway, which has
+/// to forward the port again and again. Addresses change, gateways restart, and laptops move, so
+/// this goes on as long as the router runs, sooner after an error.
+async fn reach(port: u16, udp: bool, config: Config, events: mpsc::Sender<Event>, mappings: Arc<Mappings>) {
+    let mut gateway = None;
+    let (mut lease, mut reachable, mut told) = (MAPPING_LEASE, false, None);
     loop {
-        let external = match upnp::external_address(&gateway).await {
-            Ok(ip) => ip,
-            Err(error) => {
-                let _ = events.send(Event::Unmapped(format!("UPnP: {error}"))).await;
-                return;
+        let own = (config.route_address)().filter(|ip| crate::data::is_public(*ip));
+        let found = if let Some(ip) = own {
+            Ok(Some((SocketAddr::new(ip, port), udp)))
+        } else {
+            if gateway.is_none() {
+                gateway = upnp::find_gateway(config.ssdp).await;
+            }
+            match &gateway {
+                Some(gateway) => map(gateway, port, udp, &mut lease, &mappings).await.map(Some),
+                // No gateway that speaks UPnP: others reach us over links that we open.
+                None if reachable => Err("no public address any more".to_owned()),
+                None => Ok(None),
             }
         };
-        // A gateway behind another one (a provider's NAT, say) has no public address to give.
-        if !crate::data::is_public(IpAddr::V4(external)) {
-            let _ = events.send(Event::Unmapped("UPnP: the gateway has no public address".into())).await;
-            return;
-        }
-        match mappings.forward(&gateway, Protocol::Tcp, port, lease).await {
-            Ok(()) => {
-                // SSU2 is a bonus: without the UDP port, NTCP2 still works.
-                let udp = udp && mappings.forward(&gateway, Protocol::Udp, port, lease).await.is_ok();
-                let at = SocketAddr::new(IpAddr::V4(external), port);
+        reachable = matches!(found, Ok(Some(_)));
+        let pause = match found {
+            Ok(Some((at, udp))) => {
+                told = None;
                 let _ = events.send(Event::Reachable(at, udp)).await;
+                config.mapping_renew
             }
-            Err(error) if lease != 0 && upnp::only_permanent(&error) => {
-                lease = 0;
-                continue;
-            }
+            Ok(None) => config.mapping_renew,
             Err(error) => {
-                let _ = events.send(Event::Unmapped(format!("UPnP: {error}"))).await;
-                return;
+                // It may be another gateway by now, or the same one at another address.
+                gateway = None;
+                if told.as_ref() != Some(&error) {
+                    let _ = events.send(Event::Unmapped(error.clone())).await;
+                    told = Some(error);
+                }
+                config.mapping_renew / 4
             }
-        }
-        // A mapping without end needs no renewal, but the address may still change.
-        tokio::time::sleep(MAPPING_RENEW).await;
+        };
+        tokio::time::sleep(pause).await;
     }
+}
+
+/// Asks the gateway to forward the port. Returns the address that leads here, and whether UDP does
+/// too. A gateway that forwards only without end gets a `lease` of 0 from then on.
+async fn map(
+    gateway: &upnp::Gateway,
+    port: u16,
+    udp: bool,
+    lease: &mut u32,
+    mappings: &Mappings,
+) -> std::result::Result<(SocketAddr, bool), String> {
+    let failed = |error: Error| format!("UPnP: {error}");
+    let external = IpAddr::V4(upnp::external_address(gateway).await.map_err(failed)?);
+    // A gateway behind another one (a provider's NAT, say) has no public address to give.
+    if !crate::data::is_public(external) {
+        return Err("UPnP: the gateway has no public address".to_owned());
+    }
+    let mut mapped = mappings.forward(gateway, Protocol::Tcp, port, *lease).await;
+    if *lease != 0 && mapped.as_ref().is_err_and(upnp::only_permanent) {
+        *lease = 0;
+        mapped = mappings.forward(gateway, Protocol::Tcp, port, *lease).await;
+    }
+    mapped.map_err(failed)?;
+    // SSU2 is a bonus: without the UDP port, NTCP2 still works.
+    let udp = udp && mappings.forward(gateway, Protocol::Udp, port, *lease).await.is_ok();
+    Ok((SocketAddr::new(external, port), udp))
 }
 
 /// The public IPv6 address of a router's SSU2, if it has one we can dial.

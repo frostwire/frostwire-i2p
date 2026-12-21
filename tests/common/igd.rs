@@ -4,6 +4,7 @@
 //! A home gateway on loopback that speaks UPnP, written from the specifications.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use i2p::upnp::element;
@@ -30,6 +31,8 @@ pub const DESCRIPTION: &str = r#"<?xml version="1.0"?>
 pub struct Asked {
     /// Each call: the action and the lease asked for.
     pub calls: Mutex<Vec<String>>,
+    /// How many more calls fail, as while a gateway restarts.
+    pub failing: AtomicUsize,
 }
 
 /// A gateway on loopback: answers searches at the returned address, and SOAP calls. It forwards
@@ -79,6 +82,12 @@ async fn serve(external: &'static str, asked: Arc<Asked>, refusing: bool) -> Soc
                 let text = String::from_utf8_lossy(&request).into_owned();
                 let (status, body) = if text.starts_with("GET") {
                     (200, DESCRIPTION.to_owned())
+                } else if asked
+                    .failing
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+                    .is_ok()
+                {
+                    (500, "<UPnPError><errorCode>501</errorCode></UPnPError>".to_owned())
                 } else if text.contains("#GetExternalIPAddress") {
                     (200, format!("<NewExternalIPAddress>{external}</NewExternalIPAddress>"))
                 } else if refusing && text.contains("#AddPortMapping") {
