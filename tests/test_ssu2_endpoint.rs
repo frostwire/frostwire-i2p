@@ -1318,3 +1318,50 @@ fn test_a_router_info_that_only_fits_a_block_zipped_still_reaches_charlie() {
     let net = peer_test(Node::with(public(1), &options, 0), |_, _, _| true);
     assert_eq!(net.nodes[0].tested(), vec![(Reachability::Reachable, Some(public(1)))]);
 }
+
+#[test]
+fn test_router_infos_of_linked_routers_are_not_forgotten() {
+    let mut net = Net::of(vec![
+        Node::with(public(1), &[], 0),
+        Node::helper(2),
+        Node::helper(3),
+        Node::with(public(4), &[], 0),
+    ]);
+    for i in [0, 2, 3] {
+        net.dial_between(i, 1);
+    }
+    net.run(1_000, |_| true);
+    // One router tells Bob about thousands of others.
+    let id = net.nodes[3].ups()[0];
+    let options = Mapping::of(&[("caps", "LR"), ("netId", "2"), ("router.version", "0.9.71")]);
+    for n in 0..5_000 {
+        let info = RouterInfo::create(&Keys::router(), NOW, &[], &options).unwrap();
+        let block = Block::RouterInfo { data: info.as_bytes().to_vec(), flood: false };
+        net.nodes[3].endpoint.send_control(id, block);
+        if n % 20 == 0 {
+            net.run(10, |_| true);
+        }
+    }
+    net.run(1_000, |_| true);
+    // He still knows Alice, whose signature he has to check, and Charlie, who offers to help.
+    assert!(net.nodes[0].endpoint.peer_test(public(1), net.now));
+    net.run(30_000, |_| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Reachable, Some(public(1)))]);
+}
+
+#[test]
+fn test_an_older_router_info_does_not_replace_a_newer_one() {
+    let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::helper(2), Node::helper(3)]);
+    net.dial_between(0, 1);
+    let id = net.dial_between(2, 1);
+    net.run(1_000, |_| true);
+    // Charlie tells Bob what he once published: that he helps nobody.
+    let old = Node::with(public(3), &[], 0).info;
+    let old = RouterInfo::create(&net.nodes[2].identity, NOW - 60_000, old.addresses(), old.options());
+    let block = Block::RouterInfo { data: old.unwrap().as_bytes().to_vec(), flood: false };
+    net.nodes[2].endpoint.send_control(id, block);
+    net.run(1_000, |_| true);
+    assert!(net.nodes[0].endpoint.peer_test(public(1), net.now));
+    net.run(30_000, |_| true);
+    assert_eq!(net.nodes[0].tested(), vec![(Reachability::Reachable, Some(public(1)))]);
+}

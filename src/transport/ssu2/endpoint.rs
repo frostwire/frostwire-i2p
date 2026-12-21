@@ -12,7 +12,7 @@
 //! single use.
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 
 use super::blocks::{self, Block};
@@ -42,8 +42,9 @@ const MAX_SESSIONS: usize = 1400;
 const MAX_ISSUED: usize = 4096;
 /// Tokens of others we keep.
 const MAX_KEPT: usize = 1024;
-/// Router infos we keep for peer tests and relays.
-const MAX_INFOS: usize = 512;
+/// Router infos we keep for peer tests and relays: one for each session, and as many again as those
+/// routers may tell us about at once.
+const MAX_INFOS: usize = MAX_SESSIONS + 512;
 /// The largest router info block we send; a larger router info goes as a DatabaseStore message,
 /// which can be cut into fragments.
 const MAX_INFO_BLOCK: usize = 1_000;
@@ -261,17 +262,21 @@ impl Endpoint {
         }
     }
 
-    /// Keeps a router info for peer tests and relays.
+    /// Keeps a router info for peer tests and relays, unless we have a newer one. To make room, one
+    /// of a router we have no session with goes: any router may send us as many as it likes.
     fn learn(&mut self, info: RouterInfo) {
-        if info.hash() == self.us {
+        let router = info.hash();
+        let known = self.infos.get(&router);
+        if router == self.us || known.is_some_and(|known| known.published() > info.published()) {
             return;
         }
-        if self.infos.len() >= MAX_INFOS
-            && let Some(old) = self.infos.keys().next().copied()
-        {
-            self.infos.remove(&old);
+        if known.is_none() && self.infos.len() >= MAX_INFOS {
+            let linked: HashSet<Hash> = self.open.values().map(|open| open.router).collect();
+            if let Some(old) = self.infos.keys().find(|router| !linked.contains(router)).copied() {
+                self.infos.remove(&old);
+            }
         }
-        self.infos.insert(info.hash(), info);
+        self.infos.insert(router, info);
     }
 
     /// Sends a router info over a session: as a block if it is small, else as a DatabaseStore
