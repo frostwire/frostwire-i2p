@@ -858,3 +858,40 @@ fn test_an_acknowledgement_of_packets_never_sent_is_ignored() {
     // Believed, it would mean that Bob's packet was lost long ago, and send it again.
     assert!(link.bob.poll(link.now).is_empty());
 }
+
+/// The packets of Alice's flight that follows two others: one in which those in `lost` went
+/// missing, and one that arrived whole.
+fn flight_after_losing(lost: &[usize]) -> usize {
+    let mut link = Link::new();
+    link.run(500, |_| 1);
+    for n in 0..60 {
+        link.alice.send(&data(1_300, n), link.now);
+    }
+    let mut sizes = Vec::new();
+    for lost in [&[], lost, &[], &[]] {
+        let flight = link.alice.poll(link.now);
+        sizes.push(flight.len());
+        link.now += 20;
+        for (n, (_, mut packet)) in flight.into_iter().enumerate() {
+            if lost.contains(&n) {
+                continue;
+            }
+            // Bob acknowledges each packet at once.
+            connection_id(&mut packet, &link.intros.1).unwrap();
+            link.bob.receive(&mut packet, alice_at(), link.now).unwrap();
+            link.bob.confirmed(link.now);
+            for (_, mut packet) in link.bob.poll(link.now) {
+                connection_id(&mut packet, &link.intros.0).unwrap();
+                link.alice.receive(&mut packet, bob_at(), link.now).unwrap();
+            }
+        }
+    }
+    sizes[3]
+}
+
+#[test]
+fn test_two_losses_in_one_flight_halve_the_window_once() {
+    // That the second last packet of a flight is lost shows only once the next flight arrives.
+    let (one, two) = (flight_after_losing(&[0]), flight_after_losing(&[0, 16]));
+    assert!(two * 4 > one * 3, "{one} packets after one loss, {two} after two");
+}

@@ -179,7 +179,7 @@ pub struct Session {
     in_flight: usize,
     /// Congestion window, and slow start threshold.
     window: (usize, usize),
-    /// Packets numbered at or below this are part of the loss we already reacted to.
+    /// Packets numbered at or below this are part of the last loss we reacted to.
     recovery: Option<u32>,
     /// Smoothed round trip, its variation, and the retransmission timeout, in ms.
     rtt: (Option<u64>, u64, u64),
@@ -674,7 +674,6 @@ impl Session {
         if self.recovery.is_some_and(|recovery| number <= recovery) {
             return;
         }
-        self.recovery = None;
         let (window, threshold) = self.window;
         let more = if window < threshold {
             size
@@ -699,12 +698,12 @@ impl Session {
 
     /// Packets declared lost: their fragments and controls go out again in new packets.
     fn lose(&mut self, numbers: &[u32]) {
-        let mut any = false;
+        let mut last = None;
         for number in numbers {
             let Some(sent) = self.flying.remove(number) else { continue };
             if sent.eliciting {
                 self.in_flight = self.in_flight.saturating_sub(sent.size);
-                any = true;
+                last = last.max(Some(*number));
             }
             for (id, index) in sent.fragments {
                 if let Some(fragment) = self
@@ -720,8 +719,9 @@ impl Session {
                 self.controls.push_front(block);
             }
         }
-        // React once per round trip: packets sent before the first loss belong to it.
-        if any && self.recovery.is_none() {
+        // React once per round trip: packets sent before we reacted belong to the same loss, even if
+        // theirs shows only after later ones were acknowledged.
+        if last > self.recovery {
             let half = (self.window.0 / 2).max(MIN_WINDOW);
             self.window = (half, half);
             self.recovery = Some(self.next.saturating_sub(1));
