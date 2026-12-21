@@ -266,7 +266,7 @@ impl Core {
     /// Opens links to routers that may become last hops of inbound tunnels: nobody can open one to
     /// us, so the last hop must be a router we already talk to.
     fn open_first_links(&mut self) {
-        let ours = || self.links.values().filter(|link| link.chosen);
+        let ours = || self.links.values().filter(|link| link.chosen());
         let up = ours().filter(|link| link.up).count();
         let opening = ours().count() - up;
         for _ in opening..MAX_OPENING.min(WANTED_LINKS.saturating_sub(up)) {
@@ -281,7 +281,7 @@ impl Core {
     /// Chooses routers for a tunnel; from the gateway on.
     fn choose_hops(&self, inbound: bool, length: usize, exploratory: bool) -> Option<Vec<Hash>> {
         // Not those that dialed us: whoever wants to be next to us could simply knock.
-        let ours = self.links.iter().filter(|(_, link)| link.up && link.chosen);
+        let ours = self.links.iter().filter(|(_, link)| link.up && link.chosen());
         let linked: Vec<Hash> = ours.map(|(router, _)| *router).collect();
         let mut skip = HashSet::from([self.us()]);
         // As Java I2P: no two hops from one /16, on one port or of one family.

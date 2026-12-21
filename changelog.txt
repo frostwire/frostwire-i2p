@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - A link that brought hardly anything but a build request the router refused or dropped, or
+    that asked it to be a tunnel's gateway, or that it opened only to store its router info at a
+    floodfill, closes after 10 idle seconds, as Java I2P's `mayDisconnect()`. A link another
+    router opened goes that early only while over a third of the router's links are in use.
+
   - Idle links stay open up to 11 minutes while a third of the links the router may have or
     fewer are open, and the time shrinks to 2 minutes as more open, as Java I2P's NTCP does. It
     was a fixed 4 minutes: links closed too soon when there was room, and too late near the

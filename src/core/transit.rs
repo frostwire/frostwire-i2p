@@ -477,27 +477,37 @@ impl Core {
         }
     }
 
-    /// A build message that is no answer to one of ours: somebody asks us to be a hop.
-    pub(super) fn build_requested(&mut self, mut records: Vec<ShortRecord>) {
+    /// A build message that is no answer to one of ours: somebody asks us to be a hop. Unless we
+    /// joined in the middle or at the end, the link it came over may go soon, as Java I2P's
+    /// `BuildHandler` advises its transports.
+    pub(super) fn build_requested(&mut self, records: Vec<ShortRecord>) {
+        let joined = self.consider_build(records);
+        if let Some(from) = self.sender.filter(|_| !joined) {
+            self.may_disconnect(from);
+        }
+    }
+
+    /// Answers a build request; true if we joined the tunnel as a hop other than its gateway.
+    fn consider_build(&mut self, mut records: Vec<ShortRecord>) -> bool {
         let now = self.now;
         // Records for others cost nothing, and do not count against those for us.
         let us = self.us();
         if !records.iter().any(|record| record[..16] == us.0[..16]) {
-            return;
+            return false;
         }
         if !self.transit.may_read_request(self.sender, now) || self.transit.seen.len() >= MAX_SEEN {
-            return;
+            return false;
         }
-        let Some(keys) = self.keys.crypto() else { return };
-        let Ok(request) = open_request(&us, keys, &records) else { return };
+        let Some(keys) = self.keys.crypto() else { return false };
+        let Ok(request) = open_request(&us, keys, &records) else { return false };
         // A replay gets no answer at all: the first one has had it.
         if self.transit.seen.insert(request.ephemeral, now + SEEN_FOR).is_some() {
-            return;
+            return false;
         }
         // Somebody who names us as the next hop wants us to talk to ourselves.
         if request.next_router == us {
             self.transit.stats.refused += 1;
-            return;
+            return false;
         }
         // Loops that Java I2P drops without an answer: a hop in the middle or at the end of a tunnel
         // must have a previous hop other than us, and one in the middle a next hop other than the
@@ -508,7 +518,7 @@ impl Core {
             || (!gateway && !endpoint && previous == Some(request.next_router))
         {
             self.transit.stats.refused += 1;
-            return;
+            return false;
         }
         self.transit.refill(now);
         let mut accepted = self.may_join(&request);
@@ -522,7 +532,7 @@ impl Core {
                     Throttle::Refuse => accepted = false,
                     Throttle::Drop => {
                         self.transit.stats.refused += 1;
-                        return;
+                        return false;
                     }
                 }
             }
@@ -563,6 +573,7 @@ impl Core {
             self.transit.stats.refused += 1;
         }
         self.pass_build_on(&request, records, accepted);
+        accepted && !gateway
     }
 
     /// Whether we join the tunnel a request asks for.
@@ -589,7 +600,7 @@ impl Core {
             return true;
         }
         // Two fifths of our links may be ones we opened because tunnels of others lead there.
-        let for_others = self.links.values().filter(|link| !link.chosen && !link.incoming).count();
+        let for_others = self.links.values().filter(|link| link.opened == super::Opened::ForOthers).count();
         for_others < self.max_links() * 2 / 5 && self.links.len() + LINKS_KEPT_FREE < self.max_links()
     }
 

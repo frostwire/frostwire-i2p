@@ -51,6 +51,13 @@ const EVICTABLE_AFTER: u64 = 30_000;
 const MAX_LINK_IDLE: u64 = 11 * 60_000;
 /// The shortest, however many links are in use: Java I2P's NTCP `MIN_EXPIRE_IDLE_TIME`.
 const MIN_LINK_IDLE: u64 = 2 * 60_000;
+/// How long a link may idle once [`Core::may_disconnect`] marked it, in milliseconds: Java
+/// I2P's `MAY_DISCON_TIMEOUT`.
+const MAY_DISCONNECT_IDLE: u64 = 10_000;
+/// A link that brought more messages than this is no stranger to [`Core::may_disconnect`].
+const MAY_DISCONNECT_RECEIVED: u32 = 2;
+/// Nor one that we sent more than this over, as Java I2P's NTCP.
+const MAY_DISCONNECT_SENT: u32 = 1;
 /// Below this share of our links in use, idle links may stay longer, as Java I2P's
 /// `haveCapacity(33)`; above it, they go sooner.
 const ROOMY_LINKS_PERCENT: usize = 33;
@@ -110,20 +117,65 @@ enum Via {
     Tunnel(Option<ClientId>),
 }
 
+/// Who opened a link, and for whom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// The other router dialed.
+    ByThem,
+    /// We chose the router ourselves.
+    ByUs,
+    /// We dialed because others' tunnels or traffic needed it.
+    ForOthers,
+}
+
 /// A link to another router.
 struct Link {
-    /// Whether the other router dialed.
-    incoming: bool,
-    /// Whether we chose the router ourselves. Links that others dialed, or that their tunnels
-    /// made us open, never carry the last hop of our inbound tunnels: whoever wants to sit next to
-    /// us could simply knock, or ask us to be a hop.
-    chosen: bool,
+    /// Who opened it. Links that others dialed, or that their tunnels made us open, never carry
+    /// the last hop of our inbound tunnels: whoever wants to sit next to us could simply knock, or
+    /// ask us to be a hop.
+    opened: Opened,
     /// Whether the handshake is done.
     up: bool,
     /// When it last carried something, in milliseconds.
     used: u64,
+    /// Messages it brought.
+    received: u32,
+    /// Messages we sent over it.
+    sent: u32,
+    /// Whether it may close after [`MAY_DISCONNECT_IDLE`]; see [`Core::may_disconnect`].
+    may_disconnect: bool,
     /// Messages for when it opens.
     waiting: VecDeque<(Message, Traffic)>,
+}
+
+impl Link {
+    /// A link that is not up yet.
+    fn new(opened: Opened, now: u64) -> Self {
+        Self {
+            opened,
+            up: false,
+            used: now,
+            received: 0,
+            sent: 0,
+            may_disconnect: false,
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// Whether the other router dialed.
+    fn incoming(&self) -> bool {
+        self.opened == Opened::ByThem
+    }
+
+    /// Whether we chose the router ourselves.
+    fn chosen(&self) -> bool {
+        self.opened == Opened::ByUs
+    }
+
+    /// Whether it carried so little that [`Core::may_disconnect`] applies.
+    fn stranger(&self) -> bool {
+        self.received <= MAY_DISCONNECT_RECEIVED && self.sent <= MAY_DISCONNECT_SENT
+    }
 }
 
 /// Counters for the status.
@@ -319,15 +371,14 @@ impl Core {
             return false;
         }
         // Others may open three quarters of our links, so that strangers cannot use them all up.
-        let incoming = self.links.values().filter(|link| link.incoming).count();
+        let incoming = self.links.values().filter(|link| link.incoming()).count();
         if incoming >= self.max_links() * 3 / 4 && !self.make_room(true) {
             return false;
         }
         if self.links.len() >= self.max_links() && !self.make_room(false) {
             return false;
         }
-        let link = Link { incoming: true, chosen: false, up: false, used: now, waiting: VecDeque::new() };
-        self.links.insert(router, link);
+        self.links.insert(router, Link::new(Opened::ByThem, now));
         true
     }
 
@@ -377,8 +428,7 @@ impl Core {
             return false;
         }
         self.actions.push(Action::Dial(info));
-        let link = Link { incoming: false, chosen, up: false, used: self.now, waiting: VecDeque::new() };
-        self.links.insert(router, link);
+        self.links.insert(router, Link::new(if chosen { Opened::ByUs } else { Opened::ForOthers }, self.now));
         true
     }
 
@@ -395,6 +445,7 @@ impl Core {
         let now = self.now;
         let Some(link) = self.links.get_mut(&router) else { return false };
         link.used = now;
+        link.sent = link.sent.saturating_add(1);
         if link.up {
             self.actions.push(Action::Send(router, message, traffic));
         } else if link.waiting.len() < MAX_WAITING {
@@ -440,7 +491,7 @@ impl Core {
     fn make_room(&mut self, incoming: bool) -> bool {
         let (needed, now) = (self.needed_links(), self.now);
         let idlest = (self.links.iter())
-            .filter(|(router, link)| link.up && (link.incoming || !incoming) && !needed.contains(router))
+            .filter(|(router, link)| link.up && (link.incoming() || !incoming) && !needed.contains(router))
             .filter(|(_, link)| now.saturating_sub(link.used) >= EVICTABLE_AFTER)
             .min_by_key(|(_, link)| link.used)
             .map(|(router, _)| *router);
@@ -455,21 +506,40 @@ impl Core {
     /// [`MAX_LINK_IDLE`] while at most [`ROOMY_LINKS_PERCENT`] of our links are in use, else three
     /// less down to [`MIN_LINK_IDLE`]. `elapsed` is the time since the last call.
     fn adapt_link_idle(&mut self, elapsed: u64) {
-        self.link_idle = if self.links.len() * 100 < self.max_links() * ROOMY_LINKS_PERCENT {
+        self.link_idle = if self.roomy() {
             (self.link_idle + elapsed / 2).min(MAX_LINK_IDLE)
         } else {
             self.link_idle.saturating_sub(elapsed * 3 / 2).max(MIN_LINK_IDLE)
         };
     }
 
-    /// Closes links that no tunnel needs and that carried nothing for [`Self::link_idle`].
+    /// Lets the link to a router close after [`MAY_DISCONNECT_IDLE`] if it carried hardly anything,
+    /// as Java I2P's `mayDisconnect()`: called when a build request that came over it was refused
+    /// or dropped, when we became the gateway of a tunnel it asked for, and when a floodfill
+    /// confirmed our router info. A link that the other router opened goes early only while over a
+    /// third of our links are in use.
+    pub(super) fn may_disconnect(&mut self, router: Hash) {
+        if let Some(link) = self.links.get_mut(&router).filter(|link| link.up && link.stranger()) {
+            link.may_disconnect = true;
+        }
+    }
+
+    /// Whether at most [`ROOMY_LINKS_PERCENT`] of our links are in use.
+    fn roomy(&self) -> bool {
+        self.links.len() * 100 < self.max_links() * ROOMY_LINKS_PERCENT
+    }
+
+    /// Closes links that no tunnel needs and that carried nothing for [`Self::link_idle`], or for
+    /// [`MAY_DISCONNECT_IDLE`] if [`Self::may_disconnect`] marked them.
     fn close_idle_links(&mut self) {
-        let needed = self.needed_links();
+        let (needed, roomy) = (self.needed_links(), self.roomy());
         let idle: Vec<_> = self
             .links
             .iter()
             .filter(|(router, link)| {
-                link.up && !needed.contains(router) && self.now.saturating_sub(link.used) > self.link_idle
+                let early = link.may_disconnect && link.stranger() && (!roomy || !link.incoming());
+                let allowed = if early { MAY_DISCONNECT_IDLE } else { self.link_idle };
+                link.up && !needed.contains(router) && self.now.saturating_sub(link.used) > allowed
             })
             .map(|(router, _)| *router)
             .collect();
@@ -486,6 +556,7 @@ impl Core {
         self.now = now;
         if let Some(link) = self.links.get_mut(&from) {
             link.used = now;
+            link.received = link.received.saturating_add(1);
         }
         self.sender = Some(from);
         match message.body {
@@ -595,6 +666,8 @@ impl Core {
     /// A floodfill confirmed our router info. False if the token is not one of ours.
     fn info_stored(&mut self, token: u32) -> bool {
         let Some((floodfill, _)) = self.publication.pending.remove(&token) else { return false };
+        // As Java I2P's StoreJob: a link opened only to store our router info need not stay.
+        self.may_disconnect(floodfill);
         self.publication.confirmed += 1;
         self.publication.confirmed_total += 1;
         self.netdb.succeeded(&floodfill);
