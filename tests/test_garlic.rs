@@ -418,3 +418,47 @@ fn test_a_peer_with_nothing_to_say_keeps_its_session() {
     assert!((5..25).contains(&acknowledged), "{acknowledged}");
     assert!(pair.alice.established(&bob));
 }
+
+/// Regression: whoever had made 2048 keys and a handshake with each kept everybody else out for ten
+/// minutes.
+#[test]
+fn test_strangers_do_not_keep_newcomers_out() {
+    let mut pair = Pair::new();
+    pair.ask("hello");
+    pair.answer("hi");
+    pair.ask("the first of all, but in a session");
+    let stranger = |bob: &mut Sessions, now| {
+        let mut mallory = Sessions::new(KeyPair::generate());
+        let sealed = mallory.encrypt(&{ *bob.public() }, &says("me"), now).unwrap();
+        bob.decrypt(&sealed, now)
+    };
+    for at in 0..2_100 {
+        assert!(stranger(&mut pair.bob, NOW + at).is_ok(), "number {at}");
+    }
+    assert_eq!(pair.bob.len(), 2048);
+    assert!(pair.bob.established(pair.alice.public()));
+    pair.ask("still there");
+}
+
+/// Regression: forgetting a peer looked at every tag of all of them. When a thousand fell silent
+/// together, the router stood still for half a second.
+#[test]
+fn test_forgetting_many_peers_is_cheap() {
+    let mut bob = Sessions::new(KeyPair::generate());
+    let key = *bob.public();
+    let start = std::time::Instant::now();
+    for _ in 0..800 {
+        let mut peer = Sessions::new(KeyPair::generate());
+        let name = *peer.public();
+        bob.decrypt(&peer.encrypt(&key, &[], NOW).unwrap(), NOW).unwrap();
+        peer.decrypt(&bob.encrypt(&name, &[], NOW).unwrap(), NOW).unwrap();
+        bob.decrypt(&peer.encrypt(&key, &[], NOW).unwrap(), NOW).unwrap();
+    }
+    let made = start.elapsed();
+    let start = std::time::Instant::now();
+    bob.expire(NOW + 700_000);
+    let forgot = start.elapsed();
+    assert!(bob.is_empty());
+    // Compared with the handshakes, so that a slow computer does not matter.
+    assert!(forgot * 6 < made, "{forgot:?} to forget what took {made:?} to make");
+}

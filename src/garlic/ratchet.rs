@@ -30,6 +30,9 @@ const RATCHET_AFTER: u32 = 16_384;
 const MAX_MESSAGES: u32 = 65_535;
 /// The most peers with sessions.
 const MAX_PEERS: usize = 2048;
+/// How long a peer has to be silent before a stranger may take the place of its session, in
+/// milliseconds.
+const REPLACEABLE: u64 = 60_000;
 /// The most unanswered handshakes kept per peer, in each role.
 const MAX_PENDING: usize = 8;
 /// Of these, how many of the first ones are kept when there are more. Most peers take the first
@@ -134,6 +137,8 @@ enum SetKind {
 
 /// A tag set we receive under.
 struct Listening {
+    /// Who sends under it.
+    peer: PeerKey,
     /// The ratchets.
     tags: TagSet,
     /// What arrives under it.
@@ -644,7 +649,8 @@ impl Sessions {
             return Ok(Received { peer: None, payload });
         }
         if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&theirs) {
-            return Err(Error::Invalid("too many sessions"));
+            let place = self.place_for_a_stranger(now).ok_or(Error::Invalid("too many sessions"))?;
+            self.forget(&place);
         }
         let replies = reply_tags(&noise);
         let peer = self.peers.entry(theirs).or_default();
@@ -660,6 +666,16 @@ impl Sessions {
             }
         }
         Ok(Received { peer: Some(theirs), payload })
+    }
+
+    /// Which peer to forget for a new one that asks: the least used without a session, as anybody can
+    /// fill the table with those, or else the least used of all if it has been silent for long.
+    fn place_for_a_stranger(&self, now: u64) -> Option<PeerKey> {
+        let active = |peer: &Peer| peer.used.max(peer.heard);
+        let least = self.peers.iter().min_by_key(|(_, peer)| (peer.sending.is_some(), active(peer)));
+        least
+            .filter(|(_, peer)| peer.sending.is_none() || now.saturating_sub(active(peer)) >= REPLACEABLE)
+            .map(|(key, _)| *key)
     }
 
     /// Notes a New Session message by its ephemeral key.
@@ -701,14 +717,15 @@ impl Sessions {
         while let Some((_, key)) = self.seen_at.pop_front_if(|(since, _)| old(*since, replay_window)) {
             self.seen.remove(&key);
         }
-        let idle: Vec<_> = self
+        let idle: HashSet<PeerKey> = self
             .peers
             .iter()
             .filter(|(_, peer)| old(peer.used.max(peer.heard), IDLE_LIFETIME))
             .map(|(key, _)| *key)
             .collect();
-        for key in idle {
-            self.forget(&key);
+        if !idle.is_empty() {
+            self.peers.retain(|key, _| !idle.contains(key));
+            self.drop_sets(|set| idle.contains(&set.peer));
         }
         let mut dropped = Vec::new();
         let mut unanswered = Vec::new();
@@ -740,11 +757,7 @@ impl Sessions {
     /// Drops all state about a peer.
     pub fn forget(&mut self, key: &PeerKey) {
         self.peers.remove(key);
-        let sets: Vec<u64> =
-            self.tags.values().filter(|entry| entry.peer == *key).map(|entry| entry.set).collect();
-        for set in sets {
-            self.drop_set(Some(set));
-        }
+        self.drop_sets(|set| set.peer == *key);
     }
 
     /// Makes `set` the one we receive in, with a fresh Diffie-Hellman ratchet.
@@ -769,7 +782,8 @@ impl Sessions {
 
     /// Starts listening under a new set that already has its serial number.
     fn listen_as(&mut self, serial: u64, peer: &PeerKey, tags: TagSet, kind: SetKind) {
-        self.sets.insert(serial, Listening { tags, kind, waiting: VecDeque::new(), until: None });
+        self.sets
+            .insert(serial, Listening { peer: *peer, tags, kind, waiting: VecDeque::new(), until: None });
         self.extend(serial, peer);
     }
 
