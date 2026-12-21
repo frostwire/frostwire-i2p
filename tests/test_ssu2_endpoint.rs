@@ -1144,3 +1144,56 @@ fn test_strangers_cannot_use_up_the_tokens() {
     net.run(5_000, |_| true);
     assert_eq!(net.nodes[0].ups(), vec![id]);
 }
+
+/// Datagrams a node wants to send; everything else it reports is kept.
+fn sends(node: &mut Node, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
+    let mut datagrams = Vec::new();
+    for output in node.endpoint.poll(now) {
+        match output {
+            Output::Send(to, datagram) => datagrams.push((to, datagram)),
+            other => node.got.push(other),
+        }
+    }
+    datagrams
+}
+
+/// Alice dials Bob over a wire that takes `delay` ms each way, for 16 s. `before` runs before each
+/// datagram reaches Bob. Returns whether her session came up.
+fn dial_over(delay: u64, mut before: impl FnMut(&mut Node, u64)) -> bool {
+    let (mut alice, mut bob) = (Node::new(1), Node::new(2));
+    alice.endpoint.dial(&bob.info, bob.at, NOW);
+    let mut wire: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+    for now in (NOW..NOW + 16_000).step_by(10) {
+        wire.extend(sends(&mut alice, now).into_iter().map(|(_, it)| (now + delay, true, it)));
+        wire.extend(sends(&mut bob, now).into_iter().map(|(_, it)| (now + delay, false, it)));
+        let (due, later) = wire.into_iter().partition(|(at, ..)| *at <= now);
+        wire = later;
+        let due: Vec<(u64, bool, Vec<u8>)> = due;
+        for (_, to_bob, datagram) in due {
+            if to_bob {
+                before(&mut bob, now);
+                bob.endpoint.receive(alice.at, &datagram, now);
+            } else {
+                alice.endpoint.receive(bob.at, &datagram, now);
+            }
+        }
+    }
+    alice.ups().len() == 1 && bob.accepted().len() == 1
+}
+
+#[test]
+fn test_a_spoofed_token_request_does_not_spoil_the_token_of_a_handshake() {
+    let alice = at(1);
+    assert!(dial_over(20, |bob, now| {
+        let (request, ..) = Initiator::token_request(&peer(bob), secs(now)).unwrap();
+        bob.endpoint.receive(alice, &request, now);
+    }));
+}
+
+#[test]
+fn test_a_dial_over_a_path_slower_than_the_first_retransmission_succeeds() {
+    // The Token Request goes out twice before the first Retry is back, so two Retries come.
+    for round_trip in [1_200, 1_300, 1_800] {
+        assert!(dial_over(round_trip / 2, |_, _| {}), "round trip {round_trip}");
+    }
+}

@@ -129,8 +129,10 @@ struct Dialing {
     at: SocketAddr,
     /// The largest packet it takes.
     max_packet: usize,
-    /// Its connection ID, from the Token Request; the token, once we have one.
+    /// Its connection ID, from the Token Request.
     theirs_id: u64,
+    /// The token of our Session Request, 0 before it.
+    token: u64,
     /// The handshake, once Session Request went out.
     initiator: Option<Initiator>,
     /// The packet to send again: Token Request or Session Request.
@@ -411,6 +413,7 @@ impl Endpoint {
             at,
             max_packet,
             theirs_id,
+            token: token.unwrap_or(0),
             initiator,
             packet,
             again: (now.saturating_add(HANDSHAKE.0), HANDSHAKE.0.saturating_mul(2)),
@@ -440,10 +443,17 @@ impl Endpoint {
         }
     }
 
-    /// Gives a token to an address.
+    /// Gives a token to an address, good for `lasts` seconds: the one it has, if that is still good.
+    /// Another one would spoil a handshake under way whenever a Token Request comes twice, or a
+    /// stranger sends one from a spoofed address.
     fn issue_token(&mut self, at: SocketAddr, lasts: u32, now: u64) -> (u64, u32) {
+        let time = seconds(now);
+        let expires = time.saturating_add(lasts);
+        if let Some(issued) = self.issued.get_mut(&at).filter(|issued| issued.expires > time) {
+            issued.expires = issued.expires.max(expires);
+            return (issued.token, issued.expires);
+        }
         let token = u64::from_be_bytes(random()).max(1);
-        let expires = seconds(now).saturating_add(lasts);
         self.issue(at, token, expires);
         (token, expires)
     }
@@ -825,6 +835,11 @@ impl Endpoint {
         if header.destination != ours || header.source != dialing.theirs_id {
             return;
         }
+        if header.token != 0 && header.token == dialing.token {
+            // The same Retry again, as our Token Request went out twice. The handshake it started
+            // goes on: a new one would not understand the Session Created that is on its way.
+            return;
+        }
         let refused = blocks.iter().any(|block| matches!(block, Block::Termination { .. }));
         if let Some(at) = blocks.iter().find_map(|block| match block {
             Block::Address(at) => Some(*at),
@@ -853,6 +868,7 @@ impl Endpoint {
         };
         dialing.packet.clone_from(&initiator.request);
         dialing.initiator = Some(initiator);
+        dialing.token = header.token;
         dialing.again = (now.saturating_add(HANDSHAKE.0), HANDSHAKE.0.saturating_mul(2));
         self.out.push_back(Output::Send(dialing.at, dialing.packet.clone()));
         self.dialing.insert(ours, dialing);
