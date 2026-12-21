@@ -1,4 +1,4 @@
-0.1.7 unreleased
+0.1.7 2026-12-21
 
   - What reaches the router is judged by the way it came. Messages out of a destination's own
     tunnels no longer change what the router knows or answers elsewhere, a one-time answer counts
@@ -6,10 +6,10 @@
     build count only from its last hop. Before, a peer or floodfill could find out which router a
     destination lives on.
 
-  - Each destination has its own lease sets and searches, and its own list of floodfills that
-    answers to its lookups named, so that nobody can link two destinations of one router, or a
-    destination and its router, by what they look up or whom they ask. A peer can hand a
-    destination only its own lease set.
+  - Each destination has its own lease sets and searches, and each search its own list of
+    floodfills that answers to it named. So nobody can link two destinations of one router, or a
+    destination and its router, by what they look up, or see whom a destination looks for by
+    planting a floodfill. A peer can hand a destination only its own lease set.
 
   - Asked directly, the router hands out only its own router info, and no longer tells which other
     routers it knows. An answer no longer makes a router eligible as the hop next to us, and the
@@ -39,11 +39,17 @@
   - Peer tests count only what comes from where Charlie's router info says he is, with a current
     date, so one dishonest router can no longer decide whether others seem able to reach us.
 
+  - Long transfers over lossy tunnels no longer stand still and break. A session listened for 256
+    tags ahead and counted those of lost messages, so after 256 losses it could read nothing more.
+    The window now moves on with the last message that came, as in Java I2P.
+
   - Pages and downloads are no longer cut short when the other side stays silent for a minute, and
     a cancelled download now stops at the source.
 
   - The router starts, and goes on, with a wrong clock: it keeps the routers it knows, asks them
-    for the time, and shifts its clock by the median if most of them agree. When the clock turns
+    for the time, and shifts its clock by the median if most of them agree. Once the clock is
+    settled it takes three quarters of fifteen routers that we chose ourselves to move it, as
+    whoever could turn it would see which destinations turn with it. When the clock turns
     back, by itself or by hand, it goes on building tunnels and publishes the new date at once.
 
   - SSU2 connects over slow paths, where an answer takes over a second, and picks up at once after

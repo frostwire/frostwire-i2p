@@ -48,7 +48,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! frostwire-i2p = "0.1.6"
+//! frostwire-i2p = "0.1.7"
 //! ```
 //!
 //! The library is called `i2p`. Start a router, wait for its tunnels, use it, stop it:
