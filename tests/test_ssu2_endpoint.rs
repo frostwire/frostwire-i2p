@@ -12,8 +12,10 @@ use i2p::crypto::{KeyPair, random};
 use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
 use i2p::i2np::{Body, Message};
+use i2p::transport::ssu2::blocks::Block;
 use i2p::transport::ssu2::endpoint::{Endpoint, Output};
-use i2p::transport::ssu2::handshake::{Initiator, Peer};
+use i2p::transport::ssu2::handshake::{Initiator, Peer, connection_id, open_long};
+use i2p::transport::ssu2::session::{Event, Session};
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -509,7 +511,6 @@ fn test_a_router_that_dials_itself_gets_nowhere() {
 
 #[test]
 fn test_router_infos_and_addresses_are_passed_on() {
-    use i2p::transport::ssu2::blocks::Block;
     let mut net = Net::new();
     let id = net.dial();
     net.run(1_000, |_| true);
@@ -1041,7 +1042,6 @@ fn test_charlie_refuses_an_address_he_cannot_reach_or_when_he_does_not_know_his_
 
 #[test]
 fn test_a_tag_nobody_asked_for_is_ignored_and_bob_gives_none_unless_reachable() {
-    use i2p::transport::ssu2::blocks::Block;
     let mut net = Net::of(vec![Node::with(public(1), &[], 0), Node::with(public(2), &[("caps", "BC")], 0)]);
     let id = net.dial_between(0, 1);
     net.run(1_000, |_| true);
@@ -1091,7 +1091,7 @@ fn test_a_retry_is_never_taken_for_session_created() {
 
 #[test]
 fn test_a_hole_punch_nobody_asked_for_does_nothing() {
-    use i2p::transport::ssu2::blocks::{Block, write};
+    use i2p::transport::ssu2::blocks::write;
     use i2p::transport::ssu2::handshake::seal_long;
     use i2p::transport::ssu2::header::{HOLE_PUNCH, Header, nonce_ids};
     let (mut net, charlie) = relay_net();
@@ -1196,4 +1196,83 @@ fn test_a_dial_over_a_path_slower_than_the_first_retransmission_succeeds() {
     for round_trip in [1_200, 1_300, 1_800] {
         assert!(dial_over(round_trip / 2, |_, _| {}), "round trip {round_trip}");
     }
+}
+
+/// A session that a test drives itself: `me` dialed `to`, whose endpoint is a real one.
+fn raw_session(me: &Node, to: &mut Node, now: u64) -> Session {
+    let (request, ours, theirs) = Initiator::token_request(&peer(to), secs(now)).unwrap();
+    to.endpoint.receive(me.at, &request, now);
+    let mut packet = sends(to, now).remove(0).1;
+    assert_eq!(connection_id(&mut packet, &to.intro).unwrap(), ours);
+    let (retry, _) = open_long(&mut packet, &to.intro).unwrap();
+    let ids = Some((ours, theirs));
+    let mut dial = Initiator::new(&me.keys, &me.intro, &peer(to), retry.token, ids, secs(now), &[]).unwrap();
+    to.endpoint.receive(me.at, &dial.request, now);
+    let mut packet = sends(to, now).remove(0).1;
+    assert_eq!(connection_id(&mut packet, &to.intro).unwrap(), ours);
+    dial.read_created(&mut packet).unwrap();
+    let (packets, keys) = dial.confirm(&me.info, &[], 1472).unwrap();
+    for packet in packets {
+        to.endpoint.receive(me.at, &packet, now);
+    }
+    let mut session = Session::new(keys, theirs, to.at, now);
+    session.skip_first();
+    session
+}
+
+/// Lets `me`, over its own session, talk with `to`, and `to` with the others, for `ms`. Returns
+/// what the session brought.
+fn talk(
+    (me, session): (&Node, &mut Session),
+    to: &mut Node,
+    others: &mut [Node],
+    now: &mut u64,
+    ms: u64,
+) -> Vec<Event> {
+    let mut events = Vec::new();
+    for _ in 0..ms / 10 {
+        *now += 10;
+        for (_, packet) in session.poll(*now) {
+            to.endpoint.receive(me.at, &packet, *now);
+        }
+        for (at, mut packet) in sends(to, *now) {
+            if at == me.at {
+                if connection_id(&mut packet, &me.intro).is_ok()
+                    && let Ok(got) = session.receive(&mut packet, to.at, *now)
+                {
+                    events.extend(got);
+                }
+            } else if let Some(other) = others.iter_mut().find(|other| other.at == at) {
+                other.endpoint.receive(to.at, &packet, *now);
+            }
+        }
+        for other in others.iter_mut() {
+            for (at, packet) in sends(other, *now) {
+                if at == to.at {
+                    to.endpoint.receive(other.at, &packet, *now);
+                }
+            }
+        }
+    }
+    events
+}
+
+#[test]
+fn test_answers_waiting_for_a_peer_have_a_limit() {
+    let me = Node::with(public(1), &[], 0);
+    let mut bob = Node::with(public(2), &[("caps", "BC")], 0);
+    let mut now = NOW;
+    let mut session = raw_session(&me, &mut bob, now);
+    // It asks for a tag thousands of times, faster than Bob can answer.
+    for _ in 0..20 {
+        for _ in 0..470 {
+            session.send_once(Block::RelayTagRequest);
+        }
+        for (_, packet) in session.poll(now) {
+            bob.endpoint.receive(me.at, &packet, now);
+        }
+    }
+    let events = talk((&me, &mut session), &mut bob, &mut [], &mut now, 5_000);
+    let tags = events.iter().filter(|event| matches!(event, Event::Block(Block::RelayTag(_)))).count();
+    assert!((1..=256).contains(&tags), "{tags} answers were kept");
 }

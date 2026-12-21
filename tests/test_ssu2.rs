@@ -807,3 +807,20 @@ fn test_a_session_recovers_soon_after_an_outage() {
     link.run(3_000, |_| 1);
     assert_eq!(Link::messages(&link.got.1).len(), 10);
 }
+
+#[test]
+fn test_a_message_that_takes_too_long_to_arrive_is_forgotten() {
+    for (wait, delivered) in [(10_000, 1), (25_000, 0)] {
+        let mut link = Link::new();
+        link.alice.send(&data(2_000, 1), link.now);
+        let mut packets: Vec<Vec<u8>> = link.alice.poll(link.now).into_iter().map(|it| it.1).collect();
+        assert_eq!(packets.len(), 2);
+        for packet in &mut packets {
+            connection_id(packet, &link.intros.1).unwrap();
+            link.bob.poll(link.now);
+            link.got.1.extend(link.bob.receive(packet, alice_at(), link.now).unwrap());
+            link.now += wait;
+        }
+        assert_eq!(Link::messages(&link.got.1).len(), delivered, "after {wait} ms");
+    }
+}

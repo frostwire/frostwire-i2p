@@ -33,6 +33,9 @@ pub const MIN_PACKET: usize = 1280 - 48;
 const MAX_FRAGMENTS: usize = 64;
 /// Bytes of messages waiting to be sent before new ones are dropped, as a congested link would.
 const MAX_QUEUED: usize = 512 * 1024;
+/// Blocks that must arrive, waiting to be sent, before new ones are dropped. More than all the peer
+/// tests and introductions we help with at once need.
+const MAX_CONTROLS: usize = 256;
 /// Messages being put together at once.
 const MAX_PARTIAL: usize = 64;
 /// How long a message may take to arrive whole, in milliseconds.
@@ -332,10 +335,11 @@ impl Session {
     }
 
     /// Queues a block that must arrive, such as a relay or peer test block. One too big for a
-    /// packet is dropped.
+    /// packet is dropped, as is one more than [`MAX_CONTROLS`].
     pub fn send_control(&mut self, block: Block) {
-        // A block that no packet holds would block the queue for good.
-        if block.size() <= self.max_payload().saturating_sub(RESERVE) {
+        // A block that no packet holds would block the queue for good. The limit is for a peer that
+        // goes on asking and acknowledges none of our answers.
+        if block.size() <= self.max_payload().saturating_sub(RESERVE) && self.controls.len() < MAX_CONTROLS {
             self.controls.push_back(block);
         }
     }
@@ -467,7 +471,7 @@ impl Session {
             return;
         }
         if !self.partial.contains_key(&id) {
-            self.partial.retain(|_, partial| now.saturating_sub(partial.started) < PARTIAL_FOR);
+            self.forget_partial(now);
             if self.partial.len() >= MAX_PARTIAL {
                 return;
             }
@@ -505,6 +509,11 @@ impl Session {
             whole.extend_from_slice(&part);
         }
         self.deliver(&whole, events);
+    }
+
+    /// Forgets messages that take too long to arrive whole.
+    fn forget_partial(&mut self, now: u64) {
+        self.partial.retain(|_, partial| now.saturating_sub(partial.started) < PARTIAL_FOR);
     }
 
     /// Whether a packet number came already, or is too old to tell.
@@ -721,6 +730,7 @@ impl Session {
     pub fn poll(&mut self, now: u64) -> Vec<(SocketAddr, Vec<u8>)> {
         let mut out = Vec::new();
         self.expire(now);
+        self.forget_partial(now);
         // A retransmission timeout: what waited that long is lost, the window starts over.
         let rto = self.rtt.2;
         let timed_out: Vec<u32> = self
