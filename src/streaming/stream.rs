@@ -45,11 +45,12 @@ const MAX_EARLY: u32 = 256;
 const CHOKED: u16 = 60_000;
 /// How long we obey a choke without hearing more, in milliseconds.
 const CHOKE_LIMIT: u64 = 15_000;
-/// How long a closed stream lingers for the other side, in milliseconds.
+/// How long a stream lingers for the other side once all that matters has arrived, in milliseconds.
 const LINGER: u64 = 60_000;
 /// How long a stream may be silent before we show that we are still here, in milliseconds.
 const KEEPALIVE: u64 = 60_000;
-/// How long both sides may be silent before the stream is dead, in milliseconds.
+/// How long both sides may be silent before the stream is dead, in milliseconds. Once we have closed,
+/// signs of life do not count: only data does, in either direction.
 const DEAD_AFTER: u64 = 300_000;
 
 /// A packet that is not acknowledged yet.
@@ -160,6 +161,12 @@ pub struct Stream {
     finished: bool,
     /// When our side closed, in milliseconds.
     closed_at: Option<u64>,
+    /// Whether nobody on our side reads any more.
+    unread: bool,
+    /// Whether the peer sent data after that, when there was nothing left for us to say.
+    refused: bool,
+    /// When data last got through in either direction, in milliseconds.
+    moved: u64,
     /// Whether it ended badly.
     dead: bool,
     /// When we last sent and last heard something, in milliseconds.
@@ -225,6 +232,9 @@ impl Stream {
             close_sent: false,
             finished: false,
             closed_at: None,
+            unread: false,
+            refused: false,
+            moved: now,
             dead: false,
             last: (now, now),
             stuck: false,
@@ -256,11 +266,32 @@ impl Stream {
 
     /// Whether nothing is left to do, for better or worse.
     pub fn is_over(&self, now: u64) -> bool {
-        let done = self.close_sent && self.in_flight.is_empty() && self.finished;
-        let lingered = self
-            .closed_at
-            .is_some_and(|at| now.saturating_sub(at) > LINGER && now.saturating_sub(self.last.1) > LINGER);
-        self.dead || (done && self.ack_at.is_none()) || lingered
+        let silent = |at: u64| now.saturating_sub(at) > LINGER;
+        // Whoever has heard all of us and is done forgets the stream, so when its last
+        // acknowledgement gets lost, there will be no other.
+        let lingered = self.closed_at.is_some_and(silent) && silent(self.last.1);
+        let ended = self.finished && self.delivered() && (self.in_flight.is_empty() || lingered);
+        self.dead || (ended && (lingered || self.ack_at.is_none()))
+    }
+
+    /// Whether we have closed and the peer has all our data, though perhaps not the news that this
+    /// was all.
+    fn delivered(&self) -> bool {
+        self.close_sent && self.in_flight.values().all(|sent| sent.payload.is_empty())
+    }
+
+    /// Whether to give up although the peer may still be there. We have closed; it neither takes our
+    /// data nor sends any of its own. A server may need minutes for an answer, but if nobody
+    /// waits for one, there is no reason to. A peer that we told to stop is not at fault.
+    fn is_pointless(&self, now: u64) -> bool {
+        let patience = if self.unread && self.delivered() { LINGER } else { DEAD_AFTER };
+        !self.choking && self.closed_at.is_some_and(|at| now.saturating_sub(at.max(self.moved)) > patience)
+    }
+
+    /// Nobody reads any more. Once we have closed too and the peer has all our data, whatever else it
+    /// sends resets the stream.
+    pub const fn abandon(&mut self) {
+        self.unread = true;
     }
 
     /// Whether the stream broke instead of ending.
@@ -285,6 +316,7 @@ impl Stream {
     pub fn choke(&mut self, stop: bool, now: u64) {
         if self.choking != stop {
             self.choking = stop;
+            self.moved = now; // The peer's time starts again when it may go on.
             self.ack_at = Some(now);
         }
     }
@@ -321,6 +353,11 @@ impl Stream {
         if packet.seq == 0 && !packet.has(SYN) {
             return heard; // Only an acknowledgement.
         }
+        let new = packet.seq >= self.expected && !packet.payload.is_empty();
+        if new && self.unread && self.delivered() {
+            self.refused = true; // The next poll says so.
+            return heard;
+        }
         self.unacked += 1;
         self.reminders = 0;
         let repeated = packet.seq < self.expected || self.early.contains_key(&packet.seq);
@@ -351,6 +388,9 @@ impl Stream {
                 heard.finished = true;
             }
             if !packet.payload.is_empty() {
+                if !self.unread {
+                    self.moved = now;
+                }
                 heard.data.push(packet.payload);
             }
         }
@@ -386,6 +426,7 @@ impl Stream {
         }
         if !acked.is_empty() {
             self.progress = now;
+            self.moved = now;
             self.judge(mistaken);
             // A backed-off timeout returns to what was measured once packets get through.
             self.update_rto();
@@ -506,7 +547,7 @@ impl Stream {
         if self.dead {
             return out;
         }
-        if now.saturating_sub(self.last.1) > DEAD_AFTER {
+        if self.refused || self.is_pointless(now) || now.saturating_sub(self.last.1) > DEAD_AFTER {
             self.dead = true;
             return vec![self.reset()];
         }

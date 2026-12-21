@@ -103,7 +103,7 @@ struct Connection {
     buffered: Arc<AtomicUsize>,
     /// Returns permits for acknowledged bytes.
     permits: Arc<Semaphore>,
-    /// Set when the stream breaks.
+    /// Set when the stream ends before the peer said that it was done.
     broken: Arc<AtomicBool>,
     /// Who waits for the stream to open.
     opening: Option<(oneshot::Sender<Result<StreamHandle>>, StreamHandle)>,
@@ -147,7 +147,8 @@ impl Connection {
 
     /// Tells everybody that the stream is gone.
     fn end(mut self, error: &Error) {
-        self.broken.store(self.stream.is_dead() || self.opening.is_some(), Ordering::Release);
+        // As long as the peer has not said that this was all, the reader must not take it for all.
+        self.broken.store(self.incoming.is_some(), Ordering::Release);
         self.permits.close();
         if let Some((reply, _)) = self.opening.take() {
             drop(reply.send(Err(Error::Network(error.to_string()))));
@@ -664,6 +665,9 @@ impl Core {
         } else if waiting < RECEIVE_BUFFER / 2 {
             connection.stream.choke(false, now);
         }
+        if connection.incoming.as_ref().is_some_and(mpsc::UnboundedSender::is_closed) {
+            connection.stream.abandon();
+        }
         let packets = connection.stream.poll(now);
         let peer = connection.peer;
         let over = connection.stream.is_over(now);
@@ -871,7 +875,7 @@ impl Core {
         connection.permits.add_permits(heard.acknowledged);
         for data in heard.data {
             connection.buffered.fetch_add(data.len(), Ordering::AcqRel);
-            // A reader that went away does not want the rest.
+            // A reader that went away does not want the rest. The stream ends when we have closed too.
             let gone = connection.incoming.as_ref().is_none_or(|incoming| incoming.send(data).is_err());
             if gone {
                 connection.buffered.store(0, Ordering::Release);
