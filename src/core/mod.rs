@@ -753,10 +753,12 @@ impl Core {
 
     /// The clock turned back to `now`, because it was wrong or because somebody set it. Every time
     /// we noted now lies ahead, and what waits for it would stand still until the clock is there
-    /// again. So whatever runs on a timer ends as if its time were up: tunnels, builds, searches
-    /// and streams, whose owners can open them again. Links and destinations stay.
+    /// again. So whatever runs on a timer ends as if its time were up: our tunnels, builds, searches
+    /// and streams, whose owners can open them again. Links, destinations and the tunnels of others
+    /// stay.
     fn clock_moved(&mut self, now: u64) {
-        self.now = self.housekeeping.saturating_add(ALL_TIMERS);
+        let before = self.housekeeping;
+        self.now = before.saturating_add(ALL_TIMERS);
         self.expire_tunnels();
         self.tick_lookups();
         self.tick_clients();
@@ -767,6 +769,8 @@ impl Core {
         // Nobody failed us: it was our clock.
         self.netdb.forgive();
         self.now = now;
+        self.transit.clock_moved(before, now);
+        self.clients.values_mut().for_each(|client| client.clock_moved(now));
         self.started = self.started.min(now);
         self.netdb.set_started(self.started);
         self.links.values_mut().for_each(|link| link.used = link.used.min(now));

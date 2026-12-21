@@ -256,6 +256,19 @@ pub(super) struct Client {
 }
 
 impl Client {
+    /// The clock turned back to `now`. Our lease set carries a date in the future, which others
+    /// refuse, so there must be a new one as soon as there are tunnels.
+    pub(super) fn clock_moved(&mut self, now: u64) {
+        self.lease_set = None;
+        self.changed = Some(now);
+        self.stored = false;
+        self.stored_at.clear();
+        self.tokens.clear();
+        self.sent_at = 0;
+        self.since = self.since.min(now);
+        self.reachable_since = self.reachable_since.map(|at| at.min(now));
+    }
+
     /// The tunnels it wants.
     pub(super) const fn pool(&self) -> PoolSettings {
         PoolSettings { quantity: self.settings.quantity, length: self.settings.length }

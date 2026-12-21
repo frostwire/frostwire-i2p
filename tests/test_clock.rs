@@ -17,8 +17,9 @@ use common::net::{Net, describe};
 use i2p::clock::{Clock, SHARED};
 use i2p::core::{ClientId, ClientSettings, StreamHandle};
 use i2p::crypto::{KeyPair, random};
-use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
+use i2p::data::{Address, Hash, Keys, LeaseSet, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
+use i2p::i2np::Entry;
 use i2p::netdb::NetDb;
 use i2p::transport::ssu2::endpoint::{Endpoint, Output};
 use i2p::{Config, Router};
@@ -314,7 +315,7 @@ fn test_a_running_router_starts_ssu2_and_its_router_info_anew_when_the_clock_tur
 #[test]
 fn test_streams_end_and_destinations_stay_when_the_clock_turns_back() {
     let mut net = Net::new(80, 2, 60);
-    let (client, _, _incoming) = open(&mut net, 0, 120);
+    let (client, keys, _incoming) = open(&mut net, 0, 120);
     let (_, server, mut visitors) = open(&mut net, 1, 120);
     let mut stream = connect(&mut net, 0, client, &server);
     let _visitor = visitors.try_recv().unwrap();
@@ -325,4 +326,12 @@ fn test_streams_end_and_destinations_stay_when_the_clock_turns_back() {
     net.run(30, |_| false);
     let counters = net.cores[0].1.counters();
     assert!(counters.clients == 1 && counters.tunnels.inbound > 2, "{counters:?}");
+    // Others find it by a lease set with the right date, as they refuse one from the future.
+    let now = u32::try_from(net.now / 1000).unwrap();
+    let dated_right = |entry: &Entry| match entry {
+        Entry::LeaseSet(raw) => LeaseSet::parse(raw, now).is_ok_and(|set| set.published <= now),
+        _ => false,
+    };
+    let hash = keys.public().hash();
+    assert!(net.relays.values().filter_map(|relay| relay.stored.get(&hash)).any(dated_right));
 }

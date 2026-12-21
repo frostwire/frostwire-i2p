@@ -270,6 +270,25 @@ enum Throttle {
 }
 
 impl Transit {
+    /// The clock turned back from `before` to `now`. The tunnels of others end when they would have,
+    /// and the share goes on filling.
+    pub(super) fn clock_moved(&mut self, before: u64, now: u64) {
+        let back = before.saturating_sub(now);
+        let turn = |at: &mut u64| *at = at.saturating_sub(back);
+        for tunnel in self.tunnels.values_mut() {
+            turn(&mut tunnel.expires);
+            tunnel.assembler = Assembler::default(); // Halves of messages, which come again.
+            tunnel.batch.iter_mut().for_each(|(_, since)| turn(since));
+            tunnel.held_to.iter_mut().for_each(|(_, _, filled)| turn(filled));
+        }
+        for at in [&mut self.period, &mut self.refilled, &mut self.rate.0, &mut self.slow_rate.0] {
+            turn(at);
+        }
+        turn(&mut self.per_router.0);
+        self.requests = Default::default();
+        self.parked.iter_mut().for_each(|(_, _, until, _)| turn(until));
+    }
+
     /// Counts one more request naming `router` and says what to do with it, as Java I2P does:
     /// over max(4, min(22, 1% of our tunnels)) in 220 seconds refuse, over 9/8 of that drop.
     fn throttle(&mut self, router: Hash, now: u64) -> Throttle {

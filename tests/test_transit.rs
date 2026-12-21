@@ -773,6 +773,34 @@ fn test_an_inbound_gateway_waits_a_moment_to_fill_a_cell_as_java_i2p() {
 }
 
 #[test]
+fn test_tunnels_of_others_go_on_and_end_in_time_when_the_clock_turns_back() {
+    let mut lone = Lone::new(64);
+    let next = lone.other(6);
+    let build = lone.build(&[lone.hop(), next], Direction::Inbound { us: lone.others[7], tunnel: 31 });
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    assert_eq!(lone.send(message, next.router).len(), 1);
+    lone.now -= 2 * 3_600_000;
+    lone.core.tick(lone.now);
+    lone.collect_all();
+    // A third of our share for two minutes: more than what may go out at once.
+    let mut cells = 0;
+    for _ in 0..240 {
+        let inner = Message::new(lone.now + 60_000, Body::Data(vec![7; 10_000])).to_standard();
+        let gateway =
+            Message::new(lone.now + 60_000, Body::TunnelGateway { tunnel: build.first_tunnel, inner });
+        cells += lone.send(gateway, next.router).len();
+        lone.now += 500;
+        lone.core.tick(lone.now);
+        cells += lone.collect(next.router).len();
+    }
+    assert!(cells >= 240 * 10, "{cells} cells");
+    assert_eq!(lone.core.counters().transit.tunnels, 1);
+    lone.now += 9 * 60_000;
+    lone.core.tick(lone.now);
+    assert_eq!(lone.core.counters().transit.tunnels, 0);
+}
+
+#[test]
 fn test_a_hop_grants_bandwidth_as_java_i2p_does_when_the_creator_asks_for_it() {
     // A share of 64 KiB/s: one tunnel gets at most a twentieth, 3276 B/s, so "b=3" (KB/s).
     let mut lone = Lone::of(60, 64);
