@@ -25,6 +25,50 @@
   - Unfinished messages at the end of a tunnel we carry are dropped in time even if the tunnel
     falls silent.
 
+  - Connected routers and strangers can no longer use up the router's memory or processor time:
+    limits now hold for answers and unfinished messages over SSU2, for what waits for a slow
+    reader of a stream, for payloads that unpack to many times their size, and for links whose
+    other end accepts nothing. Router info blocks count only if a router describes itself.
+
+  - Nobody can keep others from reaching the router or a destination: not with SSU2 Token Requests,
+    not with sessions opened from made-up keys, and not from many addresses of one IPv6 network.
+
+  - Sessions between destinations recognise a repeated handshake whatever its random bits say,
+    and streams check whom a packet signed with a transient key is from.
+
+  - Peer tests count only what comes from where Charlie's router info says he is, with a current
+    date, so one dishonest router can no longer decide whether others seem able to reach us.
+
+  - Pages and downloads are no longer cut short when the other side stays silent for a minute, and
+    a cancelled download now stops at the source.
+
+  - The router starts, and goes on, with a wrong clock: it keeps the routers it knows, asks them
+    for the time, and shifts its clock by the median if most of them agree. When the clock turns
+    back, by itself or by hand, it goes on building tunnels and publishes the new date at once.
+
+  - SSU2 connects over slow paths, where an answer takes over a second, and picks up at once after
+    a short outage. It slows down once for the packets lost in one flight, and big messages no
+    longer get lost when a packet comes twice.
+
+  - Routers behind firewalls: introductions no longer leave dead connections or lose the live one
+    when both sides dial, peer tests and introductions no longer fail for router infos of a certain
+    size, and introducers are asked again after a Retry.
+
+  - The router notices when its public IPv4 address changes and opens its port again after the home
+    gateway restarts. UPnP understands control URLs without a leading slash.
+
+  - A new router takes its first routers from two reseed hosts if it can, so that no single operator
+    chooses them all. `Router::stop` no longer waits for a slow reseed host.
+
+  - A full disk or a power failure during the first start no longer leaves a key file that keeps the
+    router from ever starting again.
+
+  - SAM: a datagram that cannot be sent no longer ends the session, a destination that is already
+    open is refused with `DUPLICATED_DEST`, datagrams to a program that never answers arrive
+    without delay, and a connect that the program gave up on ends at once.
+
+  - `Status::links_accepted` counts only links that stayed.
+
   - SSU2: a packet is read as Session Confirmed only if its packet number is 0, as in Java I2P.
     About one Session Request in 550 that Alice sent again was taken for Session Confirmed, and
     the handshake failed.
