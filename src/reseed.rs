@@ -21,8 +21,11 @@ use crate::wire::Reader;
 const MAX_SU3: u64 = 8 * 1024 * 1024;
 /// The largest router info inside one.
 const MAX_ROUTER_INFO: u64 = 16 * 1024;
-/// The most files we read from one.
-const MAX_FILES: usize = 1024;
+/// The most files we read from one. Real ones have fewer than 100, and one host should not outweigh
+/// the others.
+const MAX_FILES: usize = 200;
+/// How many hosts should answer: the operator of a single one would choose every router we know.
+const HOSTS_WANTED: usize = 2;
 /// How long one host may take.
 const TIMEOUT: Duration = Duration::from_secs(45);
 /// Reseed servers only answer clients that name themselves like this; every I2P router sends it.
@@ -235,10 +238,27 @@ pub fn fetch(host: &str) -> Result<Vec<u8>> {
     response.body_mut().with_config().limit(MAX_SU3).read_to_vec().map_err(failed)
 }
 
-/// Asks random hosts, one after the other, until `wanted` router infos came in or `tries` hosts
-/// were asked. Blocks for up to 45 seconds per host. `log` hears about each host.
-pub fn reseed(wanted: usize, tries: usize, now: u64, log: impl FnMut(String)) -> Result<Vec<RouterInfo>> {
-    reseed_from(HOSTS, wanted, tries, |host| read_su3(&fetch(host)?, now), log)
+/// Asks random `hosts` until `wanted` routers are found and two hosts have answered, or `tries`
+/// hosts have been asked, or `going` says no. Blocks for up to 45 seconds per host, so `give` gets
+/// what a host sent at once. `now` gives the time in seconds since the epoch. Fails with the last
+/// error if no host could help.
+pub fn reseed(
+    hosts: &[&str],
+    wanted: usize,
+    tries: usize,
+    now: impl Fn() -> u64,
+    going: impl Fn() -> bool,
+    give: impl Fn(Vec<RouterInfo>),
+) -> Result<()> {
+    let ask = |host: &str| {
+        if !going() {
+            return Err(Error::Network("stopped".to_owned()));
+        }
+        let infos = read_su3(&fetch(host)?, now())?;
+        give(infos.clone());
+        Ok(infos)
+    };
+    reseed_from(hosts, wanted, tries, ask, |_| {}).map(|_| ())
 }
 
 /// [`reseed`] with other hosts and another way to ask one.
@@ -252,14 +272,17 @@ pub fn reseed_from(
     let mut hosts = hosts.to_vec();
     let mut found = std::collections::HashMap::new();
     let mut last = Error::Network("no reseed host left".to_owned());
+    let mut answered = 0_usize;
     for _ in 0..tries {
-        if hosts.is_empty() || found.len() >= wanted {
+        if hosts.is_empty() || (found.len() >= wanted && answered >= HOSTS_WANTED) {
             break;
         }
         let host = hosts.swap_remove(random_below(hosts.len()));
         match ask(host) {
             Ok(infos) => {
                 log(format!("reseed: {} router infos from {host}", infos.len()));
+                // An empty file is no answer.
+                answered = answered.saturating_add(usize::from(!infos.is_empty()));
                 found.extend(infos.into_iter().map(|info| (info.hash(), info)));
             }
             Err(error) => {

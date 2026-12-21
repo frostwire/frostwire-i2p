@@ -15,10 +15,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::bob::{Fault, respond};
 use common::igd::{Asked, gateway, refusing_gateway};
+use common::net::describe;
 use i2p::crypto::{KeyPair, random};
 use i2p::data::{Address, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
 use i2p::netdb::NetDb;
+use i2p::reseed::reseed_from;
 use i2p::transport::link::{LinkReader, LinkWriter, dial};
 use i2p::transport::ntcp2::{Block, Peer};
 use i2p::{Config, Error, Router, State, Status};
@@ -831,6 +833,51 @@ fn test_keys_that_were_never_written_whole_do_not_stop_the_router() {
     assert!(start().is_err());
     assert_eq!(std::fs::read(dir.join("router.keys")).unwrap(), b"damaged");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_stopping_does_not_wait_for_reseed_hosts() {
+    // Hosts that take the connection and never answer.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let hosts = [1, 2, 3, 4].map(|n| &*format!("https://127.0.0.1:{port}/{n}/").leak());
+    let dir = data_dir("reseeding");
+    let router =
+        Router::start(Config::new(&dir).listen(false).reseed_hosts(Vec::from(hosts).leak())).unwrap();
+    let (first, _) = silent.accept().unwrap();
+    let stopping = Instant::now();
+    router.stop();
+    assert!(stopping.elapsed() < Duration::from_secs(4), "{:?}", stopping.elapsed());
+    // The one that was asked gives up. Nobody wants to hear from another any more.
+    drop(first);
+    silent.set_nonblocking(true).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(silent.accept().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_reseeding_prefers_two_hosts_and_does_with_one() {
+    let infos = |number: usize| -> Vec<_> {
+        (0..5).map(|n| describe(&Keys::router(), 10 * number + n, "PR")).collect()
+    };
+    let hosts = ["a", "b", "c", "d"];
+    // One host has more than enough, but then its operator would choose every router we know.
+    let mut asked = 0;
+    let both = |_: &str| {
+        asked += 1;
+        Ok(infos(asked))
+    };
+    assert_eq!(reseed_from(&hosts, 3, 4, both, |_| {}).unwrap().len(), 10);
+    assert_eq!(asked, 2);
+    // If no other answers, it has to do.
+    let mut asked = 0;
+    let one = |_: &str| {
+        asked += 1;
+        if asked == 1 { Ok(infos(1)) } else { Err(Error::Timeout) }
+    };
+    assert_eq!(reseed_from(&hosts, 3, 4, one, |_| {}).unwrap().len(), 5);
+    assert_eq!(asked, 4);
 }
 
 #[test]

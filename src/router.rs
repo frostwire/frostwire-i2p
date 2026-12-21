@@ -145,6 +145,9 @@ pub struct Config {
     /// Our public IPv6 address, for tests; found on a network interface otherwise.
     #[doc(hidden)]
     pub ipv6_address: Option<IpAddr>,
+    /// The reseed hosts, for tests.
+    #[doc(hidden)]
+    pub reseed_hosts: &'static [&'static str],
     /// Where UPnP searches go; the SSDP multicast address unless a test says otherwise.
     #[doc(hidden)]
     pub ssdp: SocketAddr,
@@ -176,6 +179,7 @@ impl Config {
             transit_limit: 1000,
             ipv6: true,
             ipv6_address: None,
+            reseed_hosts: crate::reseed::HOSTS,
             ssdp: upnp::SSDP,
         }
     }
@@ -306,6 +310,14 @@ impl Config {
     #[must_use]
     pub const fn ipv6_address(mut self, ip: IpAddr) -> Self {
         self.ipv6_address = Some(ip);
+        self
+    }
+
+    /// Asks other reseed hosts, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn reseed_hosts(mut self, hosts: &'static [&'static str]) -> Self {
+        self.reseed_hosts = hosts;
         self
     }
 
@@ -668,8 +680,9 @@ impl Router {
         self.proxies
     }
 
-    /// Stops the router: closes streams and links, saves the NetDB, and ends all its threads.
-    /// Takes up to a few seconds.
+    /// Stops the router: closes streams and links, saves the NetDB, and ends its threads.
+    /// Takes up to a few seconds. If a reseed host is slow to answer, the thread that asked it ends
+    /// up to 45 seconds later; it asks no other and changes nothing.
     ///
     /// ```
     /// use std::net::TcpStream;
@@ -754,7 +767,7 @@ enum Event {
     Info(Hash, Vec<u8>),
     /// A router dialed us, and the handshake is over.
     Accepted(Box<(RouterInfo, LinkReader, LinkWriter)>),
-    /// Reseeding ended.
+    /// A reseed host sent routers, or none could.
     Reseeded(Result<Vec<RouterInfo>>),
     /// Others can dial us at this address, and over UDP too if it is forwarded.
     Reachable(SocketAddr, bool),
@@ -1710,9 +1723,18 @@ impl Driver {
         if self.config.reseed && may_reseed && self.core.netdb.fresh_routers(now_ms()) < RESEED_BELOW {
             self.reseeded = Some(Instant::now());
             let events = events.clone();
-            tokio::task::spawn_blocking(move || {
-                let found = crate::reseed::reseed(RESEED_WANTED, RESEED_TRIES, now_ms() / 1000, |_| {});
-                let _ = events.blocking_send(Event::Reseeded(found));
+            let hosts = self.config.reseed_hosts;
+            // A thread of its own: stopping does not wait for a slow host, and asks no other.
+            std::thread::spawn(move || {
+                // The driver stops listening when the router stops.
+                let tell = |news| drop(events.blocking_send(Event::Reseeded(news)));
+                let (going, give) = (|| !events.is_closed(), |infos| tell(Ok(infos)));
+                let now = || now_ms() / 1000;
+                if let Err(error) =
+                    crate::reseed::reseed(hosts, RESEED_WANTED, RESEED_TRIES, now, going, give)
+                {
+                    tell(Err(error));
+                }
             });
         }
         if self.saved.elapsed() > SAVE_EVERY {
