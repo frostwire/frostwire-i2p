@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - A refusal the router passes on may open a link to the next hop until 96% of its links are in
+    use, as Java I2P's BuildHandler; links it opened for others were capped at two fifths of the
+    limit, a rule of ours, so refusals were dropped on the live network with 130 links free.
+
   - The router publishes `D` in its caps once over 93% of the links it may have are open, as Java
     I2P does just below where it turns away whoever dials, so that other routers ask it for
     fewer tunnels. `TransitStats::links_nearly_full` says so.

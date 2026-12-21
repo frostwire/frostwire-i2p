@@ -53,7 +53,7 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
   chose for itself, they could close both. A second link later replaces the first: the other router
   would not dial if it still had it.
 - **Strangers get no answer.** A first message that does not prove to know our keys, or that was seen
-  before, is met with silence for a random time. 60 of the 120 links are open to others.
+  before, is met with silence for a random time. Other routers may open three quarters of our links, and none of the last 5%.
 - **Hops** have distinct /16 networks, a version that knows short builds, and no capability that
   says overloaded. Routers that served us are preferred; failures make a router rest for longer and
   longer.

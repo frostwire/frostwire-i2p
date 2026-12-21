@@ -437,8 +437,9 @@ fn test_a_draining_router_refuses_new_tunnels_and_carries_the_old_ones() {
 }
 
 #[test]
-fn test_strangers_cannot_use_up_our_links() {
-    let mut lone = Lone::of(120, 0);
+fn test_refusals_go_on_to_unlinked_next_hops_until_96_percent_of_our_links_as_java_i2p() {
+    // Sharing nothing, everything is refused; at least 120 links.
+    let mut lone = Lone::of(200, 0);
     let targets = lone.others.clone();
     for (at, target) in targets.iter().enumerate() {
         let hop = lone.other(at);
@@ -451,9 +452,12 @@ fn test_strangers_cannot_use_up_our_links() {
         lone.send_from(sender, message, *target);
     }
     assert_eq!(lone.transit().refused, targets.len() as u64);
-    let opened = targets.iter().filter(|router| lone.core.is_linked(router)).count();
-    assert!(opened <= 48, "{opened} links for others");
-    assert!(opened >= 40, "it should still pass refusals on: {opened}");
+    // Java I2P's BuildHandler passes a refusal on, dialing the next hop if need be, until
+    // haveOutboundCapacity(96) fails; past that one to a router it has no link to is dropped. The
+    // last 4% stay for what we carry and our own tunnels.
+    let links = lone.core.counters().links;
+    assert!((112..=116).contains(&links), "{links} links of 120");
+    assert!(lone.transit().failures.no_room > 0, "no refusal was dropped");
 }
 
 #[test]

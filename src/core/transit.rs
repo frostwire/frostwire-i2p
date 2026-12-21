@@ -68,6 +68,9 @@ const LINKS_KEPT_FREE: usize = 8;
 /// no link to, as Java I2P's `BuildHandler` (`haveOutboundCapacity(81)`): the links that remain
 /// carry the tunnels we are in and the answers we pass on, refusals included.
 const JOIN_LINKS_PERCENT: usize = 81;
+/// The share of our links in use, in percent, past which what we pass on for others, refusals
+/// above all, goes only over links we have: Java I2P's `BuildHandler` at `haveOutboundCapacity(96)`.
+const PASS_ON_LINKS_PERCENT: usize = 96;
 /// Past this share of our links in use we publish `D`, as Java I2P's `Router` does once
 /// `haveOutboundCapacity(93)` fails: a little below where others may no longer dial us.
 const NEARLY_FULL_LINKS_PERCENT: usize = 93;
@@ -596,20 +599,16 @@ impl Core {
             && !self.tunnels.has_inbound(request.receive_tunnel);
         let linked = self.links.contains_key(&request.next_router);
         let links_to_spare = self.links.len() * 100 < self.max_links() * JOIN_LINKS_PERCENT;
-        let room = self.transit.tunnels.len() < self.transit.capacity()
-            && (linked || links_to_spare && self.may_link_for_others(&request.next_router));
+        let room = self.transit.tunnels.len() < self.transit.capacity() && (linked || links_to_spare);
         self.transit.sharing() && self.ready() && fresh && sound && room && self.transit.room_for_one_more()
     }
 
-    /// Whether we may talk to a router for others: over a link we have, or a new one if links to
-    /// spare remain.
+    /// Whether something for others, such as a refusal we pass on, may go to `router`: over a
+    /// link we have, or one we open while under [`PASS_ON_LINKS_PERCENT`] of our links are in use,
+    /// as Java I2P's `BuildHandler` drops a refusal to a next hop it has no link to past
+    /// `haveOutboundCapacity(96)`.
     fn may_link_for_others(&self, router: &Hash) -> bool {
-        if self.links.contains_key(router) {
-            return true;
-        }
-        // Two fifths of our links may be ones we opened because tunnels of others lead there.
-        let for_others = self.links.values().filter(|link| link.opened == super::Opened::ForOthers).count();
-        for_others < self.max_links() * 2 / 5 && self.links.len() + LINKS_KEPT_FREE < self.max_links()
+        self.links.contains_key(router) || self.links.len() * 100 < self.max_links() * PASS_ON_LINKS_PERCENT
     }
 
     /// Room for a link that a tunnel we are in needs: whatever links others opened for us, as

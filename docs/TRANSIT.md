@@ -47,6 +47,8 @@ Java I2P, in [issue #1](https://github.com/frostwire/frostwire-i2p/issues/1).
      opened only to store our router info, closes after 10 idle seconds.
    - Other routers may not open the last 5% of the links: they are for the next hops of the
      tunnels we carry.
+   - Past 81% of the links, it joins no tunnel whose next hop it has no link to; past 96%, a
+     refusal to such a next hop is dropped rather than sent.
    - Past 93% of the links, the router publishes `D` in its caps, so that Java routers prefer
      others for their tunnels.
 
