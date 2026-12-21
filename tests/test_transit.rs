@@ -818,3 +818,57 @@ fn test_an_inbound_gateway_holds_a_tunnel_to_the_limit_its_creator_set() {
     }
     assert_eq!(lone.transit().dropped, 1, "a tunnel without a limit is held only to the share");
 }
+
+#[test]
+fn test_forwarding_failures_say_why_they_happened() {
+    use i2p::core::Traffic;
+    use i2p::data::{Address, RouterInfo};
+    let mut lone = Lone::new(64);
+    let ask = |lone: &mut Lone, next: Hop| {
+        let direction = Direction::Outbound { reply_gateway: lone.others[1], reply_tunnel: 77 };
+        let build = lone.build(&[lone.hop(), next], direction);
+        let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records));
+        lone.now += 10;
+        lone.core.receive(lone.others[0], message, lone.now);
+    };
+    // A next hop that nobody can dial: firewalled, without introducers.
+    let keys = Keys::router();
+    let address =
+        Address { cost: 14, style: "NTCP2".into(), options: Mapping::of(&[("s", "AAAA"), ("v", "2")]) };
+    let options = Mapping::of(&[("caps", "LU"), ("netId", "2"), ("router.version", "0.9.71")]);
+    let hidden = RouterInfo::create(&keys, lone.now, &[address], &options).unwrap();
+    lone.core.netdb.add(hidden.clone(), lone.now);
+    ask(&mut lone, Hop { router: hidden.hash(), key: *hidden.identity().x25519().unwrap() });
+    // One that no lookup finds.
+    let ghost = Hop { router: Hash(random()), key: random() };
+    ask(&mut lone, ghost);
+    lone.now += 20_000;
+    lone.core.tick(lone.now);
+    // One whose link cannot be opened, and one whose transport refuses the message.
+    for (at, dial_ok) in [(2, false), (3, true)] {
+        let next = lone.other(at);
+        ask(&mut lone, next);
+        if dial_ok {
+            lone.core.link_up(next.router, lone.now);
+        } else {
+            lone.core.link_down(next.router, lone.now);
+        }
+    }
+    for action in lone.core.take_actions() {
+        if let Action::Send(_, _, traffic) = action {
+            lone.core.transport_result(traffic, false);
+        }
+    }
+    let stats = lone.transit();
+    let why = stats.failures;
+    assert_eq!(
+        (why.unreachable, why.not_found, why.link_failed, why.queue_full, why.no_room, why.unknown),
+        (1, 1, 1, 1, 0, 0),
+        "{why:?}"
+    );
+    assert_eq!(why.builds, 4);
+    assert_eq!(why.total(), stats.forward_failures);
+    // Our own messages are none of these.
+    lone.core.transport_result(Traffic::Own, false);
+    assert_eq!(lone.transit().failures.total(), 4);
+}

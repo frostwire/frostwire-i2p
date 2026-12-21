@@ -22,7 +22,7 @@ const PACE: Duration = Duration::from_secs(10);
 /// One line for people.
 fn describe(s: &Status) -> String {
     format!(
-        "{:>6} s {:?} ready={} links={} ssu2={} accepted={} (ntcp2 {}, ssu2 {}) routers={} floodfills={} stores={}/{} clock={}ms tunnels={}/{} built={}/{} granted={} tests={}/{} destinations={} streams={} received={} sent={} public={} udp={} ipv6={} transit={} ({} accepted, {} refused, {} build responses queued, {} tunnels used, {} forwarding failures, {} bytes) {}",
+        "{:>6} s {:?} ready={} links={} ssu2={} accepted={} (ntcp2 {}, ssu2 {}) routers={} floodfills={} stores={}/{} clock={}ms tunnels={}/{} built={}/{} granted={} tests={}/{} destinations={} streams={} received={} sent={} public={} udp={} ipv6={} transit={} ({} accepted, {} refused, {} build responses queued, {} tunnels used, {} forwarding failures: {} builds, {} no room, {} unknown, {} not found, {} unreachable, {} link failed, {} queue full, {} bytes) {}",
         s.uptime.as_secs(),
         s.state,
         s.tunnels_ready,
@@ -56,6 +56,13 @@ fn describe(s: &Status) -> String {
         s.transit_builds_queued,
         s.transit_tunnels_used,
         s.transit_forward_failures,
+        s.transit_failures.builds,
+        s.transit_failures.no_room,
+        s.transit_failures.unknown,
+        s.transit_failures.not_found,
+        s.transit_failures.unreachable,
+        s.transit_failures.link_failed,
+        s.transit_failures.queue_full,
         s.transit_bytes,
         s.last_error.as_deref().unwrap_or_default()
     )

@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - Status::transit_failures says why transit messages were lost: no link to spare, a next hop
+    nobody could look up or find, one that cannot be dialed, a link that failed, or a full
+    transport queue, and how many were builds. The example router prints it.
+
   - A router that a peer test finds reachable at the IPv4 address other routers see (no UPnP,
     no configured address: a cloud server, say) now publishes NTCP2 there too, on the port it
     accepts links on, as Java I2P's i2np.ntcp.autoip does. Before, NTCP2 went out without a

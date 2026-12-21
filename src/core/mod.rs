@@ -13,7 +13,7 @@ mod transit;
 mod tunnels;
 
 pub use client::{ClientSettings, Inbound, StreamHandle};
-pub use transit::{MIN_SHARE, TransitStats};
+pub use transit::{ForwardFailures, MIN_SHARE, TransitStats};
 pub use tunnels::TunnelStats;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -333,7 +333,7 @@ impl Core {
         self.now = now;
         if let Some(link) = self.links.remove(&router) {
             for (_, traffic) in link.waiting {
-                self.transport_result(traffic, false);
+                self.lost(traffic, transit::Lost::LinkFailed);
             }
             if !link.up {
                 self.netdb.failed(&router, now);

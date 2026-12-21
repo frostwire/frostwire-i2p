@@ -105,10 +105,58 @@ pub struct TransitStats {
     pub active_total: u64,
     /// Transit messages lost before or at transport queue admission.
     pub forward_failures: u64,
+    /// The same losses, by why they happened.
+    pub failures: ForwardFailures,
     /// Estimated wire bytes charged against our share before forwarding.
     pub bytes: u64,
     /// Cells dropped because the share was used up, or because they came again.
     pub dropped: u64,
+}
+
+/// Why transit messages were lost before a transport took them: each loss counts once, under one
+/// reason, so that [`ForwardFailures::total`] equals [`TransitStats::forward_failures`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForwardFailures {
+    /// Of all losses, those of builds and build replies; the rest carried data.
+    pub builds: u64,
+    /// No link to spare for others, or too many messages already waiting for the next hop.
+    pub no_room: u64,
+    /// A next hop not in our NetDB that could not be looked up: the build was refused, or too
+    /// many lookups were going on.
+    pub unknown: u64,
+    /// A next hop that was looked up and not found in time.
+    pub not_found: u64,
+    /// A next hop that publishes no address we can dial, nor introducers, or that is banned.
+    pub unreachable: u64,
+    /// A link to the next hop that could not be opened, or that closed with messages waiting.
+    pub link_failed: u64,
+    /// The transport refused the message: its queue was full, or the link was not up.
+    pub queue_full: u64,
+}
+
+impl ForwardFailures {
+    /// All losses, whatever their reason.
+    ///
+    /// ```
+    /// use i2p::core::ForwardFailures;
+    /// let why = ForwardFailures { builds: 1, not_found: 1, queue_full: 2, ..ForwardFailures::default() };
+    /// assert_eq!(why.total(), 3);
+    /// ```
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.no_room + self.unknown + self.not_found + self.unreachable + self.link_failed + self.queue_full
+    }
+}
+
+/// Why a transit message was lost; see [`ForwardFailures`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lost {
+    NoRoom,
+    Unknown,
+    NotFound,
+    Unreachable,
+    LinkFailed,
+    QueueFull,
 }
 
 impl TransitStats {
@@ -557,16 +605,43 @@ impl Core {
 
     /// Records local queue admission only. A remote delivery requires separate evidence.
     pub fn transport_result(&mut self, traffic: Traffic, queued: bool) {
-        match (traffic, queued) {
-            (Traffic::Build, true) => self.transit.stats.builds_queued += 1,
-            (Traffic::Build | Traffic::Data, false) => self.transit.stats.forward_failures += 1,
-            _ => {}
+        if queued {
+            if traffic == Traffic::Build {
+                self.transit.stats.builds_queued += 1;
+            }
+        } else {
+            self.lost(traffic, Lost::QueueFull);
         }
+    }
+
+    /// Counts a transit message lost, and why; our own messages are not counted.
+    pub(crate) fn lost(&mut self, traffic: Traffic, why: Lost) {
+        if traffic == Traffic::Own {
+            return;
+        }
+        let stats = &mut self.transit.stats;
+        stats.forward_failures += 1;
+        let failures = &mut stats.failures;
+        failures.builds += u64::from(traffic == Traffic::Build);
+        *match why {
+            Lost::NoRoom => &mut failures.no_room,
+            Lost::Unknown => &mut failures.unknown,
+            Lost::NotFound => &mut failures.not_found,
+            Lost::Unreachable => &mut failures.unreachable,
+            Lost::LinkFailed => &mut failures.link_failed,
+            Lost::QueueFull => &mut failures.queue_full,
+        } += 1;
     }
 
     fn forward(&mut self, router: Hash, message: Message, traffic: Traffic) {
         if !self.deliver(router, message, traffic) {
-            self.transport_result(traffic, false);
+            // A link we have refused it for messages already waiting, or there is no room for one;
+            // else the router cannot be dialed.
+            let dialable = !self.netdb.banned(&router, self.now)
+                && self.netdb.get(&router).is_some_and(|info| info.reachable_on(self.netdb.ipv6()));
+            let why =
+                if self.links.contains_key(&router) || dialable { Lost::NoRoom } else { Lost::Unreachable };
+            self.lost(traffic, why);
         }
     }
 
@@ -574,7 +649,7 @@ impl Core {
     /// if `look_up`; the message waits for it a little.
     fn send_for_others(&mut self, router: Hash, message: Message, look_up: bool, traffic: Traffic) {
         if router == self.us() || !self.may_link_for_others(&router) {
-            self.transport_result(traffic, false);
+            self.lost(traffic, Lost::NoRoom);
             return;
         }
         if self.links.contains_key(&router) || self.netdb.get(&router).is_some() {
@@ -584,7 +659,7 @@ impl Core {
         let looking: HashSet<Hash> = self.transit.parked.iter().map(|(router, ..)| *router).collect();
         let may_look = looking.contains(&router) || looking.len() < MAX_LOOKUPS;
         if !look_up || !may_look || self.transit.parked.len() >= MAX_PARKED {
-            self.transport_result(traffic, false);
+            self.lost(traffic, Lost::Unknown);
             return;
         }
         self.transit.parked.push_back((router, message, self.now + PARK_FOR, traffic));
@@ -744,7 +819,7 @@ impl Core {
         let parked = std::mem::take(&mut self.transit.parked);
         for (router, message, until, traffic) in parked {
             if until <= now {
-                self.transport_result(traffic, false);
+                self.lost(traffic, Lost::NotFound);
             } else if self.netdb.get(&router).is_some() {
                 self.forward(router, message, traffic);
             } else {

@@ -391,6 +391,8 @@ pub struct Status {
     pub transit_tunnels_used: u64,
     /// Transit sends lost during routing, lookup, dialing or transport queue admission.
     pub transit_forward_failures: u64,
+    /// The same losses, by why they happened.
+    pub transit_failures: crate::core::ForwardFailures,
     /// Estimated bytes charged to the transit share before forwarding.
     pub transit_bytes: u64,
     /// Routers in the NetDB.
@@ -1602,6 +1604,7 @@ impl Driver {
             status.transit_builds_queued = counters.transit.builds_queued;
             status.transit_tunnels_used = counters.transit.active_total;
             status.transit_forward_failures = counters.transit.forward_failures;
+            status.transit_failures = counters.transit.failures;
             status.known_routers = counters.routers;
             status.floodfills = counters.floodfills;
             status.router_info_stores_sent = counters.info_stores_sent;
