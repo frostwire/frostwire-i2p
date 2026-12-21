@@ -4,8 +4,24 @@
 //! The clock that other routers' clocks correct.
 #![allow(clippy::unwrap_used)]
 
-use i2p::clock::Clock;
-use i2p::data::Hash;
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::net::Net;
+use i2p::clock::{Clock, SHARED};
+use i2p::core::{ClientId, ClientSettings, StreamHandle};
+use i2p::crypto::{KeyPair, random};
+use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
+use i2p::encoding::base64_encode;
+use i2p::netdb::NetDb;
+use i2p::transport::ssu2::endpoint::{Endpoint, Output};
+use i2p::{Config, Router};
+use tokio::sync::mpsc::{self, error::TryRecvError};
+use tokio::sync::oneshot;
 
 fn router(n: u8) -> Hash {
     Hash([n; 32])
@@ -45,4 +61,142 @@ fn test_small_differences_and_repeated_routers_do_not_move_the_clock() {
         other.sample(router(1), 900);
     }
     assert_eq!(other.offset_ms(), 0);
+}
+
+/// A core that has tunnels, on a network in memory.
+fn settled() -> Net {
+    let mut net = Net::new(80, 1, 60);
+    assert!(net.run(120, |net| net.cores[0].1.ready()));
+    net.run(60, |_| false);
+    net
+}
+
+#[test]
+fn test_a_router_whose_clock_turns_back_two_hours_goes_on_building() {
+    let mut net = settled();
+    let before = net.cores[0].1.counters();
+    // What the clock said wrongly, or a clock set by hand: every time we noted is now ahead. The
+    // tunnels of before are gone, too, which only tests of them can tell.
+    net.now -= 2 * 3_600_000;
+    net.break_tunnels();
+    let built = |net: &mut Net| net.cores[0].1.counters().tunnels.built > before.tunnels.built + 3;
+    assert!(net.run(60, built), "{:?}", net.cores[0].1.counters());
+    let after = net.cores[0].1.counters();
+    assert!(net.cores[0].1.ready() && after.links >= before.links / 2, "{before:?} {after:?}");
+    // It tells the network again who it is, with the right date.
+    assert!(net.run(60, |net| net.cores[0].1.counters().info_stores_sent > before.info_stores_sent));
+}
+
+/// Opens a destination on a core and waits until others can reach it.
+fn open(net: &mut Net, core: usize, seconds: u64) -> (ClientId, Keys, mpsc::Receiver<StreamHandle>) {
+    let (keys, settings) = (Keys::destination(), ClientSettings { quantity: 2, length: 3 });
+    let (inbound, incoming) = mpsc::channel(64);
+    let (ready, mut is_ready) = oneshot::channel();
+    let now = net.now;
+    let client = net.cores[core].1.open_client(keys.clone(), settings, inbound, ready, now);
+    assert!(net.run(seconds, |_| matches!(is_ready.try_recv(), Ok(Ok(())))), "not ready");
+    (client, keys, incoming)
+}
+
+/// Opens a stream from a destination to another.
+fn connect(net: &mut Net, core: usize, from: ClientId, to: &Keys) -> StreamHandle {
+    let (reply, mut answer) = oneshot::channel();
+    let now = net.now;
+    net.cores[core].1.connect_stream(from, to.public().clone(), reply, now);
+    let mut stream = None;
+    net.run(60, |_| {
+        stream = answer.try_recv().ok();
+        stream.is_some()
+    });
+    stream.expect("an answer").expect("a stream")
+}
+
+#[test]
+fn test_a_clock_turned_back_a_little_stops_nothing() {
+    let mut net = settled();
+    net.now -= 50_000;
+    // Lease sets are made and sent once a second: not only once the clock is where it was.
+    open(&mut net, 0, 30);
+    assert_eq!(net.cores[0].1.counters().tunnels.lost, 0);
+}
+
+/// A router on loopback that speaks SSU2 only and tells the time by the clock of this process, as
+/// the router under test does. Counts who dials it.
+async fn serve(dialed: Arc<AtomicUsize>) -> RouterInfo {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port().to_string();
+    let (keys, transport, intro) = (Keys::router(), KeyPair::generate(), random::<32>());
+    let (host, key) = ("11.1.8.8", base64_encode(transport.public()));
+    let intro64 = base64_encode(&intro);
+    let options = [("host", host), ("port", &*port), ("s", &*key), ("i", &*intro64), ("v", "2")];
+    let address = Address { cost: 10, style: "SSU2".into(), options: Mapping::of(&options) };
+    let options = Mapping::of(&[("caps", "PR"), ("netId", "2"), ("router.version", "0.9.71")]);
+    let info = RouterInfo::create(&keys, SHARED.now_ms(), &[address], &options).unwrap();
+    let mut endpoint = Endpoint::new(keys, transport, intro, info.clone());
+    tokio::spawn(async move {
+        let mut buffer = vec![0; 2048];
+        loop {
+            let received =
+                tokio::time::timeout(Duration::from_millis(20), socket.recv_from(&mut buffer)).await;
+            if let Ok(Ok((len, from))) = received {
+                endpoint.receive(from, &buffer[..len], SHARED.now_ms());
+            }
+            for output in endpoint.poll(SHARED.now_ms()) {
+                match output {
+                    Output::Send(to, packet) => drop(socket.send_to(&packet, to).await),
+                    Output::Accepted { .. } => drop(dialed.fetch_add(1, Ordering::Relaxed)),
+                    _ => {}
+                }
+            }
+        }
+    });
+    info
+}
+
+/// The only test here that moves the clock of the whole process.
+#[test]
+fn test_a_running_router_starts_ssu2_and_its_router_info_anew_when_the_clock_turns_back() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (dialed, mut netdb) = (Arc::new(AtomicUsize::new(0)), NetDb::default());
+    assert!(netdb.add(runtime.block_on(serve(dialed.clone())), SHARED.now_ms()));
+    let dir = std::env::temp_dir().join(format!("i2p-clock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    netdb.save(&dir.join("netdb.dat")).unwrap();
+    let home = |at: SocketAddr| SocketAddr::new("127.0.0.1".parse().unwrap(), at.port());
+    let config = Config::new(&dir).ipv6(false).reseed(false).listen(false);
+    let router = Router::start_via(config, home).unwrap();
+    let until = |what: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !what() {
+            assert!(Instant::now() < end, "{:?}", router.status());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until(&|| router.status().ssu2_links == 1);
+    for n in 0..5 {
+        SHARED.sample(self::router(n), -7200);
+    }
+    assert_eq!(SHARED.offset_ms(), -7_200_000);
+    // The sessions are of no use with timers two hours ahead: it dials again.
+    until(&|| dialed.load(Ordering::Relaxed) > 1 && router.status().ssu2_links > 0);
+    // With a date in the future others would refuse it, and some would ban it.
+    until(&|| router.status().info.unwrap().published() <= SHARED.now_ms());
+    router.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_streams_end_and_destinations_stay_when_the_clock_turns_back() {
+    let mut net = Net::new(80, 2, 60);
+    let (client, _, _incoming) = open(&mut net, 0, 120);
+    let (_, server, mut visitors) = open(&mut net, 1, 120);
+    let mut stream = connect(&mut net, 0, client, &server);
+    let _visitor = visitors.try_recv().unwrap();
+    net.now -= 2 * 3_600_000;
+    // Its timers would wait two hours: better an end that the program sees.
+    let ended = |stream: &mut StreamHandle| stream.incoming.try_recv() == Err(TryRecvError::Disconnected);
+    assert!(net.run(5, |_| ended(&mut stream)));
+    net.run(30, |_| false);
+    let counters = net.cores[0].1.counters();
+    assert!(counters.clients == 1 && counters.tunnels.inbound > 2, "{counters:?}");
 }

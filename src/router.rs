@@ -68,8 +68,11 @@ const RESEED_TRIES: usize = 4;
 const RESEED_PAUSE: Duration = Duration::from_mins(15);
 /// How often the NetDB is saved.
 const SAVE_EVERY: Duration = Duration::from_mins(10);
-/// How old our own router info may get before we sign a new one.
-const RENEW_EVERY: Duration = Duration::from_mins(25);
+/// How old our own router info may get before we sign a new one, in milliseconds.
+const RENEW_EVERY: u64 = 25 * 60_000;
+/// How far ahead of our clock its date may be, in milliseconds: other routers refuse, and some
+/// ban, a router whose date lies in the future.
+const DATED_AHEAD: u64 = 10_000;
 /// Messages that may wait for one link. More are dropped, as a full network queue would.
 const LINK_QUEUE: usize = 1024;
 /// Messages from all links that may wait for the core.
@@ -86,6 +89,8 @@ const FAILED_FOR: Duration = Duration::from_mins(10);
 const DATAGRAMS_AT_ONCE: usize = 64;
 /// How often the router asks others whether they reach its UDP port.
 const RETEST: Duration = Duration::from_mins(20);
+/// A clock that turns back by more than this starts SSU2 anew, in milliseconds.
+const TURNED_BACK: u64 = 60_000;
 /// How soon a peer test that told nothing is tried again.
 const RETEST_UNKNOWN: Duration = Duration::from_mins(1);
 /// How often a firewalled router looks for more introducers, when it has fewer than three.
@@ -830,6 +835,8 @@ struct Driver {
     shared: Arc<Shared>,
     /// Router keys.
     keys: Keys,
+    /// What the clock said last.
+    clock: u64,
     /// NTCP2 static key, and what else it takes to answer dialers.
     door: Arc<Door>,
     /// Links that others opened.
@@ -840,8 +847,6 @@ struct Driver {
     congestion: Option<char>,
     /// Our router info, for handshakes.
     info: RouterInfo,
-    /// When it was signed.
-    renewed: Instant,
     /// The brain.
     core: Core,
     /// Links by router.
@@ -907,9 +912,7 @@ impl Driver {
         let mut iv = [0; 16];
         iv.copy_from_slice(&hkdf1(&transport.secret(), b"NTCP2 published IV", "")[..16]);
         let public = config.incoming.map(|(_, public)| public);
-        let ssu2_keys = KeyPair::from_secret(&hkdf1(&transport.secret(), b"SSU2 static key", ""));
-        let mut intro = [0; 32];
-        intro.copy_from_slice(&hkdf1(&transport.secret(), b"SSU2 intro key", "")[..]);
+        let (ssu2_keys, intro) = ssu2_keys(&transport);
         let unstarted = bind_udp(&config);
         let udp_port = unstarted.as_ref().and_then(|socket| socket.local_addr().ok()).map(|at| at.port());
         // IPv6 on the same port, if we have a public address; never with a fixed address of ours.
@@ -938,13 +941,7 @@ impl Driver {
             socket6: None,
             unstarted6,
             port,
-            endpoint: {
-                let mut endpoint = Endpoint::new(keys.clone(), ssu2_keys, intro, info.clone());
-                endpoint.set_listening(config.listen);
-                endpoint.set_route(route.clone());
-                endpoint.set_ipv6(ipv6.is_some());
-                endpoint
-            },
+            endpoint: endpoint(&keys, &transport, &info, &config, &route, ipv6.is_some()),
         });
         let mut netdb = NetDb::new(info.hash());
         netdb.set_ipv6(ipv6.is_some());
@@ -957,12 +954,12 @@ impl Driver {
             config,
             shared,
             keys,
+            clock: now_ms(),
             door: Arc::new(Door::new(transport, info.hash(), iv)),
             accepted: 0,
             accepted_udp: 0,
             congestion,
             info,
-            renewed: Instant::now(),
             core,
             links: HashMap::new(),
             tasks: JoinSet::new(),
@@ -1033,6 +1030,7 @@ impl Driver {
                 () = tokio::time::sleep(pace) => {}
                 Some(_) = self.tasks.join_next() => {}
             }
+            self.watch_clock();
             self.core.tick(now_ms());
             self.act(&events);
             self.udp_out();
@@ -1061,6 +1059,40 @@ impl Driver {
         })
         .await;
         self.tasks.shutdown().await;
+    }
+
+    /// Keeps up with the clock, which other routers or its owner correct, and which goes on while
+    /// the computer sleeps and [`Instant`] does not. Our router info gets a date that others
+    /// believe. The core sees to its own timers.
+    fn watch_clock(&mut self) {
+        let now = now_ms();
+        let before = std::mem::replace(&mut self.clock, now);
+        let signed = self.info.published();
+        if now.saturating_add(TURNED_BACK) < before {
+            self.restart_ssu2(now);
+        } else if signed > now.saturating_add(DATED_AHEAD) || now.saturating_sub(signed) > RENEW_EVERY {
+            self.renew();
+        }
+    }
+
+    /// Starts SSU2 anew after the clock turned back. It notes when to do what by that clock:
+    /// sessions, dials and peer tests would stand still until the clock is there again.
+    fn restart_ssu2(&mut self, now: u64) {
+        if let Some(udp) = &mut self.udp {
+            udp.endpoint.close_all(now);
+        }
+        self.udp_out();
+        let ipv6 = self.ipv6.is_some();
+        if let Some(udp) = &mut self.udp {
+            udp.endpoint = endpoint(&self.keys, &self.door.keys, &self.info, &self.config, &self.route, ipv6);
+        }
+        let sessions = self.links.extract_if(|_, link| matches!(link.way, Way::Udp { .. }));
+        for (router, _) in sessions.collect::<Vec<_>>() {
+            self.core.link_down(router, now);
+        }
+        (self.udp_tested, self.udp6_tested) = (None, None);
+        // Our introducers went with their sessions, and the date is wrong too.
+        self.renew();
     }
 
     /// Passes news on to the core.
@@ -1581,7 +1613,6 @@ impl Driver {
 
     /// Signs a new router info.
     fn renew(&mut self) {
-        self.renewed = Instant::now();
         let (public, reached, share) = (self.ntcp2_public(), self.accepted > 0, self.config.share);
         let ssu2 = self.udp.as_ref().map(|udp| Ssu2Address {
             key: *udp.endpoint.static_key(),
@@ -1679,9 +1710,6 @@ impl Driver {
                 let found = crate::reseed::reseed(RESEED_WANTED, RESEED_TRIES, now_ms() / 1000, |_| {});
                 let _ = events.blocking_send(Event::Reseeded(found));
             });
-        }
-        if self.renewed.elapsed() > RENEW_EVERY {
-            self.renew();
         }
         if self.saved.elapsed() > SAVE_EVERY {
             self.save();
@@ -2021,6 +2049,31 @@ pub(crate) fn caps(share: u32, public: bool, reached: bool, congestion: Option<c
     };
     let congestion = congestion.map_or_else(String::new, String::from);
     format!("{class}{reach}{congestion}")
+}
+
+/// Our SSU2 static key and intro key. Others keep them with our address, so they stay the same.
+fn ssu2_keys(transport: &KeyPair) -> (KeyPair, [u8; 32]) {
+    let keys = KeyPair::from_secret(&hkdf1(&transport.secret(), b"SSU2 static key", ""));
+    let mut intro = [0; 32];
+    intro.copy_from_slice(&hkdf1(&transport.secret(), b"SSU2 intro key", "")[..]);
+    (keys, intro)
+}
+
+/// SSU2 without any session yet.
+fn endpoint(
+    keys: &Keys,
+    transport: &KeyPair,
+    info: &RouterInfo,
+    config: &Config,
+    route: &Route,
+    ipv6: bool,
+) -> Endpoint {
+    let (ssu2_keys, intro) = ssu2_keys(transport);
+    let mut endpoint = Endpoint::new(keys.clone(), ssu2_keys, intro, info.clone());
+    endpoint.set_listening(config.listen);
+    endpoint.set_route(route.clone());
+    endpoint.set_ipv6(ipv6);
+    endpoint
 }
 
 /// What we publish for SSU2.

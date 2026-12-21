@@ -74,6 +74,10 @@ const PUBLISH_COPIES: usize = 4;
 const PUBLISH_TRIES: usize = 10;
 /// How long a floodfill has to confirm our router info, in milliseconds.
 const PUBLISH_TIMEOUT: u64 = 15_000;
+/// A clock that turns back by more than this stops our timers for too long, in milliseconds.
+const TURNED_BACK: u64 = 60_000;
+/// Longer than any timer of a tunnel, search or stream runs, in milliseconds.
+const ALL_TIMERS: u64 = 3_600_000;
 
 /// What a transport queue admission contributes to the transit counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -728,7 +732,9 @@ impl Core {
         self.now = now;
         self.tick_clients();
         self.flush_batches();
-        if now.saturating_sub(self.housekeeping) < 1000 {
+        if now.saturating_add(TURNED_BACK) < self.housekeeping {
+            self.clock_moved(now);
+        } else if now >= self.housekeeping && now - self.housekeeping < 1000 {
             return;
         }
         let elapsed = now.saturating_sub(self.housekeeping).min(10_000);
@@ -743,6 +749,30 @@ impl Core {
         self.close_idle_links();
         self.netdb.expire(now);
         self.publish();
+    }
+
+    /// The clock turned back to `now`, because it was wrong or because somebody set it. Every time
+    /// we noted now lies ahead, and what waits for it would stand still until the clock is there
+    /// again. So whatever runs on a timer ends as if its time were up: tunnels, builds, searches
+    /// and streams, whose owners can open them again. Links and destinations stay.
+    fn clock_moved(&mut self, now: u64) {
+        self.now = self.housekeeping.saturating_add(ALL_TIMERS);
+        self.expire_tunnels();
+        self.tick_lookups();
+        self.tick_clients();
+        // What is left are caches and searches that nobody waits for.
+        self.fail_lookups(&Error::Timeout);
+        self.lookups = Lookups::default();
+        self.tags.clear();
+        // Nobody failed us: it was our clock.
+        self.netdb.forgive();
+        self.now = now;
+        self.started = self.started.min(now);
+        self.netdb.set_started(self.started);
+        self.links.values_mut().for_each(|link| link.used = link.used.min(now));
+        self.congestion_published = None;
+        self.publication.pending.clear();
+        self.published = 0;
     }
 
     /// Whether streams, or messages waiting at the gateway of a tunnel of others, need short
