@@ -566,6 +566,16 @@ impl Core {
 
     // ---- Messages ----
 
+    /// Takes the router info that `from` sent over a link: its own only. What it says about others
+    /// is none of our business, or it could fill the NetDB with routers it made up.
+    pub fn info_received(&mut self, from: Hash, raw: &[u8], now: u64) {
+        if let Ok(info) = RouterInfo::parse(raw)
+            && info.hash() == from
+        {
+            self.netdb.add(info, now);
+        }
+    }
+
     /// Handles a message that came over a link. Garbage is dropped: the sender may be anyone.
     pub fn receive(&mut self, from: Hash, message: Message, now: u64) {
         self.now = now;

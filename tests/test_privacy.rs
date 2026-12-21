@@ -151,6 +151,20 @@ fn test_a_router_info_sent_down_a_lease_does_not_mark_the_router_behind_it() {
 }
 
 #[test]
+fn test_a_router_tells_us_only_about_itself() {
+    let mut net = Net::new(60, 1, 10);
+    let strangers: Vec<RouterInfo> = (0..2).map(|n| describe(&Keys::router(), 200 + n, "PR")).collect();
+    let [one, other] = &strangers[..] else { unreachable!() };
+    let now = net.now;
+    let core = &mut net.cores[0].1;
+    core.info_received(one.hash(), other.as_bytes(), now);
+    core.info_received(one.hash(), &[1, 2, 3], now);
+    assert!(core.netdb.get(&other.hash()).is_none());
+    core.info_received(one.hash(), one.as_bytes(), now);
+    assert!(core.netdb.get(&one.hash()).is_some());
+}
+
+#[test]
 fn test_a_floodfill_cannot_make_whoever_asked_it_answer_a_build() {
     let mut net = Net::new(60, 1, 60);
     let site = open(&mut net, 0);

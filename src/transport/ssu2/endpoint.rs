@@ -88,7 +88,7 @@ pub enum Output {
     },
     /// A message came in.
     Message(Hash, Message),
-    /// A router info came in.
+    /// A router sent its own router info.
     Info(Vec<u8>),
     /// A router told us the address it sees us at.
     Observed(Hash, SocketAddr),
@@ -684,10 +684,14 @@ impl Endpoint {
             }
             Event::Moved(_) => {}
             Event::Block(Block::RouterInfo { data, .. }) => {
+                // Those of others only serve peer tests and relays here: the rest of the router does
+                // not take from one router what it says about others.
                 if let Ok(info) = RouterInfo::parse(&data) {
+                    if info.hash() == router {
+                        self.out.push_back(Output::Info(data));
+                    }
                     self.learn(info);
                 }
-                self.out.push_back(Output::Info(data));
             }
             Event::Block(Block::PeerTest { number, code, hash, data }) => {
                 let sessions = sessions.get_or_insert_with(|| self.session_list());

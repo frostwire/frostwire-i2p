@@ -513,15 +513,23 @@ fn test_a_router_that_dials_itself_gets_nowhere() {
 }
 
 #[test]
-fn test_router_infos_and_addresses_are_passed_on() {
+fn test_a_routers_own_info_and_addresses_are_passed_on() {
     let mut net = Net::new();
     let id = net.dial();
     net.run(1_000, |_| true);
     let theirs = net.nodes[1].accepted()[0].0;
-    net.nodes[0].endpoint.send_control(id, Block::RouterInfo { data: vec![1, 2, 3], flood: false });
+    // What a router says about others stays here.
+    let (own, other) = (net.nodes[0].info.as_bytes().to_vec(), Node::new(3).info.as_bytes().to_vec());
+    for data in [vec![1, 2, 3], other, own.clone()] {
+        net.nodes[0].endpoint.send_control(id, Block::RouterInfo { data, flood: false });
+    }
     net.nodes[1].endpoint.send_control(theirs, Block::Address(at(7)));
     net.run(1_000, |_| true);
-    assert!(net.nodes[1].got.iter().any(|o| matches!(o, Output::Info(data) if data == &[1, 2, 3])));
+    let infos = net.nodes[1].got.iter().filter_map(|output| match output {
+        Output::Info(data) => Some(data),
+        _ => None,
+    });
+    assert_eq!(infos.collect::<Vec<_>>(), [&own]);
     assert!(net.nodes[0].got.iter().any(|o| matches!(o, Output::Observed(_, seen) if *seen == at(7))));
     // Going away tells everybody.
     net.nodes[1].endpoint.close_all(net.now);

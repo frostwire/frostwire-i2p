@@ -743,7 +743,7 @@ enum Event {
     /// A message came in.
     Message(Hash, Message),
     /// A router sent its current router info.
-    Info(Vec<u8>),
+    Info(Hash, Vec<u8>),
     /// A router dialed us, and the handshake is over.
     Accepted(Box<(RouterInfo, LinkReader, LinkWriter)>),
     /// Reseeding ended.
@@ -1091,11 +1091,7 @@ impl Driver {
                 }
             }
             Event::Message(from, message) => self.core.receive(from, message, now),
-            Event::Info(raw) => {
-                if let Ok(info) = RouterInfo::parse(&raw) {
-                    self.core.netdb.add(info, now);
-                }
-            }
+            Event::Info(from, raw) => self.core.info_received(from, &raw, now),
             Event::Accepted(link) => self.accept(*link, events),
             Event::Reseeded(Ok(infos)) => {
                 for info in infos {
@@ -1757,7 +1753,7 @@ async fn run_link(
             for block in blocks {
                 let event = match block {
                     Block::I2np(message) => Event::Message(router, message),
-                    Block::RouterInfo(raw) => Event::Info(raw),
+                    Block::RouterInfo(raw) => Event::Info(router, raw),
                     Block::Termination(_) => return,
                     Block::DateTime(_) => continue,
                 };
