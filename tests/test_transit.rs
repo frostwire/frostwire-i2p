@@ -909,3 +909,38 @@ fn test_a_router_near_its_link_limit_refuses_tunnels_to_routers_it_has_no_link_t
     ask(&mut lone, last - to, 1);
     assert_eq!(lone.transit().accepted, accepted + 1);
 }
+
+#[test]
+fn test_a_tunnel_we_are_in_gets_a_link_before_one_that_carries_nothing() {
+    // 64 KiB/s: 300 links.
+    let mut lone = Lone::of(120, 64);
+    let next = lone.other(4);
+    let direction = Direction::Outbound { reply_gateway: lone.others[5], reply_tunnel: 9 };
+    let build = lone.build(&[lone.hop(), next], direction);
+    let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+    assert_eq!(lone.send(message, next.router).len(), 1);
+    // The next hop's link goes; meanwhile links that carry nothing fill all the room there is.
+    lone.core.link_down(next.router, lone.now);
+    loop {
+        let router = Hash(random());
+        if !lone.core.link_offered(router, lone.now) {
+            break;
+        }
+        lone.core.link_up(router, lone.now);
+    }
+    for at in 6..lone.others.len() {
+        let router = lone.others[at];
+        if lone.core.want_link(router, lone.now) {
+            lone.core.link_up(router, lone.now);
+        }
+    }
+    lone.core.take_actions();
+    assert!(lone.core.counters().links >= 292, "{} links", lone.core.counters().links);
+    // Once they have been idle a while, one of them makes way for the tunnel.
+    lone.now += 31_000;
+    let tunnel = build.first_tunnel;
+    let data = Message::new(lone.now + 60_000, Body::TunnelData { tunnel, data: Box::new([7; 1024]) });
+    let passed = lone.send(data, next.router);
+    assert!(matches!(passed[..], [Message { body: Body::TunnelData { .. }, .. }]), "{:?}", lone.transit());
+    assert_eq!(lone.transit().failures.no_room, 0);
+}

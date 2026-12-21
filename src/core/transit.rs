@@ -593,6 +593,14 @@ impl Core {
         for_others < self.max_links() * 2 / 5 && self.links.len() + LINKS_KEPT_FREE < self.max_links()
     }
 
+    /// Room for a link that a tunnel we are in needs: whatever links others opened for us, as
+    /// long as some remain, or one that has carried nothing for a while and that no tunnel needs.
+    /// Java I2P keeps no share of its links apart either, and closes idle ones sooner the more it
+    /// has.
+    fn room_for_joined(&mut self) -> bool {
+        self.links.len() + LINKS_KEPT_FREE < self.max_links() || self.make_room(false)
+    }
+
     /// Sends the build on: to the next hop, or from an endpoint back to the creator as a reply. A
     /// next hop we do not know is looked up only for a tunnel we joined.
     fn pass_build_on(&mut self, request: &Request, records: Vec<ShortRecord>, accepted: bool) {
@@ -654,7 +662,9 @@ impl Core {
     /// Sends a message for somebody else's tunnel. A router we know nothing of is looked up first
     /// if `look_up`; the message waits for it a little.
     fn send_for_others(&mut self, router: Hash, message: Message, look_up: bool, traffic: Traffic) {
-        if router == self.us() || !self.may_link_for_others(&router) {
+        // A tunnel we are in may also take a link from one that carries nothing.
+        let joined = look_up || traffic == Traffic::Data;
+        if router == self.us() || !(self.may_link_for_others(&router) || joined && self.room_for_joined()) {
             self.lost(traffic, Lost::NoRoom);
             return;
         }

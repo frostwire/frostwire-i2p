@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - A tunnel the router is in may take the link of one that has carried nothing for 30 seconds
+    and that no tunnel needs, and the share of links kept for others no longer holds it back. At
+    the link limit on the live network, data for tunnels it carried was lost when the next hop's
+    link had closed and no room was left to open it again.
+
   - Past 81% of its links in use, a router joins no tunnel whose next hop it has no link to, as
     Java I2P does. On the live network, at its limit of 1100 links, it took tunnels it could not
     pass on, and its refusals went nowhere either, so their creators waited for nothing; the
