@@ -166,8 +166,17 @@ class Release:
         require(run("git", "branch", "--show-current") == "master", "Release from master")
         require(not run("git", "status", "--porcelain", "--untracked-files=no"), "Commit or stash tracked changes")
         run("git", "fetch", "-q", "origin", "master")
-        require(self.sha == run("git", "rev-parse", "origin/master"), "Push master, or pull it: HEAD must equal origin/master")
-        if date != datetime.date.today().isoformat() and not self.crate_published():
+        published = self.crate_published()
+        if published:
+            # The rest of the release belongs to the commit the crate was built from, even if master went on.
+            self.sha = self.crate_commit()
+            require(self.sha, f"crates.io's {self.version} does not say which commit it was built from")
+            require(run("git", "merge-base", "origin/master", self.sha) == self.sha,
+                    f"crates.io's {self.version} was built from {self.sha[:9]}, which is not on origin/master")
+        else:
+            require(self.sha == run("git", "rev-parse", "origin/master"),
+                    "Push master, or pull it: HEAD must equal origin/master")
+        if date != datetime.date.today().isoformat() and not published:
             print(f"note: the changelog is dated {date}, not today", file=sys.stderr)
         return None
 
@@ -197,11 +206,14 @@ class Release:
         status, _ = http(f"https://crates.io/api/v1/crates/{CRATE}/{self.version}")
         return status == 200
 
+    def crate_commit(self):
+        status, data = http(f"https://static.crates.io/crates/{CRATE}/{CRATE}-{self.version}.crate")
+        require(status == 200, "crates.io lists the version but serves no .crate yet: retry in a minute")
+        return vcs_commit(data)
+
     def crate(self):
         if self.crate_published():
-            status, data = http(f"https://static.crates.io/crates/{CRATE}/{CRATE}-{self.version}.crate")
-            require(status == 200, "crates.io lists the version but serves no .crate yet: retry in a minute")
-            require(vcs_commit(data) == self.sha, f"crates.io's {self.version} was not built from {self.sha[:9]}")
+            require(self.crate_commit() == self.sha, f"crates.io's {self.version} was not built from {self.sha[:9]}")
             return None
         if not self.go:
             return f"cargo publish {CRATE} {self.version}"

@@ -8,6 +8,7 @@ import sys
 import tarfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release  # noqa: E402
@@ -93,6 +94,55 @@ class CrateTest(unittest.TestCase):
 
     def test_crate_without_vcs_info(self):
         self.assertIsNone(release.vcs_commit(crate_with({})))
+
+
+class ResumeTest(unittest.TestCase):
+    """`check` in a checkout whose master is at `head`, with crates.io and git answering from memory."""
+
+    VERSION = release.tomllib.loads((release.ROOT / "Cargo.toml").read_text())["package"]["version"]
+
+    def check(self, head, origin, built_from=None, on_master=True):
+        def run(*args, **_):
+            if args[:2] == ("git", "merge-base"):
+                return args[3] if on_master else "0" * 9
+            return {("git", "rev-parse", "HEAD"): head, ("git", "rev-parse", "origin/master"): origin,
+                    ("git", "branch", "--show-current"): "master"}.get(args, "")
+
+        def http(url, *_, **__):
+            if built_from is None:
+                return 404, b""
+            vcs = {"git": {"sha1": built_from}} if built_from else {}
+            return 200, crate_with(vcs) if url.endswith(".crate") else b"{}"
+
+        with mock.patch.multiple(release, run=run, http=http, release_notes=lambda *_: ("t", "b"),
+                                 changelog_header=lambda _: (self.VERSION, "2027-01-07")), \
+                mock.patch.object(Path, "exists", lambda _: True), \
+                mock.patch.object(Path, "read_text", self.read_text), \
+                mock.patch("sys.stderr", io.StringIO()):
+            made = release.Release(self.VERSION, go=False)
+            made.check()
+            return made.sha
+
+    @staticmethod
+    def read_text(path, *_):
+        if path.suffix == ".md":
+            return ""
+        with open(path, encoding="utf-8") as file:
+            return file.read()
+
+    def test_unpublished_version_is_released_from_the_head_of_master(self):
+        self.assertEqual("aaa", self.check("aaa", "aaa"))
+        with self.assertRaises(release.Stop):
+            self.check("aaa", "bbb")
+
+    def test_published_version_goes_on_with_the_commit_of_the_crate(self):
+        self.assertEqual("aaa", self.check("bbb", "bbb", built_from="aaa"))
+
+    def test_crate_from_elsewhere_stops(self):
+        with self.assertRaises(release.Stop):
+            self.check("bbb", "bbb", built_from="aaa", on_master=False)
+        with self.assertRaises(release.Stop):
+            self.check("bbb", "bbb", built_from="")
 
 
 class DownloadsPageTest(unittest.TestCase):
