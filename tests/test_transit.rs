@@ -680,7 +680,7 @@ fn test_a_router_that_uses_its_whole_share_for_a_while_refuses_new_tunnels() {
 }
 
 #[test]
-fn test_a_router_asked_directly_for_a_router_info_tells_only_of_itself_and_its_links() {
+fn test_a_router_asked_directly_for_a_router_info_tells_only_of_itself() {
     let mut lone = Lone::new(64);
     let (us, asker, known) = (lone.core.router_info().hash(), lone.others[0], lone.others[1]);
     let expires = lone.now + 600_000;
@@ -692,22 +692,20 @@ fn test_a_router_asked_directly_for_a_router_info_tells_only_of_itself_and_its_l
         Body::Store(store) => Some(store.key),
         _ => None,
     };
-    // Our own router info, and that of a router we have a link with. One we merely know may have
-    // been given to us through a tunnel, by somebody who now asks around for who has it.
+    // Our own router info, but nothing of routers that we know or have a link with: that would help
+    // to find the router behind a destination.
     let answer = lone.send(ask(us, (asker, None), LookupKind::Router, None), asker);
     assert_eq!(answer.iter().map(stored).collect::<Vec<_>>(), [Some(us)]);
-    let answer = lone.send(ask(known, (asker, None), LookupKind::Router, None), asker);
-    assert_eq!(answer.iter().map(stored).collect::<Vec<_>>(), [None]);
+    let nothing = |answer: &[Message]| {
+        matches!(answer, [Message { body: Body::SearchReply { peers, from, .. }, .. }]
+            if peers.is_empty() && *from == us)
+    };
+    let unlinked = lone.send(ask(known, (asker, None), LookupKind::Router, None), asker);
     assert!(lone.core.want_link(known, lone.now));
     lone.collect_all();
-    let answer = lone.send(ask(known, (asker, None), LookupKind::Router, None), asker);
-    assert_eq!(answer.iter().map(stored).collect::<Vec<_>>(), [Some(known)]);
-    // One we do not know: the floodfills closest to it that we have links with.
-    let answer = lone.send(ask(Hash([9; 32]), (asker, None), LookupKind::Router, None), asker);
-    assert!(
-        matches!(&answer[..], [Message { body: Body::SearchReply { peers, from, .. }, .. }] if !peers.is_empty() && *from == us),
-        "{answer:?}"
-    );
+    let linked = lone.send(ask(known, (asker, None), LookupKind::Router, None), asker);
+    let unknown = lone.send(ask(Hash([9; 32]), (asker, None), LookupKind::Router, None), asker);
+    assert!([unlinked, linked, unknown].iter().all(|answer| nothing(answer)));
     // Into the tunnel the asker named, encrypted with the key it gave.
     let (key, tag) = (random(), random());
     let answer = lone.send(ask(us, (asker, Some(77)), LookupKind::Router, Some((key, tag))), asker);
@@ -731,6 +729,9 @@ fn test_a_router_asked_directly_for_a_router_info_tells_only_of_itself_and_its_l
         !lone.send_from(sender, lookup, victim).is_empty()
     });
     assert_eq!(answers.count(), 14);
+    // And the one that was named can still ask for itself.
+    let lookup = ask(us, (victim, None), LookupKind::Router, None);
+    assert!(!lone.send_from(victim, lookup, victim).is_empty());
 }
 
 #[test]

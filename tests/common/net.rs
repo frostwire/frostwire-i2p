@@ -37,6 +37,8 @@ pub struct Relay {
     pub explored: usize,
     /// Lookups for floodfills near a random key: for a router that does not exist.
     pub sought: usize,
+    /// How often it was asked for a lease set.
+    pub lease_lookups: usize,
 }
 
 /// Who is who and what is on its way.
@@ -61,6 +63,11 @@ pub struct Net {
     pub forged_build: Option<Vec<ShortRecord>>,
     /// Hostile floodfills: a hash they name as a router in every answer.
     pub named_by_all: Option<Hash>,
+    /// A floodfill that others do not name, and whether hostile ones name it in answers about lease
+    /// sets.
+    pub secret: Option<(Hash, bool)>,
+    /// How often each router was looked up.
+    pub router_lookups: HashMap<Hash, usize>,
     /// Hostile endpoints: they keep the answers to outbound builds, whose message IDs land here.
     pub held_replies: Option<Vec<u32>>,
 }
@@ -79,6 +86,25 @@ pub fn describe(keys: &Keys, number: usize, caps: &str) -> RouterInfo {
 }
 
 impl Relay {
+    /// A router that has done nothing yet.
+    fn new(keys: Keys, info: RouterInfo) -> Self {
+        let (tunnels, stored, named) = Default::default();
+        Self {
+            keys,
+            info,
+            tunnels,
+            stored,
+            named,
+            code: 0,
+            deaf: false,
+            asked: 0,
+            requests: Vec::new(),
+            explored: 0,
+            sought: 0,
+            lease_lookups: 0,
+        }
+    }
+
     /// Whether it is the last hop of a tunnel that ends at `router`.
     pub fn leads_to(&self, router: &Hash) -> bool {
         self.tunnels.values().any(|(joined, _)| joined.next_router == *router)
@@ -94,23 +120,7 @@ impl Net {
             .map(|number| {
                 let keys = Keys::router();
                 let info = describe(&keys, number, if number % 2 == 0 { "XfR" } else { "PR" });
-                let (tunnels, stored, named) = Default::default();
-                (
-                    info.hash(),
-                    Relay {
-                        keys,
-                        info,
-                        tunnels,
-                        stored,
-                        named,
-                        code: 0,
-                        deaf: false,
-                        asked: 0,
-                        requests: Vec::new(),
-                        explored: 0,
-                        sought: 0,
-                    },
-                )
+                (info.hash(), Relay::new(keys, info))
             })
             .collect();
         let cores = (0..cores)
@@ -139,6 +149,8 @@ impl Net {
             lease_lookups: HashMap::new(),
             forged_build: None,
             named_by_all: None,
+            secret: None,
+            router_lookups: HashMap::new(),
             held_replies: None,
         }
     }
@@ -230,6 +242,13 @@ impl Net {
         }
     }
 
+    /// Adds a relay.
+    pub fn add_relay(&mut self, keys: Keys, info: RouterInfo) -> Hash {
+        let hash = info.hash();
+        self.relays.insert(hash, Relay::new(keys, info));
+        hash
+    }
+
     pub fn message(&self, body: Body) -> Message {
         Message::new(self.now + 60_000, body)
     }
@@ -313,6 +332,9 @@ impl Net {
                 relay.explored += usize::from(lookup.kind == LookupKind::Explore);
                 if lookup.kind == LookupKind::LeaseSet {
                     *self.lease_lookups.entry(lookup.key).or_default() += 1;
+                    relay.lease_lookups += 1;
+                } else if lookup.kind == LookupKind::Router {
+                    *self.router_lookups.entry(lookup.key).or_default() += 1;
                 }
                 let nobody = !self.relays.contains_key(&lookup.key);
                 let relay = self.relays.get_mut(&us).unwrap();
@@ -336,7 +358,13 @@ impl Net {
                             others.truncate(3);
                             others
                         } else {
-                            self.closest(&lookup.key, 3, &lookup.excluded)
+                            let mut peers = self.closest(&lookup.key, 3, &lookup.excluded);
+                            if let Some((secret, true)) = self.secret
+                                && lookup.kind == LookupKind::LeaseSet
+                            {
+                                peers.insert(0, secret);
+                            }
+                            peers
                         };
                         self.relays.get_mut(&us).unwrap().named.extend(peers.iter().copied());
                         Body::SearchReply { key: lookup.key, peers, from: us }
@@ -366,7 +394,11 @@ impl Net {
     fn closest(&self, key: &Hash, count: usize, skip: &[Hash]) -> Vec<Hash> {
         let target = routing_key(key, self.now);
         let floodfills = self.relays.iter().filter(|(_, relay)| relay.info.is_floodfill());
-        let mut near: Vec<Hash> = floodfills.map(|(hash, _)| *hash).filter(|it| !skip.contains(it)).collect();
+        let secret = self.secret.map(|(router, _)| router);
+        let mut near: Vec<Hash> = floodfills
+            .map(|(hash, _)| *hash)
+            .filter(|it| !skip.contains(it) && Some(*it) != secret)
+            .collect();
         near.sort_by_key(|hash| target.distance(hash));
         near.truncate(count);
         near

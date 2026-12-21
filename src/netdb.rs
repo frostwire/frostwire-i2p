@@ -328,17 +328,8 @@ impl NetDb {
     }
 
     /// Whether a router can be asked as a floodfill.
-    fn is_usable_floodfill(info: &RouterInfo) -> bool {
+    pub fn is_usable_floodfill(info: &RouterInfo) -> bool {
         info.is_floodfill() && info.version() >= MIN_VERSION && info.identity().x25519().is_some()
-    }
-
-    /// The floodfills closest to a key today, of some routers.
-    pub fn closest_floodfills_of(&self, routers: &[Hash], key: &Hash, count: usize, now: u64) -> Vec<Hash> {
-        let target = routing_key(key, now);
-        let known = routers.iter().filter(|hash| self.get(hash).is_some_and(Self::is_usable_floodfill));
-        let mut near: Vec<_> = known.map(|hash| (target.distance(hash), *hash)).collect();
-        near.sort_unstable();
-        near.into_iter().take(count).map(|(_, hash)| hash).collect()
     }
 
     /// The floodfills closest to a key today, without the excluded ones.

@@ -637,7 +637,8 @@ impl Core {
             let entry = Entry::LeaseSet(raw.clone());
             let store = Store { key, reply: Some((token, tunnel, gateway)), entry };
             let message = self.message(Body::Store(store));
-            if self.send_to_floodfill(Some(client.id), floodfill, message) {
+            let Some(to) = self.floodfill_key(None, &floodfill) else { continue };
+            if self.send_to_floodfill(Some(client.id), floodfill, &to, message) {
                 client.tokens.push(token);
                 client.stored_at.insert(floodfill);
                 client.sent_at = self.now;
@@ -841,7 +842,12 @@ impl Core {
         for Clove { target, message } in received.payload.cloves {
             match (target, message.body) {
                 (Target::Local, Body::Store(store)) => {
-                    if let Entry::LeaseSet(raw) = &store.entry {
+                    // Only its own: with others it could fill our memory and make us forget peers.
+                    if let Entry::LeaseSet(raw) = &store.entry
+                        && let Ok(set) = LeaseSet::parse(raw, seconds(now))
+                        && set.x25519.is_some()
+                        && set.x25519 == received.peer
+                    {
                         self.lease_set_received(Some(id), store.key, raw);
                     }
                 }

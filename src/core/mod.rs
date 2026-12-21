@@ -645,7 +645,10 @@ impl Core {
                 }
                 (TagUse::Lookup(goal), Body::Store(store)) if store.key == goal.key => {
                     match (&store.entry, goal.kind) {
-                        (Entry::Router(_), LookupKind::Router) => self.router_received(&store),
+                        (Entry::Router(_), LookupKind::Router) => match goal.owner {
+                            Some(owner) => self.told_of(owner, &store),
+                            None => self.router_received(&store),
+                        },
                         // The router itself keeps one only until a destination adopts it: a second
                         // answer, after the search, would be there for the next destination.
                         (Entry::LeaseSet(raw), LookupKind::LeaseSet)
@@ -799,7 +802,8 @@ impl Core {
         let (gateway, tunnel) = self.way_in(None)?;
         let store = Store::router(&self.info, Some((token, tunnel, gateway))).ok()?;
         let message = self.message(Body::Store(store));
-        self.send_to_floodfill(None, floodfill, message).then_some(token)
+        let to = self.floodfill_key(None, &floodfill)?;
+        self.send_to_floodfill(None, floodfill, &to, message).then_some(token)
     }
 
     /// The congestion letter our router info should carry now, if it changed and may be published:

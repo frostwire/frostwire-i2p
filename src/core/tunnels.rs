@@ -457,6 +457,7 @@ impl Core {
         let now = self.now;
         // What the tunnels that end carried tells what their pools will ask of hops.
         let lifetime = u64::from(LIFETIME) * 1000;
+        self.tunnels.inbound.values_mut().for_each(|tunnel| tunnel.assembler.expire(now));
         let carried = &mut self.tunnels.carried;
         for (inbound, tunnels) in [(true, &mut self.tunnels.inbound), (false, &mut self.tunnels.outbound)] {
             tunnels.retain(|_, tunnel| {
@@ -707,11 +708,14 @@ impl Core {
     }
 
     /// Encrypts a message to a floodfill and sends it through a tunnel.
-    pub(super) fn send_to_floodfill(&mut self, owner: Owner, floodfill: Hash, message: Message) -> bool {
-        let Some(key) = self.netdb.get(&floodfill).and_then(|info| info.identity().x25519().copied()) else {
-            return false;
-        };
-        let Ok(garlic) = seal_to_router(&key, &[Clove::local(message)], seconds(self.now)) else {
+    pub(super) fn send_to_floodfill(
+        &mut self,
+        owner: Owner,
+        floodfill: Hash,
+        key: &[u8; 32],
+        message: Message,
+    ) -> bool {
+        let Ok(garlic) = seal_to_router(key, &[Clove::local(message)], seconds(self.now)) else {
             return false;
         };
         let message = self.message(Body::Garlic(garlic));

@@ -13,7 +13,10 @@ use common::net::{Net, describe};
 use i2p::core::{Action, ClientId, ClientSettings, StreamHandle};
 use i2p::crypto::KeyPair;
 use i2p::data::{Destination, Hash, Keys, Lease, LeaseSet, RouterInfo};
+use i2p::garlic::Clove;
+use i2p::garlic::ratchet::Sessions;
 use i2p::i2np::{Body, Entry, Lookup, LookupKind, Message, Store, seconds};
+use i2p::netdb::routing_key;
 use i2p::tunnel::build::{Build, Direction, Hop};
 use i2p::{Error, Result};
 use tokio::sync::{mpsc, oneshot};
@@ -77,6 +80,32 @@ fn lease(net: &Net, destination: &Hash) -> Lease {
     sets.max_by_key(|set| set.published).unwrap().leases[0]
 }
 
+/// Keys of a destination for which a router is the closest of all floodfills.
+fn keys_near(net: &Net, router: &Hash) -> Keys {
+    let floodfills: Vec<Hash> =
+        net.relays.values().filter(|it| it.info.is_floodfill()).map(|it| it.info.hash()).collect();
+    let closest = |key: &Hash| {
+        let target = routing_key(key, net.now);
+        floodfills.iter().min_by_key(|it| target.distance(it)) == Some(router)
+    };
+    std::iter::repeat_with(Keys::destination).find(|keys| closest(&keys.public().hash())).unwrap()
+}
+
+/// Sends cloves to a destination as a peer of its own would, into one of its leases.
+fn write_to(net: &mut Net, sessions: &mut Sessions, to: &Hash, cloves: &[Clove]) {
+    let now = seconds(net.now);
+    let raw = |entry: &Entry| match entry {
+        Entry::LeaseSet(raw) => LeaseSet::parse(raw, now).ok(),
+        _ => None,
+    };
+    let sets = net.relays.values().filter_map(|relay| relay.stored.get(to).and_then(raw));
+    let set = sets.max_by_key(|set| set.published).unwrap();
+    let garlic = sessions.encrypt(&set.x25519.unwrap(), cloves, net.now).unwrap();
+    let garlic = net.message(Body::Garlic(garlic));
+    let from = *net.relays.keys().next().unwrap();
+    net.enter_tunnel(from, set.leases[0].gateway, set.leases[0].tunnel, &garlic);
+}
+
 /// What a core sends when `from` sends it a message over a link.
 fn provoke(net: &mut Net, core: usize, from: Hash, message: Message) -> Vec<(Hash, Message)> {
     let now = net.now;
@@ -119,13 +148,6 @@ fn test_a_router_info_sent_down_a_lease_does_not_mark_the_router_behind_it() {
     net.send(peer, us, &store);
     net.run(5, |_| false);
     assert!(net.cores[0].1.netdb.get(&marker.hash()).is_none());
-    // Nor do we tell strangers whom we know but have no link with.
-    let now = net.now;
-    assert!(net.cores[0].1.netdb.add(marker.clone(), now));
-    let ask = lookup(&net, marker.hash(), (peer, None));
-    let sent = provoke(&mut net, 0, peer, ask);
-    let [(to, Message { body: Body::SearchReply { peers, .. }, .. })] = &sent[..] else { panic!("{sent:?}") };
-    assert!(*to == peer && !peers.contains(&marker.hash()));
 }
 
 #[test]
@@ -297,4 +319,74 @@ fn test_a_search_that_has_asked_everybody_ends() {
     let start = net.now;
     assert!(matches!(connect(&mut net, &site, Keys::destination().public()), Err(Error::Network(_))));
     assert!(net.now - start < 30_000, "{} ms", net.now - start);
+}
+
+#[test]
+fn test_a_floodfill_named_to_one_destination_serves_that_one_only() {
+    for known in [false, true] {
+        let mut net = Net::new(60, 1, 60);
+        let secret = Keys::router();
+        let info = describe(&secret, 300, "XfR");
+        let hash = net.add_relay(secret, info.clone());
+        net.secret = Some((hash, true));
+        let (a, b) = (open(&mut net, 0), open(&mut net, 0));
+        if known {
+            let now = net.now;
+            assert!(net.cores[0].1.netdb.add(info, now));
+        }
+        // A looks for somebody near the secret floodfill, and the others name that one.
+        let keys = [keys_near(&net, &hash), keys_near(&net, &hash)];
+        let _first = dial(&mut net, &a, keys[0].public());
+        net.run(20, |_| false);
+        // It is of use to A, and the one that named it cannot tell whether we knew it before.
+        assert!(net.relays[&hash].lease_lookups > 0);
+        assert!(net.router_lookups.get(&hash).is_some_and(|count| *count > 0), "known: {known}");
+        if known {
+            continue;
+        }
+        // Neither the router nor B uses it.
+        assert!(net.cores[0].1.netdb.get(&hash).is_none());
+        net.secret = Some((hash, false));
+        let asked = net.relays[&hash].lease_lookups;
+        let _second = dial(&mut net, &b, keys[1].public());
+        net.run(20, |_| false);
+        assert_eq!(net.relays[&hash].lease_lookups, asked);
+    }
+}
+
+#[test]
+fn test_a_peer_cannot_make_other_destinations_forget_lease_sets() {
+    let mut net = Net::new(60, 2, 60);
+    let (a, b, peer) = (open(&mut net, 0), open(&mut net, 0), open(&mut net, 1));
+    connect(&mut net, &b, peer.keys.public()).unwrap();
+    net.run(5, |_| false);
+    // Two thousand lease sets of its own, all with the key of its session.
+    let keys = KeyPair::generate();
+    let public = *keys.public();
+    let mut sessions = Sessions::new(keys);
+    let mut leases = [lease(&net, &peer.hash())];
+    leases[0].expires += 300; // Those that expire first are forgotten first.
+    let set = |net: &Net, keys: &Keys, key: &[u8; 32]| {
+        let set = LeaseSet::create(keys, key, &leases, seconds(net.now)).unwrap();
+        let entry = Entry::LeaseSet(set.as_bytes().to_vec());
+        Clove::local(net.message(Body::Store(Store { key: keys.public().hash(), reply: None, entry })))
+    };
+    for _ in 0..205 {
+        let cloves: Vec<Clove> = (0..10).map(|_| set(&net, &Keys::destination(), &public)).collect();
+        write_to(&mut net, &mut sessions, &a.hash(), &cloves);
+        net.run(1, |_| false);
+    }
+    let asked = net.lease_lookups[&peer.hash()];
+    connect(&mut net, &b, peer.keys.public()).unwrap();
+    assert_eq!(net.lease_lookups[&peer.hash()], asked);
+    // Those of others it cannot hand out at all, only its own.
+    let (own, other) = (Keys::destination(), Keys::destination());
+    let cloves = [set(&net, &own, &public), set(&net, &other, KeyPair::generate().public())];
+    write_to(&mut net, &mut sessions, &a.hash(), &cloves);
+    net.run(3, |_| false);
+    for (keys, looked_up) in [(own, false), (other, true)] {
+        let _answer = dial(&mut net, &a, keys.public());
+        net.run(3, |_| false);
+        assert_eq!(net.lease_lookups.contains_key(&keys.public().hash()), looked_up);
+    }
 }
