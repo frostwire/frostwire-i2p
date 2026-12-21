@@ -730,8 +730,12 @@ fn test_more_messages_than_are_remembered_still_arrive_once() {
     let mut link = Link::new();
     for round in 0..3u32 {
         for i in 0..1000u32 {
-            let body = Body::Data((round * 1000 + i).to_be_bytes().to_vec());
-            link.alice.send(&Message::new(START + 600_000, body), link.now);
+            let number = round * 1000 + i;
+            let body = Body::Data(number.to_be_bytes().to_vec());
+            // IDs of their own: two random ones among 3000 are the same in about one run of 300,
+            // and the second is then dropped as a message that came twice.
+            let message = Message { id: number + 1, ..Message::new(START + 600_000, body) };
+            link.alice.send(&message, link.now);
         }
         link.run(5_000, |_| 1);
     }
