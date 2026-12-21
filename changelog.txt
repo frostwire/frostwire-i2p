@@ -1,5 +1,9 @@
 0.1.7 unreleased
 
+  - The router publishes `D` in its caps once over 93% of the links it may have are open, as Java
+    I2P does just below where it turns away whoever dials, so that other routers ask it for
+    fewer tunnels. `TransitStats::links_nearly_full` says so.
+
   - Other routers may not open the last 5% of the router's links, even when an idle one could
     make room, as Java I2P's transports refuse whoever dials past 95% of their limit: those links
     are for the next hops of the tunnels the router carries.

@@ -68,6 +68,9 @@ const LINKS_KEPT_FREE: usize = 8;
 /// no link to, as Java I2P's `BuildHandler` (`haveOutboundCapacity(81)`): the links that remain
 /// carry the tunnels we are in and the answers we pass on, refusals included.
 const JOIN_LINKS_PERCENT: usize = 81;
+/// Past this share of our links in use we publish `D`, as Java I2P's `Router` does once
+/// `haveOutboundCapacity(93)` fails: a little below where others may no longer dial us.
+const NEARLY_FULL_LINKS_PERCENT: usize = 93;
 /// What a cell costs on the wire: the cell, its tunnel ID, the I2NP and NTCP2 headers.
 const CELL_COST: u64 = TUNNEL_DATA_LEN as u64 + 4 + 16 + 3;
 /// The share may be saved up for this many seconds.
@@ -99,6 +102,8 @@ pub struct TransitStats {
     pub tunnels: usize,
     /// Effective limit after bandwidth and operator constraints.
     pub limit: usize,
+    /// Whether over 93% of the links we may have are open, when Java I2P publishes `D`.
+    pub links_nearly_full: bool,
     /// Builds we accepted since the start.
     pub accepted: u64,
     /// Builds we refused since the start.
@@ -165,20 +170,22 @@ pub(crate) enum Lost {
 
 impl TransitStats {
     /// The congestion letter of our caps, as Java I2P publishes it: `E` when we take part in no
-    /// tunnel or over 90% of our limit is used, `D` over 80% or with a limit of 50 or fewer, else
-    /// none. Java routers mostly leave out `E` routers and prefer others to `D` ones, which costs
+    /// tunnel or over 90% of our limit is used, `D` over 80%, with a limit of 50 or fewer, or
+    /// with [`Self::links_nearly_full`], else none. Java routers mostly leave out `E` routers and prefer others to `D` ones, which costs
     /// us less in their profiles than refusing their requests.
     ///
     /// ```
     /// use i2p::core::TransitStats;
     /// let stats = TransitStats { tunnels: 470, limit: 512, ..TransitStats::default() };
     /// assert_eq!(stats.congestion(), Some('E'));
+    /// let stats = TransitStats { tunnels: 10, limit: 512, links_nearly_full: true, ..TransitStats::default() };
+    /// assert_eq!(stats.congestion(), Some('D'));
     /// ```
     #[must_use]
     pub const fn congestion(&self) -> Option<char> {
         if self.limit == 0 || self.tunnels * 10 > self.limit * 9 {
             Some('E')
-        } else if self.tunnels * 10 > self.limit * 8 || self.limit <= 50 {
+        } else if self.tunnels * 10 > self.limit * 8 || self.limit <= 50 || self.links_nearly_full {
             Some('D')
         } else {
             None
@@ -473,6 +480,7 @@ impl Core {
         TransitStats {
             limit: if self.transit.sharing() { self.transit.capacity() } else { 0 },
             tunnels: self.transit.tunnels.len(),
+            links_nearly_full: self.links.len() * 100 >= self.max_links() * NEARLY_FULL_LINKS_PERCENT,
             ..self.transit.stats
         }
     }

@@ -1093,3 +1093,27 @@ fn test_others_may_not_open_the_last_5_percent_of_our_links_as_java_i2p() {
     lone.core.link_up(ours, lone.now);
     assert!(lone.core.is_linked(&ours));
 }
+
+#[test]
+fn test_a_router_near_its_link_limit_publishes_d_as_java_i2p() {
+    // 64 KiB/s: 300 links.
+    let mut lone = Lone::of(120, 64);
+    assert_eq!(lone.core.counters().transit.congestion(), None);
+    for at in 0..80 {
+        if lone.core.want_link(lone.others[at], lone.now) {
+            lone.core.link_up(lone.others[at], lone.now);
+        }
+    }
+    // Java I2P publishes D once its transports are past 93% of their limit, just before they
+    // turn away whoever dials at 95%.
+    while lone.core.counters().links < 278 {
+        let router = Hash(random());
+        assert!(lone.core.link_offered(router, lone.now));
+        lone.core.link_up(router, lone.now);
+    }
+    assert_eq!(lone.core.counters().transit.congestion(), None, "D at 278 links of 300");
+    let router = Hash(random());
+    assert!(lone.core.link_offered(router, lone.now));
+    lone.core.link_up(router, lone.now);
+    assert_eq!(lone.core.counters().transit.congestion(), Some('D'), "no D at 279 links of 300");
+}
