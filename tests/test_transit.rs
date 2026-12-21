@@ -872,3 +872,40 @@ fn test_forwarding_failures_say_why_they_happened() {
     lone.core.transport_result(Traffic::Own, false);
     assert_eq!(lone.transit().failures.total(), 4);
 }
+
+#[test]
+fn test_a_router_near_its_link_limit_refuses_tunnels_to_routers_it_has_no_link_to_as_java_i2p() {
+    // 64 KiB/s: 300 links. Others open as many as they may, three quarters.
+    let mut lone = Lone::of(120, 64);
+    loop {
+        let router = Hash(random());
+        if !lone.core.link_offered(router, lone.now) {
+            break;
+        }
+        lone.core.link_up(router, lone.now);
+    }
+    lone.core.take_actions();
+    let ask = |lone: &mut Lone, from: usize, to: usize| {
+        let direction = Direction::Outbound { reply_gateway: lone.others[to], reply_tunnel: 77 };
+        let build = lone.build(&[lone.hop()], direction);
+        let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
+        lone.now += 1_000;
+        let sent = lone.send_from(lone.others[from], message, lone.others[to]);
+        assert_eq!(sent.len(), 1, "the answer goes on either way");
+    };
+    // Tunnels to routers we have no link to, until one is refused: then over 81% of our links are
+    // in use, and as Java I2P's BuildHandler does, we keep the rest for what we carry and the
+    // answers we pass on.
+    let (mut to, last) = (1, lone.others.len() - 1);
+    while lone.transit().refused == 0 {
+        // Each from another router, so that no limit of requests from one applies.
+        ask(&mut lone, last - to, to);
+        to += 1;
+    }
+    let links = lone.core.counters().links;
+    assert!((243..250).contains(&links), "refused with {links} links of 300");
+    // A next hop we have a link to costs no new link: taken.
+    let accepted = lone.transit().accepted;
+    ask(&mut lone, last - to, 1);
+    assert_eq!(lone.transit().accepted, accepted + 1);
+}

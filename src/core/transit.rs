@@ -64,6 +64,10 @@ const MAX_LOOKUPS: usize = 8;
 const PARK_FOR: u64 = 15_000;
 /// Links left free for our own tunnels: nothing for others opens one below it.
 const LINKS_KEPT_FREE: usize = 8;
+/// The share of our links in use, in percent, past which we join no tunnel whose next hop we have
+/// no link to, as Java I2P's `BuildHandler` (`haveOutboundCapacity(81)`): the links that remain
+/// carry the tunnels we are in and the answers we pass on, refusals included.
+const JOIN_LINKS_PERCENT: usize = 81;
 /// What a cell costs on the wire: the cell, its tunnel ID, the I2NP and NTCP2 headers.
 const CELL_COST: u64 = TUNNEL_DATA_LEN as u64 + 4 + 16 + 3;
 /// The share may be saved up for this many seconds.
@@ -571,8 +575,10 @@ impl Core {
             && crate::tunnel::hop::valid_duration(request.minutes, request.lifetime)
             && !self.transit.tunnels.contains_key(&request.receive_tunnel)
             && !self.tunnels.has_inbound(request.receive_tunnel);
+        let linked = self.links.contains_key(&request.next_router);
+        let links_to_spare = self.links.len() * 100 < self.max_links() * JOIN_LINKS_PERCENT;
         let room = self.transit.tunnels.len() < self.transit.capacity()
-            && self.may_link_for_others(&request.next_router);
+            && (linked || links_to_spare && self.may_link_for_others(&request.next_router));
         self.transit.sharing() && self.ready() && fresh && sound && room && self.transit.room_for_one_more()
     }
 

@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - Past 81% of its links in use, a router joins no tunnel whose next hop it has no link to, as
+    Java I2P does. On the live network, at its limit of 1100 links, it took tunnels it could not
+    pass on, and its refusals went nowhere either, so their creators waited for nothing; the
+    links that remain now carry what it is in and the answers it passes on.
+
   - A dial that fails over one transport is tried over the router's other one, as Java I2P does,
     before the messages waiting for the link are given up. On the live network most lost
     transit messages, and so most tunnels of others that never completed, were lost that way.
