@@ -960,7 +960,7 @@ impl Driver {
             door: Arc::new(Door::new(transport, info.hash(), iv)),
             accepted: 0,
             accepted_udp: 0,
-            congestion: None,
+            congestion,
             info,
             renewed: Instant::now(),
             core,
@@ -1591,8 +1591,7 @@ impl Driver {
             ipv6: self.udp6_published().filter(|_| self.listener6.is_some()),
             talks_ipv6: self.ipv6.is_some(),
         });
-        let congestion = self.core.counters().transit.congestion();
-        self.congestion = congestion;
+        let congestion = self.congestion;
         let (keys, door) = (&self.keys, &self.door);
         let standing = Standing { reached, share, congestion };
         if let Ok(info) = describe(keys, &door.keys, public, &door.iv, standing, ssu2.as_ref()) {
@@ -1607,7 +1606,8 @@ impl Driver {
     /// Updates the status, reseeds, renews our router info and saves, whenever each is due.
     fn housekeeping(&mut self, events: &mpsc::Sender<Event>) {
         let counters = self.core.counters();
-        if counters.transit.congestion() != self.congestion {
+        if let Some(congestion) = self.core.congestion_to_publish(now_ms()) {
+            self.congestion = congestion;
             self.renew(); // Our caps tell how busy we are; set_info republishes within a minute.
         }
         let ready = self.core.ready();

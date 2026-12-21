@@ -1121,3 +1121,30 @@ fn test_a_router_near_its_link_limit_publishes_d_as_java_i2p() {
     lone.core.link_up(router, lone.now);
     assert_eq!(lone.core.counters().transit.congestion(), Some('D'), "no D at 279 links of 300");
 }
+
+#[test]
+fn test_a_change_of_congestion_is_published_at_most_every_30_minutes_as_java_i2p() {
+    // 64 KiB/s: 300 links.
+    let mut lone = Lone::of(120, 64);
+    // What the router info says at the start.
+    assert_eq!(lone.core.congestion_to_publish(lone.now), Some(None));
+    assert_eq!(lone.core.congestion_to_publish(lone.now), None, "nothing changed");
+    for at in 0..80 {
+        if lone.core.want_link(lone.others[at], lone.now) {
+            lone.core.link_up(lone.others[at], lone.now);
+        }
+    }
+    while lone.core.counters().links < 280 {
+        let router = Hash(random());
+        assert!(lone.core.link_offered(router, lone.now));
+        lone.core.link_up(router, lone.now);
+    }
+    assert_eq!(lone.core.counters().transit.congestion(), Some('D'));
+    // Java I2P looks at its caps when it republishes its router info, every 29 to 43 minutes; a
+    // link count that crosses 93% back and forth must not republish ours every minute.
+    lone.now += 29 * 60_000;
+    assert_eq!(lone.core.congestion_to_publish(lone.now), None, "D published within 30 minutes");
+    lone.now += 60_000;
+    assert_eq!(lone.core.congestion_to_publish(lone.now), Some(Some('D')));
+    assert_eq!(lone.core.congestion_to_publish(lone.now + 31 * 60_000), None, "nothing changed");
+}

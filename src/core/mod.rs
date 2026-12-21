@@ -263,6 +263,9 @@ pub struct Core {
     /// How long a link may carry nothing before we close it, in milliseconds; see
     /// [`Self::adapt_link_idle`].
     link_idle: u64,
+    /// The congestion letter our router info carries, once [`Self::congestion_to_publish`] gave
+    /// one, and when.
+    congestion_published: Option<(Option<char>, u64)>,
     /// The router whose message is being handled, if it came over a link.
     sender: Option<Hash>,
 }
@@ -291,6 +294,7 @@ impl Core {
             publication: Publication::default(),
             housekeeping: 0,
             link_idle: MAX_LINK_IDLE,
+            congestion_published: None,
             sender: None,
         }
     }
@@ -771,6 +775,21 @@ impl Core {
         let store = Store::router(&self.info, Some((token, tunnel, gateway))).ok()?;
         let message = self.message(Body::Store(store));
         self.send_to_floodfill(None, floodfill, message).then_some(token)
+    }
+
+    /// The congestion letter our router info should carry now, if it changed and may be published:
+    /// the first time, then at most every 30 minutes ([`PUBLISH_EVERY`]). Java I2P looks at its
+    /// caps only when `PublishLocalRouterInfoJob` runs, every 29 to 43 minutes, so a link count
+    /// that crosses a threshold back and forth does not republish its router info each time.
+    pub fn congestion_to_publish(&mut self, now: u64) -> Option<Option<char>> {
+        let current = self.transit_stats().congestion();
+        if let Some((published, at)) = self.congestion_published
+            && (published == current || now.saturating_sub(at) < PUBLISH_EVERY)
+        {
+            return None;
+        }
+        self.congestion_published = Some((current, now));
+        Some(current)
     }
 
     /// Whether the router has exploratory tunnels both ways.

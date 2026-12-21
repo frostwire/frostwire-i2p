@@ -50,7 +50,8 @@ Java I2P, in [issue #1](https://github.com/frostwire/frostwire-i2p/issues/1).
    - Past 81% of the links, it joins no tunnel whose next hop it has no link to; past 96%, a
      refusal to such a next hop is dropped rather than sent.
    - Past 93% of the links, the router publishes `D` in its caps, so that Java routers prefer
-     others for their tunnels.
+     others for their tunnels. Like Java, it publishes a change of congestion letter at most
+     every 30 minutes.
 
 5. **Keep the clock right.** Handshakes fail when clocks differ by more than a minute. The router
    corrects itself from the routers it dials (`i2p::clock::SHARED.offset_ms()` says by how much),
