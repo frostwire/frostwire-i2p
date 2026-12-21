@@ -45,6 +45,11 @@ const MAX_EARLY: u32 = 256;
 const CHOKED: u16 = 60_000;
 /// How long we obey a choke without hearing more, in milliseconds.
 const CHOKE_LIMIT: u64 = 15_000;
+/// How often we say "stop" again while it holds, in milliseconds. It has to be well below
+/// [`CHOKE_LIMIT`], or the peer goes on.
+const CHOKE_AGAIN: u64 = 5_000;
+/// How often we say "go on", in case the first ones get lost.
+const RELEASES: u32 = 3;
 /// How long a stream lingers for the other side once all that matters has arrived, in milliseconds.
 const LINGER: u64 = 60_000;
 /// How long a stream may be silent before we show that we are still here, in milliseconds.
@@ -153,6 +158,12 @@ pub struct Stream {
     unacked: u32,
     /// Whether we asked the peer to stop.
     pub choking: bool,
+    /// Whether so much waits for the reader that we take no more data, though the peer sends it.
+    pub full: bool,
+    /// When to say "stop" or "go on" again, in milliseconds.
+    signal_at: Option<u64>,
+    /// How often "go on" was said.
+    releases: u32,
     /// Whether our side is done writing.
     closing: bool,
     /// Whether `CLOSE` is on its way.
@@ -228,6 +239,9 @@ impl Stream {
             ack_at: None,
             unacked: 0,
             choking: false,
+            full: false,
+            signal_at: None,
+            releases: 0,
             closing: false,
             close_sent: false,
             finished: false,
@@ -317,8 +331,19 @@ impl Stream {
         if self.choking != stop {
             self.choking = stop;
             self.moved = now; // The peer's time starts again when it may go on.
-            self.ack_at = Some(now);
+            self.signal_at = Some(now);
+            self.releases = 0;
         }
+    }
+
+    /// Whether it is time to say "stop" or "go on", for the first time or again.
+    fn signals(&mut self, now: u64) -> bool {
+        if self.signal_at.is_none_or(|at| at > now) {
+            return false;
+        }
+        self.releases += u32::from(!self.choking);
+        self.signal_at = (self.choking || self.releases < RELEASES).then_some(now + CHOKE_AGAIN);
+        true
     }
 
     /// Handles a packet of this stream. The caller has checked who sent it, and the signatures of
@@ -356,6 +381,11 @@ impl Stream {
         let new = packet.seq >= self.expected && !packet.payload.is_empty();
         if new && self.unread && self.delivered() {
             self.refused = true; // The next poll says so.
+            return heard;
+        }
+        if new && self.full {
+            // As if it had got lost; it will come again. We told the peer to stop long before.
+            self.ack_at.get_or_insert(now + ACK_DELAY);
             return heard;
         }
         self.unacked += 1;
@@ -559,9 +589,10 @@ impl Stream {
         let silent = self.open && now.saturating_sub(self.last.0) > KEEPALIVE;
         let remind = self.reminds(now);
         self.reminders += u32::from(remind);
+        let signal = self.peer_id != 0 && self.signals(now);
         if out.is_empty()
             && self.peer_id != 0
-            && (silent || remind || self.ack_at.is_some_and(|at| at <= now))
+            && (silent || remind || signal || self.ack_at.is_some_and(|at| at <= now))
         {
             // Whatever carries data carries the acknowledgement too; this one stands alone.
             let packet = self.packet(0, 0, Vec::new());

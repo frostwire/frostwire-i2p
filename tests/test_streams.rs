@@ -173,3 +173,36 @@ fn test_what_was_written_before_leaving_still_arrives() {
     let (got, ended) = read(&mut net, &mut far, 60);
     assert!(got == page && ended, "{} bytes, ended: {ended}", got.len());
 }
+
+/// Regression: a sender obeyed "stop" for 15 s, and then sent more to a reader that had not moved,
+/// for as long as there was something to send.
+#[test]
+fn test_a_slow_reader_gets_every_byte_and_little_waits_for_it() {
+    let (mut net, mut near, far) = stream();
+    let data: Vec<u8> = (0..3_000_000_u32).map(|at| (at / 7) as u8 ^ (at >> 9) as u8).collect();
+    close(&mut net, 0, &near); // Which must not make a pause look like the end.
+    let mut sent = 0;
+    let mut most = 0;
+    // For six minutes nobody reads.
+    for _ in 0..360 {
+        sent += write(&mut net, 1, &far, &data[sent..]);
+        net.run(1, |_| false);
+        most = most.max(near.buffered.load(Ordering::Acquire));
+    }
+    assert!((500_000..1_000_000).contains(&most), "{most} bytes waited");
+    let mut got = Vec::new();
+    let mut ended = false;
+    for _ in 0..300 {
+        sent += write(&mut net, 1, &far, &data[sent..]);
+        if sent == data.len() {
+            close(&mut net, 1, &far);
+        }
+        net.run(1, |_| false);
+        ended = take(&mut near, &mut got);
+        if ended {
+            break;
+        }
+    }
+    assert!(got == data && ended, "{} of {}", got.len(), data.len());
+    assert!(!near.broken.load(Ordering::Acquire));
+}

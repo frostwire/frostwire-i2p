@@ -27,6 +27,9 @@ use crate::tunnel::gateway::Delivery;
 pub const SEND_BUFFER: usize = 256 * 1024;
 /// How many received bytes may wait for the reader before the peer is told to stop.
 const RECEIVE_BUFFER: usize = 512 * 1024;
+/// How many may wait before we take no more. A peer that stops when it is told to never gets there:
+/// at most 128 packets of 1812 bytes are on their way from us, and few more from others.
+const RECEIVE_LIMIT: usize = 3 * RECEIVE_BUFFER;
 /// The most streams of one destination.
 const MAX_STREAMS: usize = 1024;
 /// Silent leases to remember for each peer; a lease set holds up to 16.
@@ -871,6 +874,7 @@ impl Core {
         if !packet.has(SYN) && packet.from != connection.stream.peer_id() && !packet.has(RESET) {
             return;
         }
+        connection.stream.full = connection.buffered.load(Ordering::Acquire) > RECEIVE_LIMIT;
         let heard = connection.stream.receive(packet, self.now);
         connection.permits.add_permits(heard.acknowledged);
         for data in heard.data {

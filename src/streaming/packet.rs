@@ -32,6 +32,10 @@ const OFFLINE: u16 = 0x800;
 /// Length of our signatures; we only make Ed25519 destinations.
 const OUR_SIGNATURE: usize = 64;
 
+/// The largest payload we read. We ask for 1812 bytes at most, and other routers send no more either;
+/// compressed, a few bytes could become many times that in memory.
+const MAX_READ: usize = 4096;
+
 /// One packet.
 #[derive(Debug, Clone, Default)]
 pub struct Packet {
@@ -134,7 +138,11 @@ impl Packet {
         let flags = reader.u16()?;
         let len = usize::from(reader.u16()?);
         let mut options = Reader::new(reader.bytes(len)?);
-        let payload = reader.take_rest().to_vec();
+        let payload = reader.take_rest();
+        if payload.len() > MAX_READ {
+            return Err(Error::Invalid("streaming payload is too large"));
+        }
+        let payload = payload.to_vec();
         let delay = if flags & DELAY != 0 { Some(options.u16()?) } else { None };
         let sender = if flags & FROM != 0 { Some(Destination::read(&mut options)?) } else { None };
         let max_size = if flags & MAX_SIZE != 0 { Some(options.u16()?) } else { None };

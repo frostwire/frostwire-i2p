@@ -433,3 +433,56 @@ fn test_a_dead_way_back_is_left_by_whoever_uses_it() {
         assert!(wire.now - start < 30_000, "{} bytes", wire.heard[0].len());
     }
 }
+
+/// Regression: 100 bytes on the wire became 64 KiB in memory, for each of the 256 early packets of
+/// each stream.
+#[test]
+fn test_packets_far_larger_than_we_asked_for_are_refused() {
+    let packet = |len| Packet { seq: 2, payload: vec![0; len], ..Packet::default() }.encode(None);
+    assert!(Packet::decode(&packet(1812), NOW).is_ok());
+    assert!(Packet::decode(&packet(60_000), NOW).is_err());
+}
+
+/// A peer that does not stop when it is told to must not fill our memory. What we refuse is no loss:
+/// it comes again when there is room.
+#[test]
+fn test_a_full_reader_takes_nothing_and_later_everything() {
+    let mut wire = Wire::new(0);
+    let down = data(600_000);
+    wire.ends[1].write(&down);
+    wire.ends[1].close(wire.now);
+    while wire.heard[0].len() < 100_000 {
+        wire.step();
+    }
+    wire.ends[0].full = true;
+    let had = wire.heard[0].len();
+    for _ in 0..200 {
+        wire.step();
+    }
+    assert_eq!(wire.heard[0].len(), had);
+    wire.ends[0].full = false;
+    wire.ends[0].close(wire.now);
+    wire.finish();
+    assert!(wire.heard[0] == down);
+}
+
+/// "Go on" can get lost like anything else, and some routers wait for it for ever.
+#[test]
+fn test_stop_is_repeated_while_it_holds_and_go_on_a_few_times() {
+    let mut wire = Wire::new(0);
+    for _ in 0..60 {
+        wire.step();
+    }
+    let signals = |wire: &mut Wire, stop: bool| {
+        let mut count = 0;
+        wire.ends[0].choke(stop, wire.now);
+        for _ in 0..50 * 20 {
+            wire.now += 50;
+            let sent = wire.ends[0].poll(wire.now);
+            let packets = sent.iter().map(|raw| Packet::decode(raw, NOW).unwrap());
+            count += packets.filter(|packet| (packet.delay == Some(u16::MAX)) == stop).count();
+        }
+        count
+    };
+    assert_eq!((signals(&mut wire, true), signals(&mut wire, false)), (10, 3));
+}
