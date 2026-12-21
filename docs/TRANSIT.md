@@ -9,7 +9,7 @@ Java I2P, in [issue #1](https://github.com/frostwire/frostwire-i2p/issues/1).
 ## Checklist
 
 1. **Keep the data directory.** `Config::new(dir)` keeps the router identity (`router.keys`), the port
-   (`port`), the NetDB (`netdb.dat`) and what each router did for us (`netdb.profiles`) there. Other
+   (`router.port`), the NetDB (`netdb.dat`) and what each router did for us (`netdb.profiles`) there. Other
    routers remember a router by its identity, so a new identity on every start means starting from
    zero every time. Never point two running routers at one directory.
 

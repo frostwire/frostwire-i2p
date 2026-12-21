@@ -303,7 +303,7 @@
 //! | [`Config::http_proxy`], [`Config::socks_proxy`] | off | Loopback proxies for I2P destinations. |
 //! | [`Config::transit_limit`] | 1,000 | Additional tunnel ceiling. Zero disables participation. |
 //! | [`Config::transit_budget`] | unset | Set share as a percentage of a KiB/s budget. |
-//! | [`Config::reseed`] | on | Whether to fetch routers over HTTPS when fewer than 40 are known. |
+//! | [`Config::reseed`] | on | Whether to fetch routers over HTTPS when fewer than 40 current ones are known. |
 //! | [`Config::share`] | 64 KiB/s | Bandwidth for other routers' tunnels. Below 12, none. |
 //! | [`Config::listen`] | on | Whether others may dial us. |
 //! | [`Config::port`] | chosen once | The port for that, between 9111 and 30777 unless you choose. |
@@ -314,6 +314,7 @@
 //! |---|---|
 //! | `router.keys` | The router's private keys, readable by its owner only (on Unix). Without it the router gets a new identity. |
 //! | `netdb.dat` | Known routers. Saves the next start from reseeding. |
+//! | `netdb.profiles` | How well each of them has served us. |
 //! | `router.port` | The port chosen for links from others, kept so that the address others know stays right. |
 //! | `hosts.txt` | Yours to write: one `name.i2p=destination` per line, for names that do not end in `.b32.i2p`. |
 //!
@@ -323,7 +324,7 @@
 //! |---|---|
 //! | [`Router::start`] fails | The data directory cannot be written, the SAM port is taken (use port 0), the SAM address is not loopback, or `router.keys` is damaged. The [`Error`] says which. |
 //! | `known_routers` stays 0 | No reseed host could be reached or used. [`Status::last_error`] starts with `reseeding failed`. The router tries again after 15 minutes; HTTPS to the internet must be allowed. With `reseed(false)` and an empty data directory this is expected. |
-//! | Routers are known, but `peers` stays 0 | A firewall blocks outgoing TCP and UDP to arbitrary ports, or the computer's clock is wrong: links fail when two clocks differ by more than 60 seconds. |
+//! | Routers are known, but `peers` stays 0 | A firewall blocks outgoing TCP and UDP to arbitrary ports, or the computer's clock is wrong: links fail when two clocks differ by more than 60 seconds. The router asks those it dials for the time and corrects its own clock once five agree, or ten if it is off by more than a day. |
 //! | `peers` grows, but `tunnels_ready` stays false | Builds are refused or lost. Some always are: compare `builds_succeeded` with `builds_sent` and give it a few minutes. |
 //! | `SESSION STATUS RESULT=DUPLICATED_ID` | Another connection holds a session with this `ID`. |
 //! | `NAMING REPLY RESULT=KEY_NOT_FOUND` | The destination is offline, or the name is not in `hosts.txt`. |
@@ -348,8 +349,9 @@
 //!   subscriptions to address books.
 //! - Destinations of our own always use Ed25519 signatures.
 //!
-//! Fixed bounds keep memory in check, among them 120 links to other routers, 1000 tunnels of others,
-//! 1024 streams for each destination and 1024 connections to the SAM bridge.
+//! Fixed bounds keep memory in check, among them the links to other routers (300 with
+//! the usual share, from 120 to 1400 with others), 1000 tunnels of others, 1024 streams for each
+//! destination and 1024 connections to the SAM bridge.
 //!
 //! # The rest of the API
 //!

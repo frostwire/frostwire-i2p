@@ -211,8 +211,7 @@ impl Config {
     /// out its own address. Without this setting everything works too, but every link is one that we
     /// dialed. [`Status::links_accepted`] tells whether somebody has come through.
     ///
-    /// This has been tested on loopback only, never by a router on the live network. It is off unless
-    /// you call this.
+    /// It is off unless you call this.
     ///
     /// The address is published for anyone to read, with the router's identity.
     ///
@@ -370,7 +369,8 @@ pub enum State {
     Stopped,
     /// Running, but without a link to any other router yet.
     Starting,
-    /// In contact with other routers. Whether traffic can flow is [`Status::tunnels_ready`].
+    /// Has been in contact with other routers. [`Status::peers`] says with how many it is now, and
+    /// [`Status::tunnels_ready`] whether traffic can flow.
     Started,
     /// Saying goodbye.
     Stopping,
