@@ -841,3 +841,20 @@ fn test_a_big_message_whose_first_fragments_come_twice_arrives() {
     assert_eq!(Link::messages(&link.got.1).len(), 1);
     assert_eq!(link.alice.backlog(), 0);
 }
+
+#[test]
+fn test_an_acknowledgement_of_packets_never_sent_is_ignored() {
+    let mut link = Link::new();
+    link.run(500, |_| 1);
+    link.bob.send(&data(1_000, 1), link.now);
+    assert_eq!(link.bob.poll(link.now).len(), 1);
+    // As expensive as a block gets: a hundred thousand numbers.
+    let ranges = vec![(0, 255); 512];
+    link.alice.send_once(Block::Ack { through: u32::MAX, count: 255, ranges });
+    for (_, mut packet) in link.alice.poll(link.now) {
+        connection_id(&mut packet, &link.intros.1).unwrap();
+        link.bob.receive(&mut packet, alice_at(), link.now).unwrap();
+    }
+    // Believed, it would mean that Bob's packet was lost long ago, and send it again.
+    assert!(link.bob.poll(link.now).is_empty());
+}

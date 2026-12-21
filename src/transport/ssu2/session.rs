@@ -592,27 +592,38 @@ impl Session {
         self.rtt.0.map_or(ACK_DELAY, |rtt| (rtt / 6).clamp(10, ACK_DELAY))
     }
 
-    /// Takes an acknowledgement of our packets.
-    fn acked(&mut self, through: u32, count: u8, ranges: &[(u8, u8)], now: u64) {
-        let mut numbers = Vec::new();
-        let mut at = i64::from(through);
-        let take = |from: i64, n: u32, numbers: &mut Vec<u32>| {
-            for k in 0..i64::from(n) {
-                if let Ok(number) = u32::try_from(from.saturating_sub(k)) {
-                    numbers.push(number);
-                }
+    /// The packets in flight that an acknowledgement names. Only those are looked at: one block can
+    /// name a hundred thousand numbers.
+    fn named(&self, through: u32, count: u8, ranges: &[(u8, u8)]) -> Vec<u32> {
+        let mut numbers: Vec<u32> = Vec::new();
+        let Some(&lowest) = self.flying.keys().next() else { return numbers };
+        // The numbers that a run of `n` from `top` down names, and what comes below it.
+        let mut run = |top: u32, n: u32| {
+            let below = top.checked_sub(n);
+            if n > 0 {
+                let bottom = below.map_or(0, |below| below.saturating_add(1));
+                numbers.extend(self.flying.range(bottom..=top).map(|(number, _)| *number));
             }
+            below
         };
-        take(at, u32::from(count).saturating_add(1), &mut numbers);
-        at = at.saturating_sub(i64::from(count)).saturating_sub(1);
+        let mut at = run(through, u32::from(count).saturating_add(1));
         for &(missing, got) in ranges {
-            at = at.saturating_sub(i64::from(missing));
-            take(at, u32::from(got), &mut numbers);
-            at = at.saturating_sub(i64::from(got));
-            if at < 0 {
+            let Some(top) = at.and_then(|at| at.checked_sub(u32::from(missing))) else { break };
+            if top < lowest {
                 break;
             }
+            at = run(top, u32::from(got));
         }
+        numbers
+    }
+
+    /// Takes an acknowledgement of our packets.
+    fn acked(&mut self, through: u32, count: u8, ranges: &[(u8, u8)], now: u64) {
+        // Nobody can have received what we have not sent.
+        if through >= self.next {
+            return;
+        }
+        let numbers = self.named(through, count, ranges);
         let mut newest: Option<(u32, u64, bool)> = None;
         for number in numbers {
             let Some(sent) = self.flying.remove(&number) else { continue };
