@@ -420,6 +420,9 @@ pub struct Status {
     /// Hops of our tunnels that granted bandwidth when asked (proposal 168's `b`): today's Java
     /// routers do.
     pub hops_granted_bandwidth: u64,
+    /// Dials that failed over one transport and were tried over the router's other one, as Java
+    /// I2P does, rather than give up the messages waiting for the link.
+    pub dials_retried: u64,
     /// Tunnel tests that came back.
     pub tests_passed: u64,
     /// Tunnel tests that did not.
@@ -880,6 +883,10 @@ struct Driver {
     sought: Option<Instant>,
     /// Routers to dial over SSU2 whatever else they offer: those that could introduce us.
     over_udp: HashSet<Hash>,
+    /// Routers whose dial failed over one transport, to dial over the other.
+    redial: Vec<Hash>,
+    /// How many dials were tried again that way.
+    dials_retried: u64,
     /// Routers to dial over SSU2 and IPv6: those that could test our IPv6 address.
     over_ipv6: HashSet<Hash>,
     /// When we last dialed routers to test our IPv6 address.
@@ -974,6 +981,8 @@ impl Driver {
             listener6: None,
             sought: None,
             over_udp: HashSet::new(),
+            redial: Vec::new(),
+            dials_retried: 0,
             over_ipv6: HashSet::new(),
             sought6: None,
             udp,
@@ -1067,6 +1076,9 @@ impl Driver {
                     if link.generation == generation {
                         if link.dialed.is_some() && !link.is_open() {
                             self.failed.insert((router, Transport::Ntcp2), Instant::now());
+                            if self.try_again(router) {
+                                return;
+                            }
                         }
                         self.core.link_down(router, now);
                     } else {
@@ -1108,8 +1120,35 @@ impl Driver {
         }
     }
 
+    /// After a dial failed over one transport, whether the router offers another that has not
+    /// failed of late; if so it is dialed over that one, and the core, whose messages wait for the
+    /// link, never sees the failure. Java I2P tries each transport a router has before it gives
+    /// a message up.
+    fn try_again(&mut self, router: Hash) -> bool {
+        let Some(info) = self.core.netdb.get(&router) else { return false };
+        let ipv6 = self.ipv6.is_some();
+        let fresh =
+            |transport| self.failed.get(&(router, transport)).is_none_or(|at| at.elapsed() >= FAILED_FOR);
+        let tcp = info.ntcp2_on(ipv6).is_some() && fresh(Transport::Ntcp2);
+        let udp = self.udp.is_some()
+            && (info.ssu2_on(ipv6).is_some() || info.introduced().is_some())
+            && fresh(Transport::Ssu2);
+        if tcp || udp {
+            self.redial.push(router);
+            self.dials_retried += 1;
+        }
+        tcp || udp
+    }
+
     /// Does what the core asks for.
     fn act(&mut self, events: &mpsc::Sender<Event>) {
+        for router in std::mem::take(&mut self.redial) {
+            match self.core.netdb.get(&router).cloned() {
+                Some(info) if !self.links.contains_key(&router) => self.dial(&info, events),
+                Some(_) => {}
+                None => self.core.link_down(router, now_ms()),
+            }
+        }
         for action in self.core.take_actions() {
             match action {
                 Action::Dial(info) => self.dial(&info, events),
@@ -1354,6 +1393,9 @@ impl Driver {
                     {
                         if link.dialed.is_some() && !link.is_open() {
                             self.failed.insert((router, Transport::Ssu2), Instant::now());
+                            if self.try_again(router) {
+                                continue;
+                            }
                         }
                         self.core.link_down(router, now);
                     }
@@ -1567,6 +1609,7 @@ impl Driver {
         let ready = self.core.ready();
         let (uptime, accepted, public) = (self.started.elapsed(), self.accepted, self.ntcp2_public());
         let accepted_udp = self.accepted_udp;
+        let dials_retried = self.dials_retried;
         let ssu2_links = self.udp.as_ref().map_or(0, |udp| udp.endpoint.sessions());
         let udp_reachability = self.udp_tested.map(|(_, result, _)| result);
         let ipv6_reachability = self.udp6_tested.map(|(_, result, _)| result);
@@ -1616,6 +1659,7 @@ impl Driver {
             status.builds_refused = counters.tunnels.refused;
             status.builds_lost = counters.tunnels.lost;
             status.hops_granted_bandwidth = counters.tunnels.granted;
+            status.dials_retried = dials_retried;
             status.tests_passed = counters.tunnels.tests_passed;
             status.tests_failed = counters.tunnels.tests_failed;
             status.destinations = counters.clients;

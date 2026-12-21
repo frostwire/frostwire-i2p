@@ -1,5 +1,10 @@
 0.1.7 unreleased
 
+  - A dial that fails over one transport is tried over the router's other one, as Java I2P does,
+    before the messages waiting for the link are given up. On the live network most lost
+    transit messages, and so most tunnels of others that never completed, were lost that way.
+    Status::dials_retried counts these.
+
   - Status::transit_failures says why transit messages were lost: no link to spare, a next hop
     nobody could look up or find, one that cannot be dialed, a link that failed, or a full
     transport queue, and how many were builds. The example router prints it.

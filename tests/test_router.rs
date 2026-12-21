@@ -470,7 +470,7 @@ fn test_a_router_whose_ssu2_address_is_dead_is_reached_over_ntcp2() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let seen = Arc::new(Seen::default());
     let (dir, mut netdb) = (data_dir("dead-udp"), NetDb::default());
-    for number in 0..6 {
+    for number in 0..12 {
         // Each also publishes an SSU2 address where nobody listens.
         let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
         let (host, key, intro) =
@@ -483,13 +483,17 @@ fn test_a_router_whose_ssu2_address_is_dead_is_reached_over_ntcp2() {
     }
     netdb.save(&dir.join("netdb.dat")).unwrap();
     let router = Router::start_via(Config::new(&dir).ipv6(false).reseed(false).upnp(false), home).unwrap();
-    // Dials over SSU2 fail after 15 s; the router then takes NTCP2 to the same routers.
+    // A dial over SSU2 fails after 15 s; as Java I2P does, the router tries NTCP2 at once rather
+    // than give up the messages waiting for the link. Each dial picks a transport at random: of
+    // twelve, some pick SSU2 first.
     let end = Instant::now() + Duration::from_secs(90);
-    while router.status().peers < 6 {
+    while router.status().peers < 12 {
         assert!(Instant::now() < end, "{:?}", router.status());
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(router.status().ssu2_links, 0);
+    let status = router.status();
+    assert_eq!(status.ssu2_links, 0);
+    assert!(status.dials_retried > 0, "{status:?}");
     router.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
