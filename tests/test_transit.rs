@@ -1009,38 +1009,54 @@ fn test_a_link_that_only_brought_a_build_we_refused_closes_after_10_seconds_as_j
         lone.core.take_actions();
     };
     // A build whose previous and next hop are the same router, dropped as Java I2P drops it.
-    let looped = |lone: &mut Lone, from: usize| {
-        let next = lone.other(from);
-        let direction = Direction::Outbound { reply_gateway: lone.others[from + 1], reply_tunnel: 7 };
+    let looped = |lone: &mut Lone, next: Hop| {
+        let direction = Direction::Outbound { reply_gateway: lone.others[0], reply_tunnel: 7 };
         let build = lone.build(&[lone.hop(), next], direction);
         let message = Message::new(lone.now + 60_000, Body::ShortBuild(build.records.clone()));
         lone.send_from(next.router, message, next.router);
         assert_eq!(lone.transit().accepted, 0);
     };
-    // Links we opened ourselves: one that brought nothing else goes 10 s later, as Java's
-    // mayDisconnect(); one that idles as long stays.
-    let (dropped, quiet, busy) = (lone.others[1], lone.others[3], lone.others[5]);
-    for router in [dropped, quiet, busy] {
-        assert!(lone.core.want_link(router, lone.now));
-        lone.core.link_up(router, lone.now);
+    // Links we opened ourselves: those that brought nothing else go 10 s later, as Java's
+    // mayDisconnect(); those that idle as long stay. Our own tunnel builds may pick any of them
+    // as a hop meanwhile and keep it, hence "most".
+    let dropped: Vec<usize> = (1..=8).collect();
+    let quiet: Vec<usize> = (11..=18).collect();
+    let busy: Vec<usize> = (21..=28).collect();
+    for &at in dropped.iter().chain(&quiet).chain(&busy) {
+        assert!(lone.core.want_link(lone.others[at], lone.now));
+        lone.core.link_up(lone.others[at], lone.now);
     }
-    // One that carried more than a few messages is no stranger: it keeps the usual idle time.
-    for _ in 0..3 {
-        let message = Message::new(lone.now + 60_000, Body::DeliveryStatus { id: 4242, time: lone.now });
-        lone.send_from(busy, message, busy);
+    // Links that carried more than a few messages are no strangers: they keep the usual idle
+    // time.
+    for &at in &busy {
+        for _ in 0..3 {
+            let message = Message::new(lone.now + 60_000, Body::DeliveryStatus { id: 4242, time: lone.now });
+            lone.send_from(lone.others[at], message, lone.others[at]);
+        }
     }
-    looped(&mut lone, 1);
-    looped(&mut lone, 5);
+    for &at in dropped.iter().chain(&busy) {
+        let next = lone.other(at);
+        looped(&mut lone, next);
+    }
     wait(&mut lone, 12);
-    assert!(!lone.core.is_linked(&dropped), "the link that only brought a dropped build is open");
-    assert!(lone.core.is_linked(&quiet) && lone.core.is_linked(&busy));
-    // A link another router opened goes early only once a third of our links are in use.
-    let stranger = lone.others[7];
-    assert!(lone.core.link_offered(stranger, lone.now));
-    lone.core.link_up(stranger, lone.now);
-    looped(&mut lone, 7);
+    let open = |lone: &Lone, routers: &[usize]| {
+        routers.iter().filter(|&&at| lone.core.is_linked(&lone.others[at])).count()
+    };
+    assert!(
+        open(&lone, &dropped) <= 2,
+        "{} of 8 links that only brought a dropped build are open",
+        open(&lone, &dropped)
+    );
+    assert_eq!(open(&lone, &quiet), 8);
+    assert_eq!(open(&lone, &busy), 8);
+    // A link another router opened goes early only once a third of our links are in use. This
+    // one is a router we do not know, so that nothing of ours uses it.
+    let stranger = Hop { router: Hash(random()), key: random() };
+    assert!(lone.core.link_offered(stranger.router, lone.now));
+    lone.core.link_up(stranger.router, lone.now);
+    looped(&mut lone, stranger);
     wait(&mut lone, 12);
-    assert!(lone.core.is_linked(&stranger), "closed early with room to spare");
+    assert!(lone.core.is_linked(&stranger.router), "closed early with room to spare");
     loop {
         let router = Hash(random());
         if !lone.core.link_offered(router, lone.now) {
@@ -1049,6 +1065,6 @@ fn test_a_link_that_only_brought_a_build_we_refused_closes_after_10_seconds_as_j
         lone.core.link_up(router, lone.now);
     }
     wait(&mut lone, 1);
-    assert!(!lone.core.is_linked(&stranger), "a stranger's link stayed open near the limit");
-    assert!(lone.core.is_linked(&quiet), "a link we opened closed within 2 minutes");
+    assert!(!lone.core.is_linked(&stranger.router), "a stranger's link stayed open near the limit");
+    assert_eq!(open(&lone, &quiet), 8, "a link we opened closed within 2 minutes");
 }
