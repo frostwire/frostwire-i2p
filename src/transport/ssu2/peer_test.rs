@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 use super::blocks::{self, Block};
-use super::handshake::{seal_long, with_padding};
+use super::handshake::{date_time, seal_long, with_padding};
 use super::header::{Header, PEER_TEST, nonce_ids};
 use crate::crypto::{random, random_below};
 use crate::data::{Hash, Keys, RouterInfo};
@@ -42,6 +42,8 @@ const HELPER_FOR: u64 = 15_000;
 const INFO_FOR: u64 = 3_000;
 /// Tests at once in each role.
 const MAX_TESTS: usize = 32;
+/// Addresses we remember that message 5 came from.
+const MAX_FIVES: usize = 4;
 /// How far a timestamp may be from our clock, in seconds.
 const MAX_SKEW: u32 = 120;
 /// Codes of answers.
@@ -174,6 +176,8 @@ pub struct Context<'a> {
     pub reachable: bool,
     /// Whether we can send to IPv6 addresses.
     pub ipv6: bool,
+    /// Where addresses that other routers tell us lead.
+    pub route: &'a dyn Fn(SocketAddr) -> SocketAddr,
 }
 
 impl Context<'_> {
@@ -304,6 +308,15 @@ pub fn testable(at: SocketAddr) -> bool {
     at.port() >= 1024 && crate::data::is_public(at.ip())
 }
 
+/// Whether two addresses are in one IPv6 network, where a computer may use one address to listen and
+/// others to send.
+fn same_network(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.octets().first_chunk::<8>() == b.octets().first_chunk::<8>(),
+        _ => false,
+    }
+}
+
 /// An out-of-session Peer Test message: 5 and 7 from Charlie to Alice, 6 from Alice to Charlie,
 /// sealed with the intro key of whoever receives it.
 fn message(
@@ -335,6 +348,8 @@ struct AliceTest {
     bob: u64,
     /// Bob's router.
     bob_hash: Hash,
+    /// Where Bob is.
+    bob_at: SocketAddr,
     /// The address we test.
     tested: SocketAddr,
     /// Message 1's data, which message 6 carries again.
@@ -343,14 +358,34 @@ struct AliceTest {
     deadline: u64,
     /// Message 4: when it came, its code, Charlie's router.
     four: Option<(u64, u8, Hash)>,
+    /// Its data, whose signature we check once we have Charlie's router info.
+    signed: Vec<u8>,
+    /// Whether we did.
+    checked: bool,
     /// Where Charlie is and his intro key, once his router info is known.
     charlie: Option<(SocketAddr, [u8; 32])>,
-    /// Whether message 5 came.
-    five: bool,
+    /// Where message 5 came from. Whether that was Charlie shows only after message 4, which may
+    /// come later, so that there is room for a few.
+    five: Vec<SocketAddr>,
+    /// Whether one of them is Charlie.
+    reached: bool,
     /// The address in message 7.
     seven: Option<SocketAddr>,
     /// How often message 6 went out, and when it goes next.
     six: (u8, u64),
+}
+
+impl AliceTest {
+    /// Whether Charlie sent a message that came from `from`. Everyone who knows the nonce can make
+    /// one, and Bob does, whose address passes our firewall as we have a session with him. So it
+    /// must come from where Charlie's router info says he is, and that must not be where Bob is.
+    fn by_charlie(&self, from: SocketAddr, route: &dyn Fn(SocketAddr) -> SocketAddr) -> bool {
+        let (from, bob) = (from.ip(), self.bob_at.ip());
+        self.charlie.map_or(from != bob, |(at, _)| {
+            let charlie = route(at).ip();
+            at.ip() != bob && (from == charlie || (from != bob && same_network(from, charlie)))
+        })
+    }
 }
 
 /// A test that we pass on as Bob.
@@ -399,7 +434,7 @@ impl PeerTests {
 
     /// Starts a test of `tested` through the session `bob`. None if there is no such session.
     pub fn start(&mut self, context: &Context<'_>, bob: u64, tested: SocketAddr) -> Option<Do> {
-        let (bob_hash, _) = context.session(bob)?;
+        let (bob_hash, bob_at) = context.session(bob)?;
         if self.alice.len() >= MAX_TESTS {
             return None;
         }
@@ -408,12 +443,16 @@ impl PeerTests {
         let test = AliceTest {
             bob,
             bob_hash,
+            bob_at,
             tested,
             data: data.clone(),
             deadline: context.now.saturating_add(ALICE_FOR),
             four: None,
+            signed: Vec::new(),
+            checked: false,
             charlie: None,
-            five: false,
+            five: Vec::new(),
+            reached: false,
             seven: None,
             six: (0, 0),
         };
@@ -436,7 +475,7 @@ impl PeerTests {
             (2, Some(alice)) => self.charlie_asked(context, from, alice, data),
             (3, _) => self.bob_answered(context, from, result, data),
             (4, Some(charlie)) => {
-                self.alice_answered(context, from, result, charlie, &data);
+                self.alice_answered(context, from, result, charlie, data);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -452,10 +491,17 @@ impl PeerTests {
             return Vec::new();
         };
         let Some(parsed) = parse(data) else { return Vec::new() };
+        let time = date_time(read);
+        if time.is_none_or(|time| time.abs_diff(seconds(context.now)) > MAX_SKEW) {
+            return Vec::new();
+        }
         match number {
             5 => {
-                if let Some(test) = self.alice.get_mut(&parsed.nonce) {
-                    test.five = true;
+                if let Some(test) = self.alice.get_mut(&parsed.nonce)
+                    && test.five.len() < MAX_FIVES
+                    && !test.five.contains(&from)
+                {
+                    test.five.push(from);
                 }
             }
             7 => {
@@ -463,7 +509,11 @@ impl PeerTests {
                     Block::Address(at) => Some(*at),
                     _ => None,
                 });
-                if let Some(test) = self.alice.get_mut(&parsed.nonce) {
+                // Charlie sends it only as the answer to message 6.
+                if let Some(test) = self.alice.get_mut(&parsed.nonce)
+                    && test.six.0 > 0
+                    && test.by_charlie(from, context.route)
+                {
                     test.seven = seen.or(Some(from));
                 }
             }
@@ -570,7 +620,10 @@ impl PeerTests {
             code::UNKNOWN
         } else if !context.can_reach(parsed.alice) {
             code::CHARLIE_ADDRESS
-        } else if !info.is_some_and(|info| verified(info, &bob_hash, None, data, &parsed)) {
+        } else if !info.is_some_and(|info| verified(info, &bob_hash, None, data, &parsed))
+            // Bob could keep what Alice signed, and have us write to her for ever.
+            || parsed.time.abs_diff(seconds(context.now)) > MAX_SKEW
+        {
             code::CHARLIE_SIGNATURE
         } else if context.session_with(&alice).is_some() {
             code::CONNECTED
@@ -598,22 +651,18 @@ impl PeerTests {
         todo
     }
 
-    /// Alice: Bob brings Charlie's answer.
-    fn alice_answered(&mut self, context: &Context<'_>, bob: u64, result: u8, charlie: Hash, data: &[u8]) {
-        let Some(parsed) = parse(data) else { return };
-        let Some(test) =
+    /// Alice: Bob brings Charlie's answer. [`PeerTests::poll`] checks its signature, once Charlie's
+    /// router info is there.
+    fn alice_answered(&mut self, context: &Context<'_>, bob: u64, result: u8, charlie: Hash, data: Vec<u8>) {
+        let Some(parsed) = parse(&data) else { return };
+        if let Some(test) =
             self.alice.get_mut(&parsed.nonce).filter(|test| test.bob == bob && test.four.is_none())
-        else {
-            return;
-        };
-        // Charlie's signature, if his router info came: a Bob that made it up is no help.
-        let honest = result != code::ACCEPT
-            || context.infos.get(&charlie).is_none_or(|info| {
-                let us = context.us;
-                verified(info, &test.bob_hash, Some(&us), data, &parsed)
-                    && parsed.time.abs_diff(seconds(context.now)) <= MAX_SKEW
-            });
-        test.four = Some((context.now, if honest { result } else { code::CHARLIE_SIGNATURE }, charlie));
+        {
+            let fresh = parsed.time.abs_diff(seconds(context.now)) <= MAX_SKEW;
+            let result = if result == code::ACCEPT && !fresh { code::CHARLIE_SIGNATURE } else { result };
+            test.four = Some((context.now, result, charlie));
+            test.signed = data;
+        }
     }
 
     /// Router infos came: requests that waited for one go on, and Alice learns where Charlie is.
@@ -632,17 +681,25 @@ impl PeerTests {
         self.charlie.retain(|_, test| test.deadline > context.now);
         let mut over = Vec::new();
         for (nonce, test) in &mut self.alice {
-            if let Some((_, code::ACCEPT, charlie)) = test.four
-                && test.charlie.is_none()
+            if let Some((four_at, code::ACCEPT, charlie)) = test.four
+                && !test.checked
+                && let Some(info) = context.infos.get(&charlie)
             {
-                test.charlie = context
-                    .infos
-                    .get(&charlie)
-                    .and_then(|info| ssu2_of(info, test.tested.is_ipv6()))
-                    .and_then(|(at, intro)| Some((at.filter(|at| context.can_reach(*at))?, intro)));
+                // An answer that Charlie did not sign: a Bob that made it up is no help.
+                let signed = parse(&test.signed).is_some_and(|parsed| {
+                    verified(info, &test.bob_hash, Some(&context.us), &test.signed, &parsed)
+                });
+                if signed {
+                    test.charlie = ssu2_of(info, test.tested.is_ipv6())
+                        .and_then(|(at, intro)| Some((at.filter(|at| context.can_reach(*at))?, intro)));
+                } else {
+                    test.four = Some((four_at, code::CHARLIE_SIGNATURE, charlie));
+                }
+                test.checked = true;
             }
+            test.reached = test.five.iter().any(|from| test.by_charlie(*from, context.route));
             if let (Some((four_at, code::ACCEPT, _)), Some((charlie_at, intro))) = (test.four, test.charlie) {
-                let due = test.five || context.now >= four_at.saturating_add(FIVE_FOR);
+                let due = test.reached || context.now >= four_at.saturating_add(FIVE_FOR);
                 if due && test.seven.is_none() && test.six.0 < SIX.0 && context.now >= test.six.1 {
                     test.six = (test.six.0.saturating_add(1), context.now.saturating_add(SIX.1));
                     if let Some(packet) =
@@ -672,7 +729,7 @@ impl PeerTests {
             Some((at, code::ACCEPT, _))
                 if test.charlie.is_some() && test.seven.is_none() && test.six.0 < SIX.0 =>
             {
-                let after = if test.five { at } else { at.saturating_add(FIVE_FOR) };
+                let after = if test.reached { at } else { at.saturating_add(FIVE_FOR) };
                 test.deadline.min(after.max(test.six.1))
             }
             _ => test.deadline,
@@ -684,12 +741,14 @@ impl PeerTests {
 
 /// What a test of ours found, from what came back. Message 5 says Charlie reached us. Without
 /// it, message 4 and a message 7 that saw us at another port say that a NAT gave Charlie another
-/// port than Bob: a symmetric one.
+/// port than Bob: a symmetric one. That message 5 is missing says nothing if we never learned where
+/// Charlie is, or if he is where Bob is: then he is no stranger to our firewall.
 fn judge(test: &AliceTest) -> Outcome {
     let accepted = test.four.is_some_and(|(_, code, _)| code == code::ACCEPT);
-    let result = if test.five {
+    let stranger = test.charlie.is_some_and(|(at, _)| at.ip() != test.bob_at.ip());
+    let result = if test.reached {
         Reachability::Reachable
-    } else if !accepted {
+    } else if !accepted || !stranger {
         Reachability::Unknown
     } else if test.seven.is_some_and(|seen| seen.port() != test.tested.port()) {
         Reachability::SymmetricNat

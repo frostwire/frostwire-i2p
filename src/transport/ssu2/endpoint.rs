@@ -116,6 +116,7 @@ macro_rules! context {
             address: $self.address,
             reachable: $self.reachable,
             ipv6: $self.ipv6,
+            route: &*$self.route,
         }
     };
 }

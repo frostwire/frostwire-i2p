@@ -12,10 +12,11 @@ use i2p::crypto::{KeyPair, random};
 use i2p::data::{Address, Hash, Keys, Mapping, RouterInfo};
 use i2p::encoding::base64_encode;
 use i2p::i2np::{Body, Message};
-use i2p::transport::ssu2::blocks::Block;
+use i2p::transport::ssu2::blocks::{self, Block};
 use i2p::transport::ssu2::endpoint::{Endpoint, Output};
-use i2p::transport::ssu2::handshake::{Initiator, Peer, connection_id, open_long};
-use i2p::transport::ssu2::peer_test::endpoint_bytes;
+use i2p::transport::ssu2::handshake::{Initiator, Peer, connection_id, open_long, seal_long};
+use i2p::transport::ssu2::header::{self, Header, nonce_ids};
+use i2p::transport::ssu2::peer_test::{endpoint_bytes, parse, signed_part};
 use i2p::transport::ssu2::relay::parse_request;
 use i2p::transport::ssu2::session::{Event, Session};
 
@@ -955,6 +956,7 @@ fn test_a_router_that_ignores_a_tag_request_is_not_asked_again_in_that_session()
             address: None,
             reachable: false,
             ipv6: false,
+            route: &|at| at,
         };
         relays.poll(&context).iter().filter(|act| matches!(act, Act::Session(..))).count()
     };
@@ -1094,7 +1096,6 @@ fn test_a_retry_is_never_taken_for_session_created() {
 #[test]
 fn test_a_hole_punch_nobody_asked_for_does_nothing() {
     use i2p::transport::ssu2::blocks::write;
-    use i2p::transport::ssu2::handshake::seal_long;
     use i2p::transport::ssu2::header::{HOLE_PUNCH, Header, nonce_ids};
     let (mut net, charlie) = relay_net();
     net.dial_between(0, 1);
@@ -1377,4 +1378,142 @@ fn test_a_closed_introduction_opens_nothing() {
     net.run(5_000, |_| true);
     assert!(!net.nodes[0].ups().contains(&id));
     assert_eq!(net.nodes[0].endpoint.sessions(), 1, "only the one with Bob");
+}
+
+/// Alice's peer test through a Bob that the test plays.
+struct Forged {
+    alice: Node,
+    bob: Node,
+    session: Session,
+    now: u64,
+    nonce: u32,
+}
+
+impl Forged {
+    fn new() -> Self {
+        let (mut alice, bob) = (Node::with(public(1), &[], 0), Node::helper(2));
+        let mut now = NOW;
+        let mut session = raw_session(&bob, &mut alice, now);
+        assert!(alice.endpoint.peer_test(public(1), now));
+        let events = talk((&bob, &mut session), &mut alice, &mut [], &mut now, 200);
+        let nonce = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Block(Block::PeerTest { number: 1, data, .. }) => parse(data).map(|it| it.nonce),
+                _ => None,
+            })
+            .unwrap();
+        Self { alice, bob, session, now, nonce }
+    }
+
+    /// Message 5 from an address, made at `time`.
+    fn five(&mut self, from: SocketAddr, time: u64) {
+        let (destination, source) = nonce_ids(self.nonce);
+        let header = Header::long(header::PEER_TEST, destination, 1, source, 1);
+        let data = signed_part(self.nonce, secs(time), public(1));
+        let test = Block::PeerTest { number: 5, code: 0, hash: None, data };
+        let payload = blocks::write(&[Block::DateTime(secs(time)), test]);
+        let packet = seal_long(&header, &self.alice.intro, &payload).unwrap();
+        self.alice.endpoint.receive(from, &packet, self.now);
+    }
+
+    /// Message 4: Charlie accepts, signed by him, or by `signer`.
+    fn four(&mut self, charlie: &Node, signer: &Keys) {
+        let mut data = signed_part(self.nonce, secs(self.now), public(1));
+        let (bob, alice) = (self.bob.hash, self.alice.hash);
+        let signature = signer.sign(&[b"PeerTestValidate".as_slice(), &bob.0, &alice.0, &data].concat());
+        data.extend_from_slice(&signature);
+        self.session.send_control(Block::PeerTest { number: 4, code: 0, hash: Some(charlie.hash), data });
+    }
+
+    /// Charlie's router info.
+    fn info(&mut self, charlie: &Node) {
+        let data = charlie.info.as_bytes().to_vec();
+        self.session.send_control(Block::RouterInfo { data, flood: false });
+    }
+
+    fn run(&mut self, ms: u64) {
+        talk((&self.bob, &mut self.session), &mut self.alice, &mut [], &mut self.now, ms);
+    }
+
+    /// What Alice makes of it.
+    fn result(mut self) -> Reachability {
+        self.run(25_000);
+        self.alice.tested()[0].0
+    }
+}
+
+#[test]
+fn test_bob_cannot_play_charlie_in_a_peer_test() {
+    // Bob knows the nonce, and his address passes Alice's firewall: he sends message 5 himself.
+    let mut test = Forged::new();
+    test.five(public(2), test.now);
+    assert_eq!(test.result(), Reachability::Unknown);
+    // So does a Charlie who lives where Bob does, whatever his port.
+    let neighbour = Node::with(SocketAddr::new(public(2).ip(), 7777), &[("caps", "B")], 0);
+    let mut test = Forged::new();
+    test.info(&neighbour);
+    test.four(&neighbour, &neighbour.identity);
+    test.run(100);
+    test.five(neighbour.at, test.now);
+    assert_eq!(test.result(), Reachability::Unknown);
+    // Message 5 before message 4 counts only if it came from the Charlie that message 4 names.
+    let charlie = Node::helper(3);
+    for (from, result) in [(3, Reachability::Reachable), (4, Reachability::Firewalled)] {
+        let mut test = Forged::new();
+        test.five(public(from), test.now);
+        test.info(&charlie);
+        test.four(&charlie, &charlie.identity);
+        assert_eq!(test.result(), result);
+    }
+}
+
+#[test]
+fn test_a_peer_test_in_which_charlie_was_never_asked_tells_nothing() {
+    // Bob says that Charlie accepts, but not who he is: message 6 has nowhere to go.
+    let charlie = Node::helper(3);
+    let mut test = Forged::new();
+    test.four(&charlie, &charlie.identity);
+    assert_eq!(test.result(), Reachability::Unknown);
+}
+
+#[test]
+fn test_charlies_signature_counts_even_if_his_router_info_comes_later() {
+    let charlie = Node::helper(3);
+    let mut test = Forged::new();
+    test.four(&charlie, &Keys::router());
+    test.run(200);
+    test.info(&charlie);
+    assert_eq!(test.result(), Reachability::Unknown);
+}
+
+#[test]
+fn test_old_peer_test_messages_are_refused() {
+    // Message 5, sent again an hour later.
+    let charlie = Node::helper(3);
+    let mut test = Forged::new();
+    test.info(&charlie);
+    test.four(&charlie, &charlie.identity);
+    test.run(100);
+    test.five(charlie.at, test.now - 3_600_000);
+    assert_eq!(test.result(), Reachability::Firewalled);
+    // Message 2, with what Alice signed an hour ago: Charlie sends her nothing.
+    let (alice, bob, mut charlie) = (Node::with(public(1), &[], 0), Node::helper(2), Node::helper(3));
+    for (age, sent) in [(3_600_000, false), (0, true)] {
+        let mut now = NOW;
+        let mut session = raw_session(&bob, &mut charlie, now);
+        let data = alice.info.as_bytes().to_vec();
+        session.send_control(Block::RouterInfo { data, flood: false });
+        let mut data = signed_part(9, secs(NOW - age), alice.at);
+        let signed = [b"PeerTestValidate".as_slice(), &bob.hash.0, &data].concat();
+        data.extend_from_slice(&alice.identity.sign(&signed));
+        session.send_control(Block::PeerTest { number: 2, code: 0, hash: Some(alice.hash), data });
+        for _ in 0..10 {
+            now += 10;
+            for (_, packet) in session.poll(now) {
+                charlie.endpoint.receive(bob.at, &packet, now);
+            }
+        }
+        assert_eq!(sends(&mut charlie, now).iter().any(|(to, _)| *to == alice.at), sent, "{age}");
+    }
 }
