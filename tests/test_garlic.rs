@@ -326,13 +326,17 @@ fn test_an_acknowledgement_is_owed_until_something_is_sent() {
     pair.answer("hi");
     pair.ask("go");
     assert!(pair.bob.owed(NOW + 5_000).is_empty());
-    pair.alice.request_ack(pair.bob.public());
+    for _ in 0..4 {
+        pair.ask("nothing to say?");
+    }
+    pair.now += 40_000;
     pair.ask("did you get this?");
-    assert!(pair.bob.owed(NOW).is_empty());
-    assert_eq!(pair.bob.owed(NOW + 1_000), [alice]);
-    let sealed = pair.bob.encrypt(&alice, &[], NOW + 1_000).unwrap();
-    assert_eq!(pair.alice.decrypt(&sealed, NOW).unwrap().payload.acks.len(), 1);
-    assert!(pair.bob.owed(NOW + 9_000).is_empty());
+    let asked = pair.now;
+    assert!(pair.bob.owed(asked).is_empty());
+    assert_eq!(pair.bob.owed(asked + 1_000), [alice]);
+    let sealed = pair.bob.encrypt(&alice, &[], asked + 1_000).unwrap();
+    assert_eq!(pair.alice.decrypt(&sealed, asked).unwrap().payload.acks.len(), 1);
+    assert!(pair.bob.owed(asked + 9_000).is_empty());
 }
 
 /// Regression: two bits of the key on the wire are random and mean nothing. With one of them changed,
@@ -371,4 +375,46 @@ fn test_a_late_handshake_does_not_replace_a_session_in_use() {
         handshakes += u32::from(pair.answer("me too") > 100);
     }
     assert!(handshakes <= 6, "{handshakes} handshakes");
+}
+
+/// The specification wants every handshake answered, within about a second, with or without something
+/// to say. Strangers can make as many handshakes as they like, so a few at a time have to do.
+#[test]
+fn test_a_handshake_is_owed_an_answer_but_not_all_at_once() {
+    let mut pair = Pair::new();
+    let (alice, bob) = pair.keys();
+    pair.ask("anybody there?");
+    assert!(pair.bob.owed(NOW + 500).is_empty());
+    assert_eq!(pair.bob.owed(NOW + 1_000), [alice]);
+    let sealed = pair.bob.encrypt(&alice, &[], NOW + 1_000).unwrap();
+    assert!(pair.bob.owed(NOW + 9_000).is_empty(), "once is enough");
+    pair.alice.decrypt(&sealed, NOW + 1_000).unwrap();
+    assert!(pair.alice.established(&bob));
+    for _ in 0..100 {
+        let mut stranger = Sessions::new(KeyPair::generate());
+        pair.bob.decrypt(&stranger.encrypt(&bob, &[], NOW).unwrap(), NOW).unwrap();
+    }
+    assert!((1..=8).contains(&pair.bob.owed(NOW + 1_000).len()));
+    assert!(pair.bob.owed(NOW + 60_000).is_empty(), "nobody waits for these any more");
+}
+
+/// One that only sends hears nothing for long. It asks before it takes the session for lost.
+#[test]
+fn test_a_peer_with_nothing_to_say_keeps_its_session() {
+    let mut pair = Pair::new();
+    let (alice, bob) = pair.keys();
+    pair.ask("hello");
+    pair.answer("hi");
+    let mut acknowledged = 0;
+    for _ in 0..300 {
+        pair.now += 1_000;
+        assert!(pair.ask("one more") < 100, "a session message, not a handshake");
+        for peer in pair.bob.owed(pair.now) {
+            assert_eq!(peer, alice);
+            let sealed = pair.bob.encrypt(&alice, &[], pair.now).unwrap();
+            acknowledged += pair.alice.decrypt(&sealed, pair.now).unwrap().payload.acks.len();
+        }
+    }
+    assert!((5..25).contains(&acknowledged), "{acknowledged}");
+    assert!(pair.alice.established(&bob));
 }

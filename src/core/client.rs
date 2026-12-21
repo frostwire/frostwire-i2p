@@ -546,14 +546,17 @@ impl Core {
         }
     }
 
-    /// Sends an empty message to a peer that waits for an acknowledgement.
+    /// Sends an empty message to a peer that waits for an acknowledgement or for the answer to its
+    /// handshake.
     fn send_owed(&mut self, client: &mut Client, key: &PeerKey) {
         let now = self.now;
-        let peer = client.peers.keys().copied().find(|peer| {
+        let names_key = |peer: &Hash| {
             self.lease_set(Some(client.id), peer).is_some_and(|set| set.x25519.as_ref() == Some(key))
-        });
+        };
+        let peer = client.peers.keys().copied().chain(client.sessions.home(key)).find(names_key);
         // Without a lease set there is no way to send it; a later message will carry it.
         let Some(peer) = peer else { return };
+        client.peers.entry(peer).or_default().used = now;
         if let Ok(sealed) = client.sessions.encrypt(key, &[], now) {
             self.send_garlic(client, peer, vec![sealed]);
         }

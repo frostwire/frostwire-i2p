@@ -11,9 +11,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use zeroize::Zeroize as _;
 
-use super::{Clove, NextKey, Payload};
+use super::{Clove, NextKey, Payload, Target};
 use crate::crypto::{HiddenKeyPair, Key, KeyPair, Noise, hkdf1, hkdf2, open, seal};
+use crate::data::Hash;
 use crate::error::{Error, Result};
+use crate::i2np::{Body, Entry, Store};
 use crate::wire::{Put, Reader};
 
 /// The Noise protocol name.
@@ -56,8 +58,13 @@ const IDLE_LIFETIME: u64 = 600_000;
 /// When this long has passed since the first message that was not answered, and this many messages
 /// since then, the peer has probably lost the session, and we start over.
 const LOST_AFTER: (u64, u32) = (60_000, 8);
-/// How long an acknowledgement or a key waits for a message to ride on, in milliseconds.
+/// How long an acknowledgement, a key or the answer to a handshake waits for a message to ride on, in
+/// milliseconds.
 const RESPONSE_DELAY: u64 = 1_000;
+/// How many handshakes get an answer without a message each time, and how long after they came, in
+/// milliseconds. Anybody can make them, and each answer costs us two Diffie-Hellman exchanges and
+/// hundreds of tags. Whoever got none asks again.
+const EMPTY_REPLIES: (usize, u64) = (8, 10_000);
 
 /// A peer's X25519 public key, which names the session.
 pub type PeerKey = [u8; 32];
@@ -284,8 +291,9 @@ struct Peer {
     unheard: u32,
     /// When the first of them was sent, in milliseconds.
     unheard_since: u64,
-    /// Whether the next message asks for an acknowledgement.
-    wants_ack: bool,
+    /// The destination of which it sent us the lease set. Not checked: that lease set has to name the
+    /// peer's key.
+    home: Option<Hash>,
 }
 
 /// A decrypted message and who sent it.
@@ -350,11 +358,9 @@ impl Sessions {
         newest.is_some_and(|newest| now.saturating_sub(newest) < patience)
     }
 
-    /// Makes the next session message to this peer ask for an acknowledgement.
-    pub fn request_ack(&mut self, peer: &PeerKey) {
-        if let Some(peer) = self.peers.get_mut(peer) {
-            peer.wants_ack = true;
-        }
+    /// The destination that a peer says it is, for an answer to a peer to which we have sent nothing.
+    pub fn home(&self, peer: &PeerKey) -> Option<Hash> {
+        self.peers.get(peer)?.home
     }
 
     /// How many peers have state here.
@@ -401,7 +407,8 @@ impl Sessions {
         sending.announce();
         let mut payload = Payload::of(cloves);
         payload.acks = std::mem::take(&mut peer.acks);
-        payload.ack_requested = std::mem::take(&mut peer.wants_ack);
+        // A peer with nothing to say is silent, too. Ask before we take the session for lost.
+        payload.ack_requested = peer.unheard >= LOST_AFTER.1 / 2 && silence >= LOST_AFTER.0 / 2;
         payload.next_keys.extend(sending.announced.clone());
         if std::mem::take(&mut peer.owes_answer) {
             payload.next_keys.extend(peer.receiving.answer.clone());
@@ -643,6 +650,9 @@ impl Sessions {
         let peer = self.peers.entry(theirs).or_default();
         peer.heard = now;
         peer.used = now;
+        // It waits for an answer, even if nobody here has one.
+        peer.owes_since.get_or_insert(now);
+        peer.home = lease_set_of(&payload).or(peer.home);
         peer.invited.push(Invited { noise, ephemeral, replies, offered: Vec::new(), since: now });
         if peer.invited.len() > MAX_PENDING {
             for offer in peer.invited.remove(0).offered {
@@ -663,14 +673,25 @@ impl Sessions {
         self.seen_at.push_back((now, ephemeral));
     }
 
-    /// The peers that wait for an acknowledgement or a key, when nothing else was sent to them.
-    /// Encrypting an empty list of cloves to them settles it.
+    /// The peers that wait for an acknowledgement, a key or the answer to a handshake, when nothing
+    /// else was sent to them. Encrypting an empty list of cloves to them settles it. Of handshakes
+    /// these are only a few at a time, so call it once a second.
     pub fn owed(&self, now: u64) -> Vec<PeerKey> {
-        let due = |peer: &Peer| {
-            peer.sending.is_some()
-                && peer.owes_since.is_some_and(|at| now.saturating_sub(at) >= RESPONSE_DELAY)
-        };
-        self.peers.iter().filter(|(_, peer)| due(peer)).map(|(key, _)| *key).collect()
+        let (mut due, mut asking) = (Vec::new(), Vec::new());
+        for (key, peer) in &self.peers {
+            let Some(age) = peer.owes_since.map(|at| now.saturating_sub(at)) else { continue };
+            if age < RESPONSE_DELAY {
+                continue;
+            }
+            if peer.invited.is_empty() {
+                due.extend(peer.sending.is_some().then_some(*key));
+            } else if age <= EMPTY_REPLIES.1 {
+                asking.push((age, *key));
+            }
+        }
+        asking.sort_unstable();
+        due.extend(asking.into_iter().take(EMPTY_REPLIES.0).map(|(_, key)| key));
+        due
     }
 
     /// Forgets what is over: call it every few seconds.
@@ -791,6 +812,14 @@ impl Sessions {
             }
         }
     }
+}
+
+/// Whose lease set came along, if one did.
+fn lease_set_of(payload: &Payload) -> Option<Hash> {
+    payload.cloves.iter().find_map(|clove| match (&clove.target, &clove.message.body) {
+        (Target::Local, Body::Store(Store { key, entry: Entry::LeaseSet(_), .. })) => Some(*key),
+        _ => None,
+    })
 }
 
 /// The tags of replies to a New Session message.

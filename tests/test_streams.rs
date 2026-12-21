@@ -206,3 +206,26 @@ fn test_a_slow_reader_gets_every_byte_and_little_waits_for_it() {
     assert!(got == data && ended, "{} of {}", got.len(), data.len());
     assert!(!near.broken.load(Ordering::Acquire));
 }
+
+/// Regression: whoever only sent datagrams never got a session, because nothing answered the
+/// handshake, and was soon held back for minutes.
+#[test]
+fn test_datagrams_flow_although_nobody_answers_them() {
+    let mut net = Net::new(40, 2, 40);
+    let (alice, bob) = (open(&mut net, 0), open(&mut net, 1));
+    let (sender, _unused) = mpsc::channel(1);
+    let (receiver, mut arrived) = mpsc::channel(400);
+    net.cores[0].1.subscribe(alice.client, sender);
+    net.cores[1].1.subscribe(bob.client, receiver);
+    for _ in 0..150 {
+        let now = net.now;
+        net.cores[0].1.send_payload(alice.client, bob.keys.public().hash(), vec![7], now).unwrap();
+        net.run(1, |_| false);
+    }
+    net.run(5, |_| false);
+    let mut count = 0;
+    while arrived.try_recv().is_ok() {
+        count += 1;
+    }
+    assert_eq!(count, 150);
+}
