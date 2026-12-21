@@ -15,6 +15,8 @@ use i2p::i2np::{Body, Message};
 use i2p::transport::ssu2::blocks::Block;
 use i2p::transport::ssu2::endpoint::{Endpoint, Output};
 use i2p::transport::ssu2::handshake::{Initiator, Peer, connection_id, open_long};
+use i2p::transport::ssu2::peer_test::endpoint_bytes;
+use i2p::transport::ssu2::relay::parse_request;
 use i2p::transport::ssu2::session::{Event, Session};
 
 const NOW: u64 = 1_800_000_000_000;
@@ -1275,4 +1277,35 @@ fn test_answers_waiting_for_a_peer_have_a_limit() {
     let events = talk((&me, &mut session), &mut bob, &mut [], &mut now, 5_000);
     let tags = events.iter().filter(|event| matches!(event, Event::Block(Block::RelayTag(_)))).count();
     assert!((1..=256).contains(&tags), "{tags} answers were kept");
+}
+
+#[test]
+fn test_an_introduction_keeps_its_id_when_charlies_token_is_of_no_use() {
+    let bob = Node::with(public(2), &[("caps", "BC")], 0);
+    let mut alice = Node::with(public(1), &[], 0);
+    let charlie = Node::with(public(3), &[], 0);
+    alice.endpoint.set_address(Some(alice.at));
+    let mut now = NOW;
+    let mut session = raw_session(&bob, &mut alice, now);
+    let info = introduced(&charlie, &[(bob.hash, 77)]);
+    let (id, _) = alice.endpoint.introduce(&info, &[], now);
+    let events = talk((&bob, &mut session), &mut alice, &mut [], &mut now, 500);
+    let request = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Block(Block::RelayRequest(data)) => parse_request(data),
+            _ => None,
+        })
+        .unwrap();
+    // Charlie agrees, with a good signature, and token 0, which is no token.
+    let mut data = request.nonce.to_be_bytes().to_vec();
+    data.extend_from_slice(&secs(now).to_be_bytes());
+    data.push(2);
+    data.extend_from_slice(&endpoint_bytes(charlie.at));
+    let signature = charlie.identity.sign(&[b"RelayAgreementOK".as_slice(), &bob.hash.0, &data].concat());
+    data.extend_from_slice(&signature);
+    data.extend_from_slice(&[0; 8]);
+    session.send_control(Block::RelayResponse { code: 0, data });
+    talk((&bob, &mut session), &mut alice, &mut [charlie], &mut now, 5_000);
+    assert_eq!(alice.ups(), vec![id], "the driver waits for this ID");
 }

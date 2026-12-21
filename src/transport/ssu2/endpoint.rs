@@ -372,39 +372,44 @@ impl Endpoint {
         self.dial_as(info, at, now, None)
     }
 
-    /// [`Endpoint::dial`], as `id` if given: an introduction has promised that ID already.
-    fn dial_as(&mut self, info: &RouterInfo, at: SocketAddr, now: u64, id: Option<u64>) -> u64 {
+    /// [`Endpoint::dial`], with the ID that an introduction has promised for it and the token that
+    /// came of it, if this is one. Whatever happens is reported under that ID, as the driver waits
+    /// for nothing else.
+    fn dial_as(
+        &mut self,
+        info: &RouterInfo,
+        at: SocketAddr,
+        now: u64,
+        introduced: Option<(u64, u64)>,
+    ) -> u64 {
+        let ours = introduced.map_or_else(handshake::random_id, |(id, _)| id);
         let router = info.hash();
         let address = ssu2_address(info, at);
         let Some((peer, mtu)) = address.and_then(|address| Some((Peer::of(address)?, address.mtu()))) else {
-            let id = id.unwrap_or_else(handshake::random_id);
-            self.out.push_back(Output::Down { id, router });
-            return id;
+            self.out.push_back(Output::Down { id: ours, router });
+            return ours;
         };
         self.learn(info.clone());
         let max_packet = handshake::max_packet(at, mtu);
         let full = self.dialing.len() >= MAX_DIALING || self.open.len() >= MAX_SESSIONS;
-        let token = self.take_token(at, now);
+        // Token 0 is none: then we ask for one, as for a router that we have none of.
+        let token = introduced.map(|(_, token)| token).filter(|token| *token != 0);
+        let token = token.or_else(|| self.take_token(at, now));
         let first = if let Some(token) = token {
-            let ours = id.unwrap_or_else(handshake::random_id);
             let ids = Some((ours, handshake::random_id()));
             // Looking for introducers, we ask a router that introduces others for a tag at once.
             let ask = self.relays.ask_at_once(info, ours, now).then_some(Block::RelayTagRequest);
-            Initiator::new(&self.keys, &self.intro, &peer, token, ids, seconds(now), ask.as_slice()).map(
-                |initiator| {
-                    (initiator.request.clone(), initiator.ours_id, initiator.theirs_id, Some(initiator))
-                },
-            )
+            Initiator::new(&self.keys, &self.intro, &peer, token, ids, seconds(now), ask.as_slice())
+                .map(|initiator| (initiator.request.clone(), initiator.theirs_id, Some(initiator)))
         } else {
-            Initiator::token_request(&peer, seconds(now))
-                .map(|(packet, ours, theirs)| (packet, ours, theirs, None))
+            Initiator::token_request_as(&peer, ours, seconds(now))
+                .map(|(packet, theirs)| (packet, theirs, None))
         };
-        let Ok((packet, ours, theirs_id, initiator)) =
+        let Ok((packet, theirs_id, initiator)) =
             first.map_err(|_| ()).and_then(|it| (!full).then_some(it).ok_or(()))
         else {
-            let id = id.unwrap_or_else(handshake::random_id);
-            self.out.push_back(Output::Down { id, router });
-            return id;
+            self.out.push_back(Output::Down { id: ours, router });
+            return ours;
         };
         self.out.push_back(Output::Send(at, packet.clone()));
         let dialing = Dialing {
@@ -429,18 +434,19 @@ impl Endpoint {
         (expires > seconds(now)).then_some(token)
     }
 
-    /// Keeps a token another router gave us.
-    fn keep_token(&mut self, at: SocketAddr, token: u64, expires: u32, now: u64) {
+    /// Keeps a token another router gave us. When there are too many, the one that expires first
+    /// goes.
+    fn keep_token(&mut self, at: SocketAddr, token: u64, expires: u32) {
         if token == 0 {
             return;
         }
-        if self.kept.len() >= MAX_KEPT {
-            let time = seconds(now);
-            self.kept.retain(|_, (_, expires)| *expires > time);
+        if self.kept.len() >= MAX_KEPT
+            && !self.kept.contains_key(&at)
+            && let Some(first) = self.kept.iter().min_by_key(|(_, (_, expires))| *expires).map(|(at, _)| *at)
+        {
+            self.kept.remove(&first);
         }
-        if self.kept.len() < MAX_KEPT {
-            self.kept.insert(at, (token, expires));
-        }
+        self.kept.insert(at, (token, expires));
     }
 
     /// Gives a token to an address, good for `lasts` seconds: the one it has, if that is still good.
@@ -533,9 +539,7 @@ impl Endpoint {
                 Act::Session(id, blocks) => self.apply(vec![Do::Session(id, blocks)], now),
                 Act::Send(at, packet) => self.out.push_back(Output::Send((self.route)(at), packet)),
                 Act::Dial { id, info, at, token } => {
-                    let at = (self.route)(at);
-                    self.keep_token(at, token, seconds(now).saturating_add(60), now);
-                    self.dial_as(&info, at, now, Some(id));
+                    self.dial_as(&info, (self.route)(at), now, Some((id, token)));
                 }
                 Act::Failed(id, router) => self.out.push_back(Output::Down { id, router }),
                 Act::Issue(at, token, expires) => self.issue(at, token, expires),
@@ -680,7 +684,7 @@ impl Endpoint {
             Event::Block(Block::NewToken { expires, token }) => {
                 if let Some(at) = self.open.get(&id).map(|open| open.session.peer) {
                     let expires = expires.min(seconds(now).saturating_add(TOKEN_FOR.1));
-                    self.keep_token(at, token, expires, now);
+                    self.keep_token(at, token, expires);
                 }
             }
             Event::Block(Block::Address(at)) => self.out.push_back(Output::Observed(router, at)),

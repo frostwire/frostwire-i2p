@@ -1386,6 +1386,10 @@ impl Driver {
                     {
                         *up = true;
                         self.core.link_up(router, now);
+                    } else if let Some(udp) = &mut self.udp {
+                        // Nobody waits for this one any more: kept open, it would use a session here
+                        // and there, and the other router would drop an older link in its favour.
+                        udp.endpoint.close(id, now);
                     }
                 }
                 Output::Down { id, router } => {

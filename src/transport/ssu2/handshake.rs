@@ -186,10 +186,19 @@ impl Initiator {
     /// # Errors
     /// Never in practice: the packet is long enough.
     pub fn token_request(peer: &Peer, now: u32) -> Result<(Vec<u8>, u64, u64)> {
-        let (ours, theirs) = (random_id(), random_id());
+        let ours = random_id();
+        Self::token_request_as(peer, ours, now).map(|(packet, theirs)| (packet, ours, theirs))
+    }
+
+    /// [`Initiator::token_request`] with the connection ID `ours`. Returns it with theirs.
+    ///
+    /// # Errors
+    /// Never in practice: the packet is long enough.
+    pub fn token_request_as(peer: &Peer, ours: u64, now: u32) -> Result<(Vec<u8>, u64)> {
+        let theirs = random_id();
         let header = Header::long(header::TOKEN_REQUEST, theirs, u32::from_be_bytes(random()), ours, 0);
         let payload = with_padding(blocks::write(&[Block::DateTime(now)]), 64);
-        Ok((seal_long(&header, &peer.intro_key, &payload)?, ours, theirs))
+        Ok((seal_long(&header, &peer.intro_key, &payload)?, theirs))
     }
 
     /// Starts a handshake with `token` (0 without) and makes the Session Request to send. `ids`
