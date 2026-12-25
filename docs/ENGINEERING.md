@@ -55,3 +55,13 @@ On Apple silicon, the local medians on 2026-12-19 were
 |---|---:|---:|---:|
 | FrostWire | 0.232 | 11.20 | 164.81 |
 | Emissary 0.4.0 | 1.480 | 12.06 | 24.90 |
+
+## A router under load
+
+`make load` starts a router in a process of its own, links 990 others to it over real SSU2 and NTCP2
+sockets on loopback, builds 470 tunnels through it, sends 0, 70, 1000 and 5000 cells a second and
+prints the processor time of the router alone. 70 cells a second with that many links is what a
+public router saw in December 2026. `LOAD_SAMPLE=DIR` adds a macOS `sample` profile of each step.
+
+The percentages swing with whatever else the computer does. To compare two builds, run them in turns,
+or count instructions (`proc_pid_rusage` on macOS, `perf stat` on Linux), which repeat within 2%.

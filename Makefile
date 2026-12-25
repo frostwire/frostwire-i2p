@@ -1,6 +1,6 @@
 # Created by Angel Leon (@gubatron)
 # Makefile of frostwire-i2p. `make gates` is what CI runs; every CI step is one of these targets.
-.PHONY: help fmt fmt-check clippy test doc doc-examples msrv deny coverage gates release release-test fuzz-build fuzz-replay fuzz fuzz-cmin fuzz-clean package-check live clean-coverage
+.PHONY: help fmt fmt-check clippy test doc doc-examples msrv deny coverage gates release release-test fuzz-build fuzz-replay fuzz fuzz-cmin fuzz-clean package-check live load clean-coverage
 
 default: help
 CARGO_CMD=/usr/bin/env cargo
@@ -35,6 +35,9 @@ clippy: ## Pedantic lints; any warning fails
 
 test: ## All tests and doc examples; none of them uses the internet
 	$(CARGO_CMD) test --locked
+
+load: ## Processor time of a router with 1000 links and 470 tunnels, a minute (LOAD_SSU2, LOAD_NTCP2, LOAD_TUNNELS, LOAD_SECONDS, LOAD_RATES, LOAD_SAMPLE)
+	CARGO_PROFILE_RELEASE_DEBUG=line-tables-only $(CARGO_CMD) test --release --locked --test test_load -- --ignored --nocapture
 
 doc: ## Build the docs; broken links and missing docs fail
 	RUSTDOCFLAGS="-D warnings" $(CARGO_CMD) doc --no-deps --locked
