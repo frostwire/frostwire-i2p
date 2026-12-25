@@ -23,7 +23,8 @@ use super::header::{
 use super::peer_test::{Context, Do, Outcome, PeerTests};
 use super::relay::{Act, Introducer, Relays};
 use super::session::{Event, Session};
-use crate::crypto::{Key, KeyPair, random};
+use super::sessions::{Confirming, Links as _, Open, Sessions};
+use crate::crypto::{KeyPair, random};
 use crate::data::{Address, Hash, Keys, RouterInfo};
 use crate::i2np::{Body, Entry, Message, Store, seconds};
 
@@ -104,17 +105,14 @@ pub enum Output {
 /// publish public addresses; everywhere else, an address leads where it says.
 pub type Route = std::sync::Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>;
 
-/// An open session as [`Context::sessions`] lists it: ID, router and address.
-type Listed = (u64, Hash, SocketAddr);
-
 /// What the peer test and relay machinery see of the endpoint.
 macro_rules! context {
-    ($self:ident, $now:expr, $sessions:expr) => {
+    ($self:ident, $now:expr) => {
         Context {
             keys: &$self.identity,
             us: $self.us,
             now: $now,
-            sessions: $sessions,
+            sessions: &$self.open,
             infos: &$self.infos,
             address: $self.address,
             reachable: $self.reachable,
@@ -162,28 +160,6 @@ struct Answering {
     wants_tag: bool,
 }
 
-/// A session after its handshake.
-struct Open {
-    /// The router.
-    router: Hash,
-    /// The data phase.
-    session: Session,
-    /// Alice: Session Confirmed, sent again until Bob sends anything.
-    confirming: Option<Confirming>,
-    /// Bob: the key of Session Confirmed headers, to acknowledge one that comes again.
-    confirmed_k2: Option<Key>,
-}
-
-/// Session Confirmed, until Bob answers.
-struct Confirming {
-    /// Its packets.
-    packets: Vec<Vec<u8>>,
-    /// When to send them again, and the wait after that.
-    again: (u64, u64),
-    /// When we give up on the session.
-    deadline: u64,
-}
-
 /// A token we gave to an address.
 struct Issued {
     /// The token.
@@ -211,7 +187,7 @@ pub struct Endpoint {
     /// Handshakes we answer, by our connection ID.
     answering: HashMap<u64, Answering>,
     /// Sessions by our connection ID.
-    open: HashMap<u64, Open>,
+    open: Sessions,
     /// Tokens we gave, by address.
     issued: HashMap<SocketAddr, Issued>,
     /// How many tokens we ever gave, which tells the older from the newer.
@@ -250,7 +226,7 @@ impl Endpoint {
             us,
             dialing: HashMap::new(),
             answering: HashMap::new(),
-            open: HashMap::new(),
+            open: Sessions::default(),
             issued: HashMap::new(),
             issues: 0,
             kept: HashMap::new(),
@@ -275,7 +251,7 @@ impl Endpoint {
             return;
         }
         if known.is_none() && self.infos.len() >= MAX_INFOS {
-            let linked: HashSet<Hash> = self.open.values().map(|open| open.router).collect();
+            let linked: HashSet<Hash> = self.open.routers().collect();
             if let Some(old) = self.infos.keys().find(|router| !linked.contains(router)).copied() {
                 self.infos.remove(&old);
             }
@@ -286,7 +262,7 @@ impl Endpoint {
     /// Sends a router info over a session: as a block if it is small, else as a DatabaseStore
     /// message.
     fn send_info(&mut self, id: u64, data: Vec<u8>, now: u64) {
-        let Some(open) = self.open.get_mut(&id) else { return };
+        let Some(open) = self.open.get_mut(id) else { return };
         let block = Block::RouterInfo { data, flood: false };
         // One that is small only when zipped would not go into a packet: see `Session::fits`.
         if open.session.fits(&block) && blocks::write(std::slice::from_ref(&block)).len() <= MAX_INFO_BLOCK {
@@ -360,8 +336,7 @@ impl Endpoint {
         known: &[RouterInfo],
         now: u64,
     ) -> (u64, Option<RouterInfo>) {
-        let sessions = self.session_list();
-        let context = context!(self, now, &sessions);
+        let context = context!(self, now);
         let Some((id, bob)) = self.relays.introduce(&context, info, known) else {
             let id = handshake::random_id();
             self.out.push_back(Output::Down { id, router: info.hash() });
@@ -496,12 +471,12 @@ impl Endpoint {
 
     /// Returns whether an open session queued the message.
     pub fn send(&mut self, id: u64, message: &Message, now: u64) -> bool {
-        self.open.get_mut(&id).is_some_and(|open| open.session.send(message, now))
+        self.open.get_mut(id).is_some_and(|open| open.session.send(message, now))
     }
 
     /// Queues a block that must arrive, for the peer test and relay machinery.
     pub fn send_control(&mut self, id: u64, block: Block) {
-        if let Some(open) = self.open.get_mut(&id) {
+        if let Some(open) = self.open.get_mut(id) {
             open.session.send_control(block);
         }
     }
@@ -513,9 +488,9 @@ impl Endpoint {
         if self.tests.testing() {
             return false;
         }
-        let sessions = self.session_list();
-        let helpers: Vec<u64> = sessions
-            .iter()
+        let helpers: Vec<u64> = self
+            .open
+            .links()
             // Bob is asked over the family that is tested, and must help in it.
             .filter(|(_, _, at)| at.is_ipv6() == tested.is_ipv6())
             .filter(|(_, router, _)| {
@@ -523,10 +498,10 @@ impl Endpoint {
                     .get(router)
                     .is_some_and(|info| super::peer_test::tests_others(info, tested.is_ipv6()))
             })
-            .map(|(id, ..)| *id)
+            .map(|(id, ..)| id)
             .collect();
         let Some(&bob) = helpers.get(crate::crypto::random_below(helpers.len().max(1))) else { return false };
-        let context = context!(self, now, &sessions);
+        let context = context!(self, now);
         let Some(todo) = self.tests.start(&context, bob, tested) else { return false };
         self.apply(vec![todo], now);
         true
@@ -535,11 +510,6 @@ impl Endpoint {
     /// Whether a peer test of ours runs.
     pub fn testing(&self) -> bool {
         self.tests.testing()
-    }
-
-    /// The open sessions: ID, router and address.
-    fn session_list(&self) -> Vec<Listed> {
-        self.open.iter().map(|(id, open)| (*id, open.router, open.session.peer)).collect()
     }
 
     /// Does what the relays ask.
@@ -566,7 +536,7 @@ impl Endpoint {
                     for block in blocks {
                         if let Block::RouterInfo { data, .. } = block {
                             self.send_info(id, data, now);
-                        } else if let Some(open) = self.open.get_mut(&id) {
+                        } else if let Some(open) = self.open.get_mut(id) {
                             open.session.send_control(block);
                         }
                     }
@@ -581,7 +551,7 @@ impl Endpoint {
     pub fn close(&mut self, id: u64, now: u64) {
         self.dialing.remove(&id);
         self.relays.cancel(id);
-        if let Some(mut open) = self.open.remove(&id)
+        if let Some(mut open) = self.open.remove(id)
             && let Some(packet) = open.session.close(reason::NORMAL, now)
         {
             self.out.push_back(Output::Send(open.session.peer, packet));
@@ -590,7 +560,7 @@ impl Endpoint {
 
     /// Ends every session, telling each router.
     pub fn close_all(&mut self, now: u64) {
-        let ids: Vec<u64> = self.open.keys().copied().collect();
+        let ids: Vec<u64> = self.open.ids().collect();
         for id in ids {
             self.close(id, now);
         }
@@ -605,7 +575,7 @@ impl Endpoint {
         }
         let mut packet = datagram.to_vec();
         let Ok(id) = connection_id(&mut packet, &self.intro) else { return };
-        if self.open.contains_key(&id) {
+        if self.open.contains(id) {
             self.on_session(id, from, &mut packet, now);
         } else if self.answering.contains_key(&id) {
             self.on_answering(id, from, &mut packet, now);
@@ -626,7 +596,7 @@ impl Endpoint {
 
     /// A packet of an open session.
     fn on_session(&mut self, id: u64, from: SocketAddr, packet: &mut [u8], now: u64) {
-        let Some(open) = self.open.get_mut(&id) else { return };
+        let Some(open) = self.open.get_mut(id) else { return };
         match open.session.receive(packet, from, now) {
             Ok(events) => {
                 // Alice: Bob heard Session Confirmed.
@@ -647,23 +617,13 @@ impl Endpoint {
 
     /// What a session's packet brought.
     fn on_events(&mut self, id: u64, router: Hash, events: Vec<Event>, now: u64) {
-        // One packet can hold hundreds of blocks that need the list: it is made once, if at all.
-        let mut sessions = None;
         for event in events {
-            self.on_event(id, router, event, &mut sessions, now);
+            self.on_event(id, router, event, now);
         }
     }
 
-    /// One thing that a session's packet brought. `sessions` is [`Endpoint::session_list`], once
-    /// something has needed it.
-    fn on_event(
-        &mut self,
-        id: u64,
-        router: Hash,
-        event: Event,
-        sessions: &mut Option<Vec<Listed>>,
-        now: u64,
-    ) {
+    /// One thing that a session's packet brought.
+    fn on_event(&mut self, id: u64, router: Hash, event: Event, now: u64) {
         match event {
             Event::Message(message) => {
                 if let Body::Store(Store { entry: Entry::Router(zipped), .. }) = &message.body
@@ -675,7 +635,7 @@ impl Endpoint {
                 self.out.push_back(Output::Message(router, message));
             }
             Event::Closed(_) => {
-                if let Some(mut open) = self.open.remove(&id) {
+                if let Some(mut open) = self.open.remove(id) {
                     for (at, packet) in open.session.poll(now) {
                         self.out.push_back(Output::Send(at, packet));
                     }
@@ -694,8 +654,7 @@ impl Endpoint {
                 }
             }
             Event::Block(Block::PeerTest { number, code, hash, data }) => {
-                let sessions = sessions.get_or_insert_with(|| self.session_list());
-                let context = context!(self, now, sessions);
+                let context = context!(self, now);
                 let todo = self.tests.in_session(&context, id, number, code, hash, data);
                 self.apply(todo, now);
             }
@@ -706,13 +665,12 @@ impl Endpoint {
                 | Block::RelayIntro { .. }
                 | Block::RelayResponse { .. }),
             ) => {
-                let sessions = sessions.get_or_insert_with(|| self.session_list());
-                let context = context!(self, now, sessions);
+                let context = context!(self, now);
                 let acts = self.relays.in_session(&context, id, block);
                 self.act(acts, now);
             }
             Event::Block(Block::NewToken { expires, token }) => {
-                if let Some(at) = self.open.get(&id).map(|open| open.session.peer) {
+                if let Some(at) = self.open.link(id).map(|(_, at)| at) {
                     let expires = expires.min(seconds(now).saturating_add(TOKEN_FOR.1));
                     self.keep_token(at, token, expires);
                 }
@@ -769,8 +727,7 @@ impl Endpoint {
     /// A Peer Test message out of session: 5 or 7 for a test of ours, 6 for one we answer.
     fn on_peer_test(&mut self, from: SocketAddr, packet: &mut [u8], now: u64) {
         let Ok((_, read)) = open_long(packet, &self.intro) else { return };
-        let sessions = self.session_list();
-        let context = context!(self, now, &sessions);
+        let context = context!(self, now);
         let todo = self.tests.out_of_session(&context, from, &read);
         self.apply(todo, now);
     }
@@ -778,8 +735,7 @@ impl Endpoint {
     /// A Hole Punch: Charlie agreed to an introduction of ours, and opened his firewall to us.
     fn on_hole_punch(&mut self, from: SocketAddr, packet: &mut [u8], now: u64) {
         let Ok((_, read)) = open_long(packet, &self.intro) else { return };
-        let sessions = self.session_list();
-        let context = context!(self, now, &sessions);
+        let context = context!(self, now);
         let acts = self.relays.hole_punch(&context, from, &read);
         self.act(acts, now);
     }
@@ -950,24 +906,38 @@ impl Endpoint {
     /// What to send and what happened, as of `now`.
     pub fn poll(&mut self, now: u64) -> Vec<Output> {
         self.retransmit(now);
-        let sessions = self.session_list();
-        let context = context!(self, now, &sessions);
+        let context = context!(self, now);
         let todo = self.tests.poll(&context);
         let acts = self.relays.poll(&context);
         self.apply(todo, now);
         self.act(acts, now);
-        let mut dead = Vec::new();
-        for (id, open) in &mut self.open {
-            for (at, packet) in open.session.poll(now) {
-                self.out.push_back(Output::Send(at, packet));
+        // Only those with something to do: there may be hundreds, and we come here for each datagram.
+        for id in self.open.due(now) {
+            let Some(open) = self.open.get_mut(id) else { continue };
+            let router = open.router;
+            let mut over = false;
+            if let Some(confirming) = &mut open.confirming {
+                over = now >= confirming.deadline;
+                if !over && now >= confirming.again.0 {
+                    for packet in &confirming.packets {
+                        self.out.push_back(Output::Send(open.session.peer, packet.clone()));
+                    }
+                    confirming.again =
+                        (now.saturating_add(confirming.again.1), confirming.again.1.saturating_mul(2));
+                }
             }
-            if open.session.is_dead(now) || open.session.closed {
-                dead.push((*id, open.router));
+            if !over {
+                for (at, packet) in open.session.poll(now) {
+                    self.out.push_back(Output::Send(at, packet));
+                }
+                over = open.session.is_dead(now) || open.session.closed;
             }
-        }
-        for (id, router) in dead {
-            self.open.remove(&id);
-            self.out.push_back(Output::Down { id, router });
+            if over {
+                self.open.remove(id);
+                self.out.push_back(Output::Down { id, router });
+            } else {
+                self.open.settle(id, now);
+            }
         }
         self.out.drain(..).collect()
     }
@@ -995,23 +965,6 @@ impl Endpoint {
                     (now.saturating_add(answering.again.1), answering.again.1.saturating_mul(2));
             }
         }
-        let mut unanswered = Vec::new();
-        for (id, open) in &mut self.open {
-            let Some(confirming) = &mut open.confirming else { continue };
-            if now >= confirming.deadline {
-                unanswered.push((*id, open.router));
-            } else if now >= confirming.again.0 {
-                for packet in &confirming.packets {
-                    self.out.push_back(Output::Send(open.session.peer, packet.clone()));
-                }
-                confirming.again =
-                    (now.saturating_add(confirming.again.1), confirming.again.1.saturating_mul(2));
-            }
-        }
-        for (id, router) in unanswered {
-            self.open.remove(&id);
-            self.out.push_back(Output::Down { id, router });
-        }
     }
 
     /// When [`Endpoint::poll`] has something to do next, in ms.
@@ -1023,11 +976,8 @@ impl Endpoint {
         for answering in self.answering.values() {
             at = at.min(answering.again.0).min(answering.deadline);
         }
-        for open in self.open.values() {
-            at = at.min(open.session.wakeup());
-            if let Some(confirming) = &open.confirming {
-                at = at.min(confirming.again.0).min(confirming.deadline);
-            }
+        if let Some(session) = self.open.wakeup() {
+            at = at.min(session.max(now));
         }
         if let Some(test) = self.tests.wakeup(now) {
             at = at.min(test);

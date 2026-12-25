@@ -954,7 +954,7 @@ fn test_a_router_that_ignores_a_tag_request_is_not_asked_again_in_that_session()
     let infos = std::collections::HashMap::from([(bob.hash, bob.info.clone())]);
     let mut relays = Relays::default();
     relays.want_introducers(true);
-    let asks = |relays: &mut Relays, sessions: &[(u64, Hash, SocketAddr)], now: u64| {
+    let asks = |relays: &mut Relays, sessions: &Vec<(u64, Hash, SocketAddr)>, now: u64| {
         let context = Context {
             keys: &us.identity,
             us: us.hash,
@@ -968,13 +968,13 @@ fn test_a_router_that_ignores_a_tag_request_is_not_asked_again_in_that_session()
         };
         relays.poll(&context).iter().filter(|act| matches!(act, Act::Session(..))).count()
     };
-    let session = [(7, bob.hash, bob.at)];
+    let session = vec![(7, bob.hash, bob.at)];
     assert_eq!(asks(&mut relays, &session, NOW), 1);
     // Bob says nothing, for many minutes.
     let asked: usize = (1..=40).map(|i| asks(&mut relays, &session, NOW + i * 15_000)).sum();
     assert_eq!(asked, 0);
     // A new session with him may ask again.
-    assert_eq!(asks(&mut relays, &[(8, bob.hash, bob.at)], NOW + 11 * 60_000), 1);
+    assert_eq!(asks(&mut relays, &vec![(8, bob.hash, bob.at)], NOW + 11 * 60_000), 1);
 }
 
 #[test]
@@ -1552,6 +1552,28 @@ fn test_polling_the_relays_stays_cheap_with_many_sessions_and_tags() {
         for n in 0..1_000 {
             relays.poll(&context(NOW + n));
         }
+    }
+    assert!(started.elapsed() < std::time::Duration::from_millis(300), "{:?}", started.elapsed());
+}
+
+#[test]
+fn test_idle_sessions_cost_next_to_nothing_while_one_is_busy() {
+    const IDLE: u8 = 200;
+    let mut net = Net::of((1..=IDLE).map(Node::new).collect());
+    for other in 1..usize::from(IDLE) {
+        net.dial_between(0, other);
+        if other % 50 == 0 {
+            net.run(200, |_| true);
+        }
+    }
+    net.run(3_000, |_| true);
+    let (now, hub) = (net.now, &mut net.nodes[0].endpoint);
+    assert_eq!(hub.sessions(), usize::from(IDLE) - 1);
+    // What a driver does for each datagram. Looking at every session took 1.6 s here.
+    let started = std::time::Instant::now();
+    for _ in 0..300_000 {
+        assert!(hub.wakeup(now) > now);
+        assert!(hub.poll(now).is_empty());
     }
     assert!(started.elapsed() < std::time::Duration::from_millis(300), "{:?}", started.elapsed());
 }

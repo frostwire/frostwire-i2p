@@ -24,6 +24,7 @@ use std::net::{IpAddr, SocketAddr};
 use super::blocks::{self, Block};
 use super::handshake::{date_time, seal_long, with_padding};
 use super::header::{Header, PEER_TEST, nonce_ids};
+use super::sessions::Links;
 use crate::crypto::{random, random_below};
 use crate::data::{Hash, Keys, RouterInfo};
 use crate::i2np::seconds;
@@ -166,8 +167,8 @@ pub struct Context<'a> {
     pub us: Hash,
     /// The time, in ms.
     pub now: u64,
-    /// The open sessions: ID, router and address.
-    pub sessions: &'a [(u64, Hash, SocketAddr)],
+    /// The open sessions.
+    pub sessions: &'a dyn Links,
     /// Router infos we know.
     pub infos: &'a HashMap<Hash, RouterInfo>,
     /// Our address as others see it, if we know.
@@ -183,7 +184,7 @@ pub struct Context<'a> {
 impl Context<'_> {
     /// The router and address of a session.
     pub fn session(&self, id: u64) -> Option<(Hash, SocketAddr)> {
-        self.sessions.iter().find(|(ours, ..)| *ours == id).map(|(_, router, at)| (*router, *at))
+        self.sessions.link(id)
     }
 
     /// Whether we can send to an address that a test or an introduction names.
@@ -193,7 +194,7 @@ impl Context<'_> {
 
     /// The session with a router, if any.
     pub fn session_with(&self, router: &Hash) -> Option<u64> {
-        self.sessions.iter().find(|(_, theirs, _)| theirs == router).map(|(id, ..)| *id)
+        self.sessions.links().find(|(_, theirs, _)| theirs == router).map(|(id, ..)| id)
     }
 }
 
@@ -557,10 +558,10 @@ impl PeerTests {
         let ipv6 = parsed.alice.is_ipv6();
         let charlies: Vec<(u64, Hash)> = context
             .sessions
-            .iter()
+            .links()
             .filter(|(id, router, _)| *id != alice && *router != alice_hash)
             .filter(|(_, router, _)| context.infos.get(router).is_some_and(|info| tests_others(info, ipv6)))
-            .map(|(id, router, _)| (*id, *router))
+            .map(|(id, router, _)| (id, router))
             .collect();
         let Some(&(charlie, _)) = charlies.get(random_below(charlies.len().max(1))) else {
             return refuse(code::NO_CHARLIE, data);

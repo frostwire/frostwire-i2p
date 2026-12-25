@@ -730,7 +730,9 @@ impl Session {
 
     /// When [`Session::poll`] has something to do next, in ms.
     pub fn wakeup(&self) -> u64 {
-        let mut at = self.last.0.saturating_add(KEEPALIVE);
+        // To keep the session alive, and to end it once the other side has been silent too long.
+        let silent = self.last.1.saturating_add(SILENT_FOR).saturating_add(1);
+        let mut at = self.last.0.saturating_add(KEEPALIVE).min(silent);
         if let Some(due) = self.ack_due {
             at = at.min(due);
         }
@@ -740,7 +742,10 @@ impl Session {
         if let Some(probe) = &self.probe {
             at = at.min(probe.next.min(probe.deadline));
         }
-        at
+        // What expires makes room, for what we send and in our memory.
+        let expiring = self.outgoing.iter().map(|message| message.expires);
+        let forgotten = self.partial.values().map(|partial| partial.started.saturating_add(PARTIAL_FOR));
+        expiring.chain(forgotten).fold(at, u64::min)
     }
 
     /// Whether the session is dead: silent too long, or too many timeouts.

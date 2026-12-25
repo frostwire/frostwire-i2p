@@ -826,6 +826,29 @@ fn test_a_message_that_takes_too_long_to_arrive_is_forgotten() {
 }
 
 #[test]
+fn test_a_session_says_when_what_it_holds_expires() {
+    let mut link = Link::new();
+    // Nobody answers Alice. Her driver polls her only when she says so.
+    let expires = START + 5_000;
+    assert!(link.alice.send(&Message::new(expires, Body::Data(vec![1; 5_000])), START));
+    let mut now = START;
+    while link.alice.backlog() > 0 {
+        link.alice.poll(now);
+        now = link.alice.wakeup().max(now + 1);
+        assert!(now <= expires || link.alice.backlog() == 0, "still held at {}", now - START);
+    }
+    // Bob gets only the first part of a message, late enough for his keepalive to be due after it.
+    let mut link = Link::new();
+    let came = START + 10_000;
+    assert!(link.alice.send(&Message::new(START + 600_000, Body::Data(vec![1; 5_000])), came));
+    let (_, mut first) = link.alice.poll(came).remove(0);
+    connection_id(&mut first, &link.intros.1).unwrap();
+    link.bob.receive(&mut first, alice_at(), came).unwrap();
+    link.bob.poll(came + 1_000);
+    assert_eq!(link.bob.wakeup(), came + 20_000);
+}
+
+#[test]
 fn test_a_big_message_whose_first_fragments_come_twice_arrives() {
     let mut link = Link::new();
     link.run(500, |_| 1);

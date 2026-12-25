@@ -613,11 +613,11 @@ impl Relays {
     /// goes on with Relay Intros whose router info came, and ends what is over.
     pub fn poll(&mut self, context: &Context<'_>) -> Vec<Act> {
         // Tags and introducers live as long as their session.
-        let open = |id: &u64| context.sessions.iter().any(|(ours, ..)| ours == id);
+        let open = |id: &u64| context.sessions.link(*id).is_some();
         // Tags may wait to go: a request for one whose session ended is refused anyway.
         if context.now.saturating_sub(self.swept) >= SWEEP_EVERY {
             self.swept = context.now;
-            let open: HashSet<u64> = context.sessions.iter().map(|(id, ..)| *id).collect();
+            let open: HashSet<u64> = context.sessions.links().map(|(id, ..)| id).collect();
             self.tags.retain(|_, session| open.contains(session));
             self.silent.retain(|session| open.contains(session));
         }
@@ -684,16 +684,16 @@ impl Relays {
             return todo;
         }
         let mut wanted = MAX_INTRODUCERS.saturating_sub(self.ours.len()).saturating_sub(self.asked.len());
-        for (id, router, _) in context.sessions {
+        for (id, router, _) in context.sessions.links() {
             if wanted == 0 {
                 break;
             }
-            let busy = self.asked.contains_key(id)
-                || self.silent.contains(id)
-                || self.ours.iter().any(|ours| ours.session == *id);
-            if !busy && context.infos.get(router).is_some_and(introduces_others) {
-                self.asked.insert(*id, now);
-                todo.push(Act::Session(*id, vec![Block::RelayTagRequest]));
+            let busy = self.asked.contains_key(&id)
+                || self.silent.contains(&id)
+                || self.ours.iter().any(|ours| ours.session == id);
+            if !busy && context.infos.get(&router).is_some_and(introduces_others) {
+                self.asked.insert(id, now);
+                todo.push(Act::Session(id, vec![Block::RelayTagRequest]));
                 wanted = wanted.saturating_sub(1);
             }
         }
