@@ -1,3 +1,14 @@
+0.1.8 unreleased
+
+  - A router with many links uses far less processor time. It looked at every open SSU2 session for
+    each datagram and timer; now only at those that have something to do. With 990 links and 70
+    cells a second, as a public router sees, it executes 2.4 times fewer instructions.
+
+  - Taking a link costs a fifth of what it did: the addresses of every known router were read again
+    from their text each time a hop was chosen. The more routers known, the bigger the gain.
+
+  - `make load` measures the processor time of a router with 1000 links and transit traffic.
+
 0.1.7 2026-12-21
 
   - What reaches the router is judged by the way it came. Messages out of a destination's own
