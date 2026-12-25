@@ -463,8 +463,7 @@ impl Responder {
         }
         let (ephemeral, key) = self.created.take().ok_or(Error::Invalid("Session Created is missing"))?;
         self.noise.mix_hash(first);
-        let (sealed_static, sealed) =
-            jumbo.as_slice().split_at_checked(32 + TAG_LEN).ok_or(Error::Truncated)?;
+        let (sealed_static, sealed) = jumbo.split_at_checked(32 + TAG_LEN).ok_or(Error::Truncated)?;
         let alice: [u8; 32] = self
             .noise
             .open(&key, 1, sealed_static)?
