@@ -438,7 +438,7 @@ impl NetDb {
                 && (!exploratory || !info.is_floodfill() || random_below(4) == 0)
                 && info.network().is_some()
                 && self.can_be_hop(info, now)
-                && info.restrictions().is_disjoint(restricted) // The dearest check last.
+                && !info.restrictions().iter().any(|it| restricted.contains(it))
         };
         let usable: Vec<&RouterInfo> = match only {
             Some(only) => only.iter().filter_map(|hash| self.routers.get(hash)).filter(usable).collect(),

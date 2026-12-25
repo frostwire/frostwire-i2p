@@ -490,8 +490,37 @@ fn test_a_tunnel_takes_no_two_routers_that_java_i2p_keeps_apart() {
     }
     let skip = HashSet::from([first.hash()]);
     for _ in 0..50 {
-        assert_eq!(netdb.pick_hop(&skip, &first.restrictions(), None, false, NOW_MS), Some(fine.hash()));
+        assert_eq!(
+            netdb.pick_hop(&skip, &first.restrictions().iter().cloned().collect(), None, false, NOW_MS),
+            Some(fine.hash())
+        );
     }
+}
+
+#[test]
+fn test_choosing_a_hop_among_thousands_of_routers_is_quick() {
+    let mut netdb = NetDb::new(Hash([0; 32]));
+    let options = Mapping::of(&[("netId", "2"), ("caps", "PR"), ("router.version", "0.9.71")]);
+    for number in 0..2_000 {
+        // Both transports, as most routers have.
+        let mut addresses = describe(&Keys::router(), number, "PR").addresses().to_vec();
+        let mut udp = addresses[0].clone();
+        udp.style = "SSU2".into();
+        udp.options.0.retain(|(key, _)| key != "i");
+        udp.options.0.push(("i".into(), base64_encode(&[7; 32])));
+        addresses.push(udp);
+        assert!(
+            netdb.add(RouterInfo::create(&Keys::router(), NOW_MS, &addresses, &options).unwrap(), NOW_MS)
+        );
+    }
+    let (skip, restricted) = (HashSet::new(), HashSet::from(["p1".to_owned()]));
+    // A busy router chooses a hop whenever a link opens. Reading the text of every address again
+    // each time took 1.9 s here.
+    let started = std::time::Instant::now();
+    for _ in 0..1_000 {
+        assert!(netdb.pick_hop(&skip, &restricted, None, false, NOW_MS).is_some());
+    }
+    assert!(started.elapsed() < std::time::Duration::from_millis(700), "{:?}", started.elapsed());
 }
 
 #[test]

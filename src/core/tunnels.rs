@@ -300,7 +300,7 @@ impl Core {
             let hop = self.netdb.pick_hop(&skip, &restricted, only, exploratory, self.now)?;
             skip.insert(hop);
             if let Some(info) = self.netdb.get(&hop) {
-                restricted.extend(info.restrictions());
+                restricted.extend(info.restrictions().iter().cloned());
             }
             hops.push(hop);
         }

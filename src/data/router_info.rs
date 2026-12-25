@@ -5,7 +5,7 @@
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::{Hash, Identity, Keys, Mapping};
 use crate::encoding::base64_decode;
@@ -144,6 +144,74 @@ struct Inner {
     addresses: Vec<Address>,
     /// Capabilities, version and so on.
     options: Mapping,
+    /// What its text says, once somebody asked.
+    facts: OnceLock<Facts>,
+}
+
+/// What we ask about every router we know each time we choose a hop: read from the text of the
+/// addresses and options once, not each time.
+#[derive(Debug)]
+struct Facts {
+    /// Which address [`RouterInfo::ntcp2_on`] gives, over IPv4 alone and over both.
+    ntcp2: [Option<usize>; 2],
+    /// Which address [`RouterInfo::ssu2_on`] gives, likewise.
+    ssu2: [Option<usize>; 2],
+    /// Which address [`RouterInfo::introduced`] gives.
+    introduced: Option<usize>,
+    /// See [`RouterInfo::version`].
+    version: (u16, u16, u16),
+    /// See [`RouterInfo::restrictions`].
+    restrictions: Vec<String>,
+}
+
+impl Facts {
+    /// Reads them.
+    fn of(addresses: &[Address], options: &Mapping) -> Self {
+        // The first address that `usable` takes, IPv4 before IPv6.
+        let preferred = |usable: &dyn Fn(&Address) -> bool| {
+            let usable = addresses.iter().enumerate().filter(|(_, address)| usable(address));
+            usable
+                .min_by_key(|(_, address)| address.socket().is_some_and(|at| at.is_ipv6()))
+                .map(|(at, _)| at)
+        };
+        let mut parts = options.get("router.version").unwrap_or_default().splitn(3, '.');
+        let mut next = || parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        Self {
+            ntcp2: [false, true].map(|ipv6| preferred(&|address| address.dialable_ntcp2_on(ipv6))),
+            ssu2: [false, true].map(|ipv6| preferred(&|address| address.dialable_ssu2_on(ipv6))),
+            introduced: addresses
+                .iter()
+                .position(|address| address.is_ssu2() && !address.introducers().is_empty()),
+            version: (next(), next(), next()),
+            restrictions: restrictions(addresses, options),
+        }
+    }
+}
+
+/// See [`RouterInfo::restrictions`].
+fn restrictions(addresses: &[Address], options: &Mapping) -> Vec<String> {
+    let mut out = Vec::new();
+    for address in addresses {
+        match address.options.get("host").and_then(|host| host.parse::<IpAddr>().ok()) {
+            Some(IpAddr::V4(v4)) => {
+                let [a, b, ..] = v4.octets();
+                out.push(format!("4.{a}.{b}"));
+            }
+            Some(IpAddr::V6(v6)) => {
+                let [a, b, c, d, ..] = v6.octets();
+                out.push(format!("6.{a:02x}{b:02x}{c:02x}{d:02x}"));
+            }
+            None => {}
+        }
+        let port = address.options.get("port").and_then(|port| port.parse::<u16>().ok());
+        out.extend(port.filter(|port| *port > 0).map(|port| format!("p{port}")));
+    }
+    out.extend(options.get("family").map(|family| format!("x{family}")));
+    // Most routers publish one host and port for both transports.
+    out.sort_unstable();
+    out.dedup();
+    out.shrink_to_fit();
+    out
 }
 
 impl RouterInfo {
@@ -173,7 +241,14 @@ impl RouterInfo {
             return Err(Error::Invalid("bytes after the router info"));
         }
         identity.verify(data.get(..signed_len).ok_or(Error::Truncated)?, signature)?;
-        Ok(Self(Arc::new(Inner { raw: data.to_vec(), identity, published, addresses, options })))
+        Ok(Self(Arc::new(Inner {
+            raw: data.to_vec(),
+            identity,
+            published,
+            addresses,
+            options,
+            facts: OnceLock::new(),
+        })))
     }
 
     /// Signs a RouterInfo for our own router.
@@ -239,11 +314,14 @@ impl RouterInfo {
         self.has_cap('f')
     }
 
+    /// What its text says.
+    fn facts(&self) -> &Facts {
+        self.0.facts.get_or_init(|| Facts::of(&self.0.addresses, &self.0.options))
+    }
+
     /// The protocol version it claims, as `(major, minor, patch)`.
     pub fn version(&self) -> (u16, u16, u16) {
-        let mut parts = self.0.options.get("router.version").unwrap_or_default().splitn(3, '.');
-        let mut next = || parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
-        (next(), next(), next())
+        self.facts().version
     }
 
     /// The first NTCP2 address we can dial.
@@ -253,16 +331,8 @@ impl RouterInfo {
 
     /// The NTCP2 address we can dial, IPv6 too with `ipv6`; IPv4 if it has both.
     pub fn ntcp2_on(&self, ipv6: bool) -> Option<&Address> {
-        self.preferred(|address| address.dialable_ntcp2_on(ipv6))
-    }
-
-    /// The first address that `usable` takes, IPv4 before IPv6.
-    fn preferred(&self, usable: impl Fn(&Address) -> bool) -> Option<&Address> {
-        self.0
-            .addresses
-            .iter()
-            .filter(|address| usable(address))
-            .min_by_key(|address| address.socket().is_some_and(|at| at.is_ipv6()))
+        let [v4, both] = self.facts().ntcp2;
+        self.0.addresses.get(if ipv6 { both } else { v4 }?)
     }
 
     /// The first SSU2 address we can dial.
@@ -272,7 +342,8 @@ impl RouterInfo {
 
     /// The SSU2 address we can dial, IPv6 too with `ipv6`; IPv4 if it has both.
     pub fn ssu2_on(&self, ipv6: bool) -> Option<&Address> {
-        self.preferred(|address| address.dialable_ssu2_on(ipv6))
+        let [v4, both] = self.facts().ssu2;
+        self.0.addresses.get(if ipv6 { both } else { v4 }?)
     }
 
     /// Whether we can dial this router over either transport, over IPv4.
@@ -287,7 +358,7 @@ impl RouterInfo {
 
     /// An SSU2 address without a host but with introducers, through which to reach the router.
     pub fn introduced(&self) -> Option<&Address> {
-        self.0.addresses.iter().find(|address| address.is_ssu2() && !address.introducers().is_empty())
+        self.0.addresses.get(self.facts().introduced?)
     }
 
     /// Whether we can reach this router: by dialing it, or through an introducer.
@@ -302,7 +373,7 @@ impl RouterInfo {
 
     /// What a tunnel must not share among its hops, as Java I2P's `MaskedIPSet`: the /16 of each
     /// IPv4 address and the /32 of each IPv6 address, each port, since routers on one port are
-    /// likely run by one operator, and the declared family.
+    /// likely run by one operator, and the declared family. Sorted, each once.
     ///
     /// ```
     /// use i2p::data::{Address, Keys, Mapping, RouterInfo};
@@ -314,34 +385,10 @@ impl RouterInfo {
     /// };
     /// let options = Mapping::of(&[("netId", "2"), ("caps", "PR"), ("family", "acme")]);
     /// let info = RouterInfo::create(&Keys::router(), 0, &[address], &options).unwrap();
-    /// let mut restrictions: Vec<String> = info.restrictions().into_iter().collect();
-    /// restrictions.sort();
-    /// assert_eq!(restrictions, ["4.11.22", "p12345", "xacme"]);
+    /// assert_eq!(info.restrictions(), ["4.11.22", "p12345", "xacme"]);
     /// ```
-    pub fn restrictions(&self) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
-        for address in &self.0.addresses {
-            match address.options.get("host").and_then(|host| host.parse::<IpAddr>().ok()) {
-                Some(IpAddr::V4(v4)) => {
-                    let [a, b, ..] = v4.octets();
-                    out.insert(format!("4.{a}.{b}"));
-                }
-                Some(IpAddr::V6(v6)) => {
-                    let [a, b, c, d, ..] = v6.octets();
-                    out.insert(format!("6.{a:02x}{b:02x}{c:02x}{d:02x}"));
-                }
-                None => {}
-            }
-            if let Some(port) =
-                address.options.get("port").and_then(|port| port.parse::<u16>().ok()).filter(|p| *p > 0)
-            {
-                out.insert(format!("p{port}"));
-            }
-        }
-        if let Some(family) = self.options().get("family") {
-            out.insert(format!("x{family}"));
-        }
-        out
+    pub fn restrictions(&self) -> &[String] {
+        &self.facts().restrictions
     }
 
     /// The network of the address we would dial, so that a tunnel never takes two hops from one:
