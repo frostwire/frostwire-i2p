@@ -191,8 +191,9 @@ fn test_names_come_from_the_address_book_or_the_network() {
 fn test_bad_commands_get_the_replies_the_protocol_names() {
     let bridge = Bridge::new("errors");
     for (hello, reply) in [
-        ("HELLO VERSION MIN=3.2 MAX=3.3", "HELLO REPLY RESULT=OK VERSION=3.2"),
-        ("HELLO VERSION MIN=3.3 MAX=3.3", "HELLO REPLY RESULT=NOVERSION"),
+        ("HELLO VERSION MIN=3.2 MAX=3.4", "HELLO REPLY RESULT=OK VERSION=3.3"),
+        ("HELLO VERSION MIN=3.1 MAX=3.2", "HELLO REPLY RESULT=OK VERSION=3.2"),
+        ("HELLO VERSION MIN=3.4 MAX=3.4", "HELLO REPLY RESULT=NOVERSION"),
         ("HELLO VERSION MIN=x", "HELLO REPLY RESULT=NOVERSION"),
         ("HELLO VERSION", "HELLO REPLY RESULT=OK VERSION=3.1"),
         ("HELLO VERSION MIN=3.0 MAX=3.0", "HELLO REPLY RESULT=OK VERSION=3.0"),
@@ -752,4 +753,242 @@ fn test_a_destination_is_refused_while_it_is_in_use_and_free_again_after() {
     drop(first);
     let mut again = bridge.client();
     assert!(again.ask(&create("c")).contains("RESULT=OK"));
+}
+
+/// A SAM 3.3 bridge with UDP, and the address its datagrams go to.
+fn bridge33(name: &str) -> (Bridge, SocketAddr) {
+    let at = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    (Bridge::with_udp(name, Some(at)), at)
+}
+
+/// A PRIMARY session without subsessions, and its destination.
+fn primary(bridge: &Bridge, id: &str, style: &str) -> (Client, String) {
+    let mut control = bridge.raw();
+    assert_eq!(control.ask("HELLO VERSION MIN=3.1 MAX=3.3"), "HELLO REPLY RESULT=OK VERSION=3.3");
+    let reply = control.ask(&format!(
+        "SESSION CREATE STYLE={style} ID={id} DESTINATION=TRANSIENT inbound.quantity=1 outbound.quantity=1"
+    ));
+    assert!(reply.starts_with("SESSION STATUS RESULT=OK DESTINATION="), "{reply}");
+    let me = control.ask("NAMING LOOKUP NAME=ME");
+    (control, me.strip_prefix("NAMING REPLY RESULT=OK NAME=ME VALUE=").unwrap().to_owned())
+}
+
+fn udp_client() -> (std::net::UdpSocket, u16) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
+fn received(socket: &std::net::UdpSocket) -> Vec<u8> {
+    let mut bytes = [0; 2048];
+    let len = socket.recv(&mut bytes).unwrap();
+    bytes[..len].to_vec()
+}
+
+fn added(control: &mut Client, options: &str) {
+    let reply = control.ask(&format!("SESSION ADD {options}"));
+    assert!(reply.starts_with("SESSION STATUS RESULT=OK"), "{options}: {reply}");
+}
+
+/// What a torrent client with a DHT does: streams, signed and raw datagrams, one destination.
+#[test]
+fn test_one_destination_carries_streams_and_datagrams() {
+    let (bridge, sam_udp) = bridge33("primary");
+    let (signed, signed_port) = udp_client();
+    let (raw, raw_port) = udp_client();
+    let (mut server, address) = primary(&bridge, "server", "PRIMARY");
+    added(&mut server, "STYLE=STREAM ID=server-s");
+    added(&mut server, &format!("STYLE=DATAGRAM ID=server-d PORT={signed_port} FROM_PORT=7000"));
+    added(&mut server, &format!("STYLE=RAW ID=server-r PORT={raw_port} LISTEN_PORT=7001 HEADER=true"));
+    // The older name.
+    let (mut caller, from) = primary(&bridge, "caller", "MASTER");
+    added(&mut caller, "STYLE=STREAM ID=caller-s");
+    added(&mut caller, &format!("STYLE=DATAGRAM ID=caller-d PORT={signed_port} FROM_PORT=6000 TO_PORT=7000"));
+    added(&mut caller, &format!("STYLE=RAW ID=caller-r PORT={raw_port} FROM_PORT=6001 TO_PORT=7001"));
+
+    let mut accepting = bridge.client();
+    assert_eq!(accepting.ask("STREAM ACCEPT ID=server-s"), "STREAM STATUS RESULT=OK");
+    let mut calling = bridge.client();
+    let reply = calling.ask(&format!("STREAM CONNECT ID=caller-s DESTINATION={address}"));
+    assert_eq!(reply, "STREAM STATUS RESULT=OK");
+    assert_eq!(accepting.line(), from);
+
+    // Datagrams while the stream is open.
+    signed.send_to(format!("3.3 caller-d {address}\nsigned").as_bytes(), sam_udp).unwrap();
+    assert_eq!(received(&signed), format!("{from} FROM_PORT=6000 TO_PORT=7000\nsigned").into_bytes());
+    raw.send_to(format!("3.3 caller-r {address}\nraw").as_bytes(), sam_udp).unwrap();
+    assert_eq!(received(&raw), b"PROTOCOL=18 FROM_PORT=6001 TO_PORT=7001\nraw");
+
+    calling.0.get_mut().write_all(&vec![5; 100_000]).unwrap();
+    calling.finish();
+    assert!(accepting.rest() == vec![5; 100_000]);
+}
+
+/// Each subsession gets what its listen port and protocol say; port 0 gets the rest.
+#[test]
+fn test_subsessions_are_told_apart_by_protocol_and_port() {
+    let (bridge, sam_udp) = bridge33("routing");
+    let (mut server, address) = primary(&bridge, "server", "PRIMARY");
+    let (one, one_port) = udp_client();
+    let (rest, rest_port) = udp_client();
+    let (any, any_port) = udp_client();
+    added(&mut server, &format!("STYLE=RAW ID=one PORT={one_port} LISTEN_PORT=1"));
+    added(&mut server, &format!("STYLE=RAW ID=rest PORT={rest_port}"));
+    added(&mut server, &format!("STYLE=RAW ID=any PORT={any_port} LISTEN_PROTOCOL=0"));
+    added(&mut server, "STYLE=STREAM ID=web FROM_PORT=80");
+    added(&mut server, "STYLE=STREAM ID=other");
+    let (mut caller, _) = primary(&bridge, "caller", "PRIMARY");
+    added(&mut caller, &format!("STYLE=RAW ID=out PORT={one_port} FROM_PORT=5"));
+    added(&mut caller, "STYLE=STREAM ID=call");
+    for (options, to, body) in
+        [("TO_PORT=1", &one, "a"), ("TO_PORT=2", &rest, "b"), ("PROTOCOL=99 TO_PORT=1", &any, "c")]
+    {
+        one.send_to(format!("3.3 out {address} {options}\n{body}").as_bytes(), sam_udp).unwrap();
+        assert_eq!(received(to), body.as_bytes(), "{options}");
+    }
+    for (port, id) in [(80, "web"), (81, "other")] {
+        let mut accepting = bridge.client();
+        assert_eq!(accepting.ask(&format!("STREAM ACCEPT ID={id}")), "STREAM STATUS RESULT=OK");
+        let mut calling = bridge.client();
+        let command = format!("STREAM CONNECT ID=call DESTINATION={address} TO_PORT={port}");
+        assert_eq!(calling.ask(&command), "STREAM STATUS RESULT=OK");
+        assert!(Destination::from_base64(&accepting.line()).is_ok(), "{port}");
+    }
+}
+
+#[test]
+fn test_a_removed_subsession_ends_and_leaves_the_others() {
+    let (bridge, sam_udp) = bridge33("removed");
+    let (mut server, address) = primary(&bridge, "server", "PRIMARY");
+    let (socket, port) = udp_client();
+    added(&mut server, "STYLE=STREAM ID=gone FROM_PORT=1");
+    added(&mut server, "STYLE=STREAM ID=stays");
+    added(&mut server, &format!("STYLE=RAW ID=packets PORT={port}"));
+    let (_caller, _) = bridge.session("caller");
+    let call = |port: u16, id: &str| {
+        let mut accepting = bridge.client();
+        assert_eq!(accepting.ask(&format!("STREAM ACCEPT ID={id}")), "STREAM STATUS RESULT=OK");
+        let mut calling = bridge.client();
+        let command = format!("STREAM CONNECT ID=caller DESTINATION={address} TO_PORT={port}");
+        assert_eq!(calling.ask(&command), "STREAM STATUS RESULT=OK");
+        accepting.line();
+        (accepting, calling)
+    };
+    let (mut ended, _far) = call(1, "gone");
+    let (mut open, mut writer) = call(2, "stays");
+    assert!(server.ask("SESSION REMOVE ID=gone").starts_with("SESSION STATUS RESULT=OK"));
+    assert_eq!(ended.rest(), b"", "its stream ends");
+    assert!(bridge.client().ask("STREAM ACCEPT ID=gone").contains("RESULT=INVALID_ID"));
+    assert!(server.ask("SESSION REMOVE ID=gone").contains("RESULT=I2P_ERROR"), "only once");
+    writer.0.get_mut().write_all(b"still here").unwrap();
+    writer.finish();
+    assert_eq!(open.rest(), b"still here");
+    // Its place is free again.
+    added(&mut server, "STYLE=STREAM ID=gone FROM_PORT=1");
+    let _again = call(1, "gone");
+
+    // Nothing of a session outlives its control connection.
+    drop(server);
+    for _ in 0..200 {
+        if bridge.client().ask("STREAM ACCEPT ID=stays").contains("RESULT=INVALID_ID") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(bridge.client().ask("STREAM CONNECT ID=gone DESTINATION=x").contains("RESULT=INVALID_ID"));
+    socket.send_to(format!("3.3 packets {address}\nx").as_bytes(), sam_udp).unwrap();
+    let (mut next, _) = primary(&bridge, "server", "PRIMARY");
+    added(&mut next, "STYLE=STREAM ID=stays");
+    added(&mut next, &format!("STYLE=RAW ID=packets PORT={port}"));
+}
+
+#[test]
+fn test_subsession_commands_that_are_refused() {
+    let (bridge, _) = bridge33("refused");
+    let mut old = bridge.client();
+    let create = "SESSION CREATE STYLE=PRIMARY ID=old DESTINATION=TRANSIENT";
+    assert!(old.ask(create).contains("RESULT=I2P_ERROR"), "needs 3.3");
+    assert!(old.ask("SESSION ADD STYLE=STREAM ID=x").contains("RESULT=I2P_ERROR"));
+    let (mut plain, _) = bridge.session("plain");
+    assert!(plain.ask("SESSION ADD STYLE=STREAM ID=x").contains("RESULT=I2P_ERROR"), "not a primary");
+    assert!(plain.ask("SESSION REMOVE ID=plain").contains("RESULT=I2P_ERROR"));
+
+    let mut ports = bridge.raw();
+    ports.ask("HELLO VERSION MAX=3.3");
+    assert!(ports.ask(&format!("{create} FROM_PORT=1")).contains("RESULT=I2P_ERROR"));
+    let (mut control, address) = primary(&bridge, "main", "PRIMARY");
+    let connect = format!("STREAM CONNECT ID=main DESTINATION={address}");
+    assert!(bridge.client().ask(&connect).contains("RESULT=INVALID_ID"), "only subsessions carry data");
+    added(&mut control, "STYLE=STREAM ID=s");
+    added(&mut control, "STYLE=RAW ID=r PORT=9 LISTEN_PORT=5");
+    for (options, result) in [
+        ("STYLE=STREAM", "I2P_ERROR"),
+        ("STYLE=STREAM ID=s", "DUPLICATED_ID"),
+        ("STYLE=STREAM ID=plain", "DUPLICATED_ID"),
+        ("STYLE=STREAM ID=main", "DUPLICATED_ID"),
+        ("STYLE=STREAM ID=t", "I2P_ERROR"),
+        ("STYLE=STREAM ID=t FROM_PORT=1 LISTEN_PORT=2", "I2P_ERROR"),
+        ("STYLE=STREAM ID=t FROM_PORT=1 DESTINATION=TRANSIENT", "I2P_ERROR"),
+        ("STYLE=PRIMARY ID=t", "I2P_ERROR"),
+        ("STYLE=DATAGRAM2 ID=t PORT=9", "I2P_ERROR"),
+        ("STYLE=DATAGRAM ID=t", "I2P_ERROR"),
+        ("STYLE=DATAGRAM ID=t PORT=9 HOST=10.0.0.1", "I2P_ERROR"),
+        ("STYLE=RAW ID=t PORT=9 LISTEN_PORT=5", "I2P_ERROR"),
+        ("STYLE=RAW ID=t PORT=9 LISTEN_PORT=65536", "I2P_ERROR"),
+        ("STYLE=RAW ID=t PORT=9 LISTEN_PROTOCOL=6", "I2P_ERROR"),
+        ("STYLE=RAW ID=t PORT=9 LISTEN_PROTOCOL=17", "I2P_ERROR"),
+        ("STYLE=RAW ID=t PORT=9 PROTOCOL=19", "I2P_ERROR"),
+        ("STYLE=RAW ID=t PORT=9 PROTOCOL=20", "I2P_ERROR"),
+    ] {
+        let reply = control.ask(&format!("SESSION ADD {options}"));
+        assert!(reply.contains(&format!("RESULT={result}")), "{options}: {reply}");
+    }
+    assert!(control.ask("SESSION REMOVE ID=main").contains("RESULT=I2P_ERROR"));
+    assert!(control.ask("SESSION REMOVE ID=plain").contains("RESULT=I2P_ERROR"), "somebody else's");
+    // None of it ended the session, and none of it left anything behind.
+    added(&mut control, "STYLE=STREAM ID=t FROM_PORT=1");
+    // Streams belong on connections of their own: here they would end the session.
+    for command in
+        ["ACCEPT ID=t".into(), "FORWARD ID=t PORT=9".into(), format!("CONNECT ID=t DESTINATION={address}")]
+    {
+        let reply = control.ask(&format!("STREAM {command}"));
+        assert!(reply.starts_with("STREAM STATUS RESULT=I2P_ERROR"), "{command}: {reply}");
+    }
+    assert!(control.ask("SESSION REMOVE ID=t").contains("RESULT=OK"));
+}
+
+/// Protocol 0 means any only to the subsessions of 3.3.
+#[test]
+fn test_a_plain_raw_session_hears_only_its_own_protocol() {
+    let bridge = Bridge::new("protocol0");
+    let mut session = bridge.raw();
+    session.ask("HELLO VERSION MAX=3.2");
+    let create = "SESSION CREATE STYLE=RAW ID=r DESTINATION=TRANSIENT PROTOCOL=0";
+    assert!(session.ask(create).contains("RESULT=OK"));
+    let me = session.ask("NAMING LOOKUP NAME=ME");
+    let me = me.split_once("VALUE=").unwrap().1;
+    let mut sender = bridge.raw();
+    sender.ask("HELLO VERSION MAX=3.2");
+    assert!(sender.ask("SESSION CREATE STYLE=RAW ID=s DESTINATION=TRANSIENT").contains("RESULT=OK"));
+    for (protocol, body) in [(99, "x"), (0, "y")] {
+        let packet = format!("RAW SEND DESTINATION={me} PROTOCOL={protocol} SIZE=1\n{body}");
+        sender.0.get_mut().write_all(packet.as_bytes()).unwrap();
+    }
+    assert!(session.line().contains("PROTOCOL=0 "), "only the second");
+}
+
+/// Regression: a session may not grow without bounds.
+#[test]
+fn test_subsessions_are_limited() {
+    let (bridge, _) = bridge33("many");
+    let (mut control, _) = primary(&bridge, "main", "PRIMARY");
+    let ok = (1..=100)
+        .filter(|port| {
+            control.ask(&format!("SESSION ADD STYLE=STREAM ID=s{port} FROM_PORT={port}")).contains("=OK")
+        })
+        .count();
+    assert_eq!(ok, 32);
+    assert!(control.ask("SESSION REMOVE ID=s1").contains("=OK"));
+    added(&mut control, "STYLE=STREAM ID=more FROM_PORT=200");
 }

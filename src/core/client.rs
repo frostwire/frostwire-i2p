@@ -21,7 +21,7 @@ use crate::handle::IN_USE;
 use crate::i2np::{Body, Entry, Message, Store, seconds};
 use crate::streaming::packet::{CLOSE, ECHO, Packet, RESET, SYN, TransientKey};
 use crate::streaming::stream::Stream;
-use crate::streaming::{PROTOCOL, unwrap, wrap};
+use crate::streaming::{PROTOCOL, header, unwrap, wrap};
 use crate::tunnel::gateway::Delivery;
 
 /// How many bytes a writer may have on their way.
@@ -58,6 +58,12 @@ const READY_ANYWAY: u64 = 30_000;
 const READY_TIMEOUT: u64 = 300_000;
 /// How long before a remote lease ends we stop using it, in seconds.
 const LEASE_MARGIN: u32 = 15;
+/// The most listeners of one destination.
+const MAX_LISTENERS: usize = 32;
+/// The most datagrams of one destination that wait for lease sets.
+const MAX_WAITING_DATAGRAMS: usize = 64;
+/// The most peers of one destination that only datagrams go to.
+const MAX_DATAGRAM_PEERS: usize = 256;
 
 /// What a local destination wants.
 #[derive(Debug, Clone, Copy)]
@@ -92,9 +98,48 @@ pub struct StreamHandle {
 /// Where a destination's incoming streams go.
 pub type Inbound = mpsc::Sender<StreamHandle>;
 
+/// Who gets what arrives for one protocol and port of a destination.
+#[derive(Debug, Clone)]
+pub enum Sink {
+    /// New streams.
+    Streams(Inbound),
+    /// Whole data messages of one protocol, or with 0 of any but streaming.
+    Packets(u8, mpsc::Sender<Vec<u8>>),
+}
+
+impl Sink {
+    /// Whether nobody listens any more.
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Streams(sender) => sender.is_closed(),
+            Self::Packets(_, sender) => sender.is_closed(),
+        }
+    }
+
+    /// The protocol it gets; 0 for any.
+    const fn protocol(&self) -> u8 {
+        match self {
+            Self::Streams(_) => PROTOCOL,
+            Self::Packets(protocol, _) => *protocol,
+        }
+    }
+}
+
+/// One of the listeners that share a destination.
+struct Listener {
+    /// Its number, never used again for the same destination.
+    id: u32,
+    /// Its port; 0 for what no other listener takes.
+    port: u16,
+    /// Who listens.
+    sink: Sink,
+}
+
 /// A stream and its channels.
 struct Connection {
     ports: (u16, u16),
+    /// The listener it belongs to, and ends with.
+    listener: u32,
     /// The protocol state.
     stream: Stream,
     /// The peer's hash.
@@ -117,7 +162,7 @@ struct Connection {
 
 impl Connection {
     /// Wraps a stream of a client and makes the handle for its user.
-    fn new(stream: Stream, client: ClientId, ports: (u16, u16)) -> (Self, StreamHandle) {
+    fn new(stream: Stream, client: ClientId, listener: u32, ports: (u16, u16)) -> (Self, StreamHandle) {
         let (sender, incoming) = mpsc::unbounded_channel();
         let buffered = Arc::new(AtomicUsize::new(0));
         let permits = Arc::new(Semaphore::new(SEND_BUFFER));
@@ -137,6 +182,7 @@ impl Connection {
         (
             Self {
                 ports,
+                listener,
                 stream,
                 peer,
                 key: None,
@@ -231,8 +277,11 @@ pub(super) struct Client {
     streams: HashMap<u32, Connection>,
     /// Other destinations.
     peers: HashMap<Hash, Peer>,
-    /// Where incoming streams go.
-    inbound: Inbound,
+    /// Who gets what arrives. The first is number 0, whoever opened the destination.
+    listeners: Vec<Listener>,
+    /// The number of the next listener.
+    next_listener: u32,
+    /// Gets everything instead, streaming packets too.
     payloads: Option<mpsc::Sender<Vec<u8>>>,
     external: Option<(Hash, mpsc::Sender<Vec<Lease>>)>,
     /// Its current lease set.
@@ -306,6 +355,40 @@ impl Client {
         }
     }
 
+    /// Whether datagrams come and go here.
+    fn has_datagrams(&self) -> bool {
+        self.payloads.is_some()
+            || self.listeners.iter().any(|listener| matches!(listener.sink, Sink::Packets(..)))
+    }
+
+    /// Who gets new streams to a port, and the listener's number: whoever listens there, or else on 0.
+    fn stream_listener(&self, port: u16) -> Option<(u32, &Inbound)> {
+        let find = |port| {
+            self.listeners.iter().find_map(|listener| match &listener.sink {
+                Sink::Streams(sender) if listener.port == port && !sender.is_closed() => {
+                    Some((listener.id, sender))
+                }
+                _ => None,
+            })
+        };
+        find(port).or_else(|| find(0))
+    }
+
+    /// Who gets a datagram: the listener for its protocol and port, or for its protocol, or for its
+    /// port, or for everything.
+    fn packet_listener(&self, protocol: u8, port: u16) -> Option<&mpsc::Sender<Vec<u8>>> {
+        [(protocol, port), (protocol, 0), (0, port), (0, 0)].into_iter().find_map(|wanted| {
+            self.listeners.iter().find_map(|listener| match &listener.sink {
+                Sink::Packets(protocol, sender)
+                    if (*protocol, listener.port) == wanted && !sender.is_closed() =>
+                {
+                    Some(sender)
+                }
+                _ => None,
+            })
+        })
+    }
+
     /// How many streams are open.
     pub(super) fn streams(&self) -> usize {
         self.streams.len()
@@ -371,7 +454,8 @@ impl Core {
             sessions: Sessions::new(KeyPair::generate()),
             streams: HashMap::new(),
             peers: HashMap::new(),
-            inbound,
+            listeners: vec![Listener { id: 0, port: 0, sink: Sink::Streams(inbound) }],
+            next_listener: 1,
             payloads: None,
             external: None,
             lease_set: None,
@@ -394,20 +478,7 @@ impl Core {
     /// Closes a local destination and all its streams.
     pub fn close_client(&mut self, id: ClientId) {
         self.with_client(id, |core, client| {
-            let resets: Vec<_> = client
-                .streams
-                .values()
-                .filter(|connection| connection.stream.is_open())
-                .map(|connection| (connection.peer, connection.ports, connection.stream.reset()))
-                .collect();
-            for (peer, (from, to), reset) in resets {
-                if let Ok(data) = wrap(&reset, from, to) {
-                    core.send_packets(client, peer, vec![data]);
-                }
-            }
-            for (_, connection) in client.streams.drain() {
-                connection.end(&Error::Stopped);
-            }
+            core.reset_streams(client, None);
             if let Some(ready) = client.ready.take() {
                 drop(ready.send(Err(Error::Stopped)));
             }
@@ -415,6 +486,52 @@ impl Core {
         self.clients.remove(&id);
         self.drop_tunnels(id);
         self.forget_owner(id);
+    }
+
+    /// Ends the streams of one listener, or all, and tells their peers.
+    fn reset_streams(&mut self, client: &mut Client, listener: Option<u32>) {
+        let ending = |connection: &Connection| listener.is_none_or(|id| connection.listener == id);
+        let resets: Vec<_> = client
+            .streams
+            .values()
+            .filter(|connection| ending(connection) && connection.stream.is_open())
+            .map(|connection| (connection.peer, connection.ports, connection.stream.reset()))
+            .collect();
+        for (peer, (from, to), reset) in resets {
+            if let Ok(data) = wrap(&reset, from, to) {
+                self.send_packets(client, peer, vec![data]);
+            }
+        }
+        for (_, connection) in client.streams.extract_if(|_, connection| ending(connection)) {
+            connection.end(&Error::Stopped);
+        }
+    }
+
+    /// Adds a listener to a destination and returns its number. Each has a protocol and port of its
+    /// own.
+    pub fn add_listener(&mut self, id: ClientId, port: u16, sink: Sink) -> Result<u32> {
+        let client = self.clients.get_mut(&id).ok_or(Error::Stopped)?;
+        client.listeners.retain(|listener| !listener.sink.is_closed());
+        if client.listeners.len() >= MAX_LISTENERS {
+            return Err(Error::Invalid("too many listeners"));
+        }
+        let same = |other: &Listener| (other.sink.protocol(), other.port) == (sink.protocol(), port);
+        if client.listeners.iter().any(same) {
+            return Err(Error::Invalid("protocol and port in use"));
+        }
+        let number = client.next_listener;
+        client.next_listener = number.checked_add(1).ok_or(Error::Invalid("too many listeners"))?;
+        client.listeners.push(Listener { id: number, port, sink });
+        Ok(number)
+    }
+
+    /// Removes a listener and ends its streams.
+    pub fn remove_listener(&mut self, id: ClientId, listener: u32, now: u64) {
+        self.now = now;
+        self.with_client(id, |core, client| {
+            client.listeners.retain(|other| other.id != listener);
+            core.reset_streams(client, Some(listener));
+        });
     }
 
     /// Enable client-signed LeaseSet2 sessions before the first tunnel is built.
@@ -465,24 +582,30 @@ impl Core {
     pub fn send_payload(&mut self, id: ClientId, to: Hash, data: Vec<u8>, now: u64) -> Result<()> {
         self.now = now;
         self.with_client(id, |core, c| {
-            if c.payloads.is_none()
+            // Streams that share the destination have limits of their own.
+            let datagram = |frame: &&Vec<u8>| c.payloads.is_some() || frame.get(9) != Some(&PROTOCOL);
+            let waiting =
+                || c.peers.values().map(|p| p.waiting.iter().filter(datagram).count()).sum::<usize>();
+            if !c.has_datagrams()
                 || c.lease_set.is_none()
                 || data.len() > 32768
-                || c.peers.values().map(|p| p.waiting.len()).sum::<usize>() >= 64
+                || waiting() >= MAX_WAITING_DATAGRAMS
             {
                 return Err(Error::Invalid("payload queue limit"));
             }
             // Long-lived datagram sessions must not get stuck on their first 256 peers.
-            // Never evict a peer that still has a packet waiting for a lookup.
-            if c.peers.len() >= 256 && !c.peers.contains_key(&to) {
-                let idle = c
-                    .peers
-                    .iter()
-                    .filter(|(_, p)| p.waiting.is_empty())
-                    .min_by_key(|(_, p)| p.used)
-                    .map(|(id, _)| *id)
-                    .ok_or(Error::Invalid("no idle datagram peer"))?;
-                c.peers.remove(&idle);
+            // Never evict a peer that still has a packet waiting for a lookup, or a stream.
+            if c.peers.len() >= MAX_DATAGRAM_PEERS && !c.peers.contains_key(&to) {
+                let streaming: HashSet<Hash> = c.streams.values().map(|stream| stream.peer).collect();
+                let others = || c.peers.iter().filter(|(peer, _)| !streaming.contains(*peer));
+                if others().count() >= MAX_DATAGRAM_PEERS {
+                    let idle = others()
+                        .filter(|(_, p)| p.waiting.is_empty())
+                        .min_by_key(|(_, p)| p.used)
+                        .map(|(id, _)| *id)
+                        .ok_or(Error::Invalid("no idle datagram peer"))?;
+                    c.peers.remove(&idle);
+                }
             }
             core.send_packets(c, to, vec![data]);
             Ok(())
@@ -498,13 +621,14 @@ impl Core {
         reply: oneshot::Sender<Result<StreamHandle>>,
         now: u64,
     ) {
-        self.connect_ports(id, to, (0, 0), reply, now);
+        self.connect_ports(id, 0, to, (0, 0), reply, now);
     }
 
-    /// Open a stream with local and remote I2CP ports.
+    /// Open a stream of a listener with local and remote I2CP ports.
     pub fn connect_ports(
         &mut self,
         id: ClientId,
+        listener: u32,
         to: Destination,
         ports: (u16, u16),
         reply: oneshot::Sender<Result<StreamHandle>>,
@@ -515,12 +639,16 @@ impl Core {
             drop(reply.send(Err(Error::Stopped)));
             return;
         };
+        if !client.listeners.iter().any(|other| other.id == listener) {
+            drop(reply.send(Err(Error::Stopped))); // Removed meanwhile.
+            return;
+        }
         if client.streams.len() >= MAX_STREAMS {
             drop(reply.send(Err(Error::Network("too many streams".into()))));
             return;
         }
         let (mut connection, handle) =
-            Connection::new(Stream::connect(client.keys.clone(), to, now), id, ports);
+            Connection::new(Stream::connect(client.keys.clone(), to, now), id, listener, ports);
         let number = connection.stream.id;
         connection.opening = Some((reply, handle));
         client.streams.insert(number, connection);
@@ -769,8 +897,7 @@ impl Core {
         let mut sealed = Vec::with_capacity(packets.len());
         let mut packets = packets.into_iter().peekable();
         while packets.peek().is_some() && !client.sessions.must_wait(&key, now) {
-            let bundle =
-                if client.payloads.is_some() || client.sessions.established(&key) { 1 } else { BUNDLE };
+            let bundle = if client.has_datagrams() || client.sessions.established(&key) { 1 } else { BUNDLE };
             let mut cloves: Vec<Clove> = client.lease_set_clove(&to, &key, now).into_iter().collect();
             for packet in packets.by_ref().take(bundle) {
                 let data = packet;
@@ -897,7 +1024,17 @@ impl Core {
             }
             return;
         }
-        let Ok((PROTOCOL, from, to, raw)) = unwrap(data) else { return };
+        let Some((protocol, _, port)) = header(data) else { return };
+        if protocol != PROTOCOL {
+            if let Some(listener) = client.packet_listener(protocol, port)
+                && data.len() <= 32768
+            {
+                // Like UDP: a slow reader misses some.
+                let _ = listener.try_send(data.to_vec());
+            }
+            return;
+        }
+        let Ok((_, from, to, raw)) = unwrap(data) else { return };
         let Ok(packet) = Packet::decode(&raw, seconds(self.now)) else { return };
         if packet.has(ECHO) {
             return; // Nobody needs our pings answered.
@@ -971,10 +1108,11 @@ impl Core {
         if client.streams.len() >= MAX_STREAMS {
             return None;
         }
+        let (listener, inbound) = client.stream_listener(ports.0)?;
         let stream = Stream::accept(client.keys.clone(), sender.clone(), self.now);
         let number = stream.id;
-        let (connection, handle) = Connection::new(stream, client.id, ports);
-        client.inbound.try_send(handle).ok()?;
+        let (connection, handle) = Connection::new(stream, client.id, listener, ports);
+        inbound.try_send(handle).ok()?;
         client.streams.insert(number, connection);
         Some(number)
     }

@@ -3,14 +3,15 @@
 
 //! The SAM v3 bridge: how programs in other languages use the router.
 //!
-//! See <https://i2p.net/en/docs/api/samv3/>. Streams, Datagram1 and RAW with port headers through 3.2.
+//! See <https://i2p.net/en/docs/api/samv3/>. Streams, Datagram1 and RAW, also
+//! together on one destination, through 3.3.
 
 pub mod datagram;
 pub mod i2cp;
 mod line;
 pub mod proxy;
 use datagram::Mode;
-type Session = (Arc<Endpoint>, Option<Mode>);
+type Session = (Arc<Endpoint>, Kind);
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -42,10 +43,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 const IN_USE_PATIENCE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_millis(50));
 /// Our only signature type: Ed25519.
 const ED25519: &str = "7";
+/// Options that a session without subsessions has, but not a primary one.
+const OF_SUBSESSIONS: [&str; 8] =
+    ["PORT", "HOST", "FROM_PORT", "TO_PORT", "PROTOCOL", "LISTEN_PORT", "LISTEN_PROTOCOL", "HEADER"];
+/// What we say to an ID that another session has.
+const DUPLICATED: &str = "this ID is in use";
 /// Tunnels of a session that does not ask for a number.
 const DEFAULT_QUANTITY: usize = 2;
 /// Hops of a session that does not ask for a number.
 const DEFAULT_LENGTH: usize = 3;
+
+/// What a session is for.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// Streams.
+    Streams,
+    /// Datagrams.
+    Packets(Mode),
+    /// Only to hold subsessions.
+    Primary,
+}
 
 /// What all clients share.
 struct Bridge {
@@ -115,6 +132,11 @@ struct Client {
     from: Option<IpAddr>,
     /// The session this connection keeps open.
     session: Option<String>,
+    /// The subsessions of that.
+    parts: Vec<String>,
+    /// The version agreed on.
+    version: &'static str,
+    /// Whether that has ports, since 3.2.
     extended: bool,
     partial: Vec<u8>,
     incoming: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
@@ -122,10 +144,8 @@ struct Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Some(id) = self.session.take() {
-            let session = self.bridge.sessions.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-            // Whoever waits for a stream of it must not keep the destination in use.
-            session.inspect(|(endpoint, _)| endpoint.close());
+        for id in self.parts.drain(..).chain(self.session.take()) {
+            self.bridge.close(&id);
         }
     }
 }
@@ -142,6 +162,8 @@ impl Client {
             writer,
             from,
             session: None,
+            parts: Vec::new(),
+            version: "",
             extended: false,
             partial: vec![],
             incoming: None,
@@ -188,7 +210,8 @@ impl Client {
         let Some(version) = version(hello.get("MIN"), hello.get("MAX")) else {
             return self.reply("HELLO REPLY RESULT=NOVERSION").await;
         };
-        self.extended = version == "3.2";
+        self.version = version;
+        self.extended = matches!(version, "3.2" | "3.3");
         self.reply(&format!("HELLO REPLY RESULT=OK VERSION={version}")).await?;
         loop {
             let line = if let Some(mut rx) = self.incoming.take() {
@@ -200,7 +223,7 @@ impl Client {
                 match event {
                     Ok(line) => line,
                     Err(frame) => {
-                        let (_, Some(mode)) = self.own()? else { return Err(Error::Stopped) };
+                        let (_, Kind::Packets(mode)) = self.own()? else { return Err(Error::Stopped) };
                         if let Ok((target, packet)) = mode.receive(&frame) {
                             if let Some(at) = target {
                                 if let Some(socket) = &self.bridge.udp {
@@ -221,7 +244,9 @@ impl Client {
             let Some(line) = line else { return Ok(()) };
             match (line.verb.as_str(), line.action.as_str()) {
                 ("RAW" | "DATAGRAM", "SEND") => {
-                    let (ep, Some(mode)) = self.own()? else { return Err(Error::Invalid("session style")) };
+                    let (ep, Kind::Packets(mode)) = self.own()? else {
+                        return Err(Error::Invalid("session style"));
+                    };
                     if mode.raw != (line.verb == "RAW") {
                         return Err(Error::Invalid("session style"));
                     }
@@ -241,7 +266,22 @@ impl Client {
                 }
                 ("DEST", "GENERATE") => self.generate(&line).await?,
                 ("SESSION", "CREATE") => self.create_session(&line).await?,
+                ("SESSION", action @ ("ADD" | "REMOVE")) => {
+                    let done = if action == "ADD" { self.add(&line).await } else { self.remove(&line) };
+                    let reply = match done {
+                        Ok(id) => format!("RESULT=OK ID=\"{id}\" MESSAGE=\"{action} {id}\""),
+                        Err(Error::Invalid(DUPLICATED)) => {
+                            format!("RESULT=DUPLICATED_ID MESSAGE=\"{DUPLICATED}\"")
+                        }
+                        Err(error) => format!("RESULT=I2P_ERROR MESSAGE=\"{error}\""),
+                    };
+                    self.reply(&format!("SESSION STATUS {reply}")).await?;
+                }
                 ("NAMING", "LOOKUP") => self.lookup(&line).await?,
+                ("STREAM", _) if matches!(self.own(), Ok((_, Kind::Primary))) => {
+                    let why = "streams need a connection of their own";
+                    self.reply(&format!("STREAM STATUS RESULT=I2P_ERROR MESSAGE=\"{why}\"")).await?;
+                }
                 ("STREAM", "CONNECT") => return self.connect(&line).await,
                 ("STREAM", "ACCEPT") => return self.accept(&line).await,
                 ("STREAM", "FORWARD") => return self.forward(&line).await,
@@ -281,7 +321,13 @@ impl Client {
         }
         let style = line.get("STYLE").unwrap_or_default().to_ascii_uppercase();
         let mode = match style.as_str() {
-            "STREAM" => None,
+            "STREAM" => Kind::Streams,
+            "PRIMARY" | "MASTER" if self.version == "3.3" => {
+                if OF_SUBSESSIONS.iter().any(|option| line.get(option).is_some()) {
+                    return self.reply(&refuse("I2P_ERROR", "ports are for SESSION ADD")).await;
+                }
+                Kind::Primary
+            }
             "RAW" | "DATAGRAM" => {
                 if line.get("PORT").is_some() && self.bridge.udp.is_none() {
                     return self.reply(&refuse("I2P_ERROR", "enable SAM UDP first")).await;
@@ -289,12 +335,12 @@ impl Client {
                 let Ok(mode) = Mode::new(line, style == "RAW", self.extended, self.from) else {
                     return self.reply(&refuse("I2P_ERROR", "bad datagram options")).await;
                 };
-                Some(mode)
+                Kind::Packets(mode)
             }
             _ => return self.reply(&refuse("I2P_ERROR", "unsupported STYLE")).await,
         };
         if self.bridge.session(&id).is_some() {
-            return self.reply(&refuse("DUPLICATED_ID", "this ID is in use")).await;
+            return self.reply(&refuse("DUPLICATED_ID", DUPLICATED)).await;
         }
         let keys = match line.get("DESTINATION") {
             Some("TRANSIENT") if is_ed25519(line.get("SIGNATURE_TYPE")) => Ok(Keys::destination()),
@@ -318,25 +364,17 @@ impl Client {
         let private = keys.to_base64();
         // A client that hangs up meanwhile gets its tunnels torn down.
         let opened = tokio::select! {
-            opened = self.bridge.open(&keys, settings) => opened,
+            opened = self.bridge.open(&keys, settings, matches!(mode, Kind::Primary)) => opened,
             _ = self.reader.fill_buf() => return Err(Error::Stopped),
         };
         match opened {
             Ok(mut endpoint) => {
                 endpoint.ports = ports;
-                if mode.is_some() {
+                if matches!(mode, Kind::Packets(_)) {
                     self.incoming = Some(endpoint.subscribe().await?);
                 }
-                let added = {
-                    let mut sessions = self.bridge.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-                    let free = !sessions.contains_key(&id);
-                    if free {
-                        sessions.insert(id.clone(), (Arc::new(endpoint), mode));
-                    }
-                    free
-                };
-                if !added {
-                    return self.reply(&refuse("DUPLICATED_ID", "this ID is in use")).await;
+                if !self.bridge.insert(&id, (Arc::new(endpoint), mode)) {
+                    return self.reply(&refuse("DUPLICATED_ID", DUPLICATED)).await;
                 }
                 self.session = Some(id);
                 self.reply(&format!("SESSION STATUS RESULT=OK DESTINATION={private}")).await
@@ -344,6 +382,55 @@ impl Client {
             Err(Error::Invalid(IN_USE)) => self.reply(&refuse("DUPLICATED_DEST", IN_USE)).await,
             Err(error) => self.reply(&refuse("I2P_ERROR", &error.to_string())).await,
         }
+    }
+
+    /// `SESSION ADD`: another session on the destination of ours, which must be a primary one.
+    async fn add(&mut self, line: &Line) -> Result<String> {
+        let Ok((primary, Kind::Primary)) = self.own() else {
+            return Err(Error::Invalid("not a PRIMARY session"));
+        };
+        let id = line.get("ID").filter(|id| !id.is_empty()).ok_or(Error::Invalid("an ID is needed"))?;
+        if line.get("DESTINATION").is_some() {
+            return Err(Error::Invalid("a subsession has the DESTINATION of its session"));
+        }
+        if self.bridge.session(id).is_some() {
+            return Err(Error::Invalid(DUPLICATED));
+        }
+        let ports = datagram::ports(line, (0, 0))?;
+        let style = line.get("STYLE").unwrap_or_default().to_ascii_uppercase();
+        let (mut endpoint, kind) = match style.as_str() {
+            "STREAM" => {
+                let port = datagram::listen_port(line)?;
+                if port != 0 && port != ports.0 {
+                    return Err(Error::Invalid("LISTEN_PORT of streams is FROM_PORT or 0"));
+                }
+                (primary.streams(port).await?, Kind::Streams)
+            }
+            "RAW" | "DATAGRAM" => {
+                let mut mode = Mode::new(line, style == "RAW", self.extended, self.from)?;
+                let (protocol, port) = mode.listen(line)?;
+                let socket = self.bridge.udp.clone().ok_or(Error::Invalid("enable SAM UDP first"))?;
+                let (endpoint, packets) = primary.packets(protocol, port).await?;
+                tokio::spawn(datagram::forward(mode, packets, socket));
+                (endpoint, Kind::Packets(mode))
+            }
+            _ => return Err(Error::Invalid("unsupported STYLE")),
+        };
+        endpoint.ports = ports;
+        if !self.bridge.insert(id, (Arc::new(endpoint), kind)) {
+            return Err(Error::Invalid(DUPLICATED));
+        }
+        self.parts.push(id.to_owned());
+        Ok(id.to_owned())
+    }
+
+    /// `SESSION REMOVE`: ends one of our subsessions.
+    fn remove(&mut self, line: &Line) -> Result<String> {
+        let id = line.get("ID").unwrap_or_default();
+        let at = self.parts.iter().position(|part| part == id).ok_or(Error::Invalid("no such subsession"))?;
+        let id = self.parts.swap_remove(at);
+        self.bridge.close(&id);
+        Ok(id)
     }
 
     /// `NAMING LOOKUP`.
@@ -372,7 +459,7 @@ impl Client {
         let session = self
             .bridge
             .entry(line.get("ID").unwrap_or_default())
-            .and_then(|(ep, m)| m.is_none().then_some(ep));
+            .and_then(|(endpoint, kind)| matches!(kind, Kind::Streams).then_some(endpoint));
         if session.is_none() {
             self.reply("STREAM STATUS RESULT=INVALID_ID MESSAGE=\"no such session\"").await?;
         }
@@ -534,11 +621,32 @@ impl Bridge {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned()
     }
 
-    /// Opens a destination, and waits a little if it is in use.
-    async fn open(&self, keys: &Keys, settings: ClientSettings) -> Result<Endpoint> {
+    /// Adds a session unless its ID is taken.
+    fn insert(&self, id: &str, session: Session) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let free = !sessions.contains_key(id);
+        if free {
+            sessions.insert(id.to_owned(), session);
+        }
+        free
+    }
+
+    /// Ends a session. Whoever waits for a stream of it must not keep the destination in use.
+    fn close(&self, id: &str) {
+        let session = self.sessions.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+        session.inspect(|(endpoint, _)| endpoint.close());
+    }
+
+    /// Opens a destination, for subsessions only if it is shared, and waits a little if it is in use.
+    async fn open(&self, keys: &Keys, settings: ClientSettings, shared: bool) -> Result<Endpoint> {
         let start = tokio::time::Instant::now();
         loop {
-            match self.handle.open(keys.clone(), settings).await {
+            let opened = if shared {
+                self.handle.open_shared(keys.clone(), settings).await
+            } else {
+                self.handle.open(keys.clone(), settings).await
+            };
+            match opened {
                 Err(Error::Invalid(IN_USE)) if start.elapsed() < IN_USE_PATIENCE.0 => {
                     tokio::time::sleep(IN_USE_PATIENCE.1).await;
                 }
@@ -575,7 +683,7 @@ fn version(min: Option<&str>, max: Option<&str>) -> Option<&'static str> {
     };
     let min = min.map_or(Some((3, 0)), number)?;
     let max = max.map_or(Some((3, 1)), number)?;
-    [("3.2", (3, 2)), ("3.1", (3, 1)), ("3.0", (3, 0))]
+    [("3.3", (3, 3)), ("3.2", (3, 2)), ("3.1", (3, 1)), ("3.0", (3, 0))]
         .into_iter()
         .find(|(_, ours)| (min..=max).contains(ours))
         .map(|(name, _)| name)

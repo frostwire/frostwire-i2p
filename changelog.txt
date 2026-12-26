@@ -1,5 +1,11 @@
 0.1.8 unreleased
 
+  - SAM 3.3: one destination can carry streams, signed datagrams and raw datagrams together, as a
+    torrent client needs for its DHT. Create a session with `STYLE=PRIMARY` (or `MASTER`), then
+    `SESSION ADD` and `SESSION REMOVE` its parts; each gets the traffic of its protocol and port.
+
+  - SAM: RAW sessions refuse the protocols 19 and 20, which belong to newer kinds of datagrams.
+
   - A router with many links uses far less processor time. It looked at every open SSU2 session for
     each datagram and timer; now only at those that have something to do. With 990 links and 70
     cells a second, as a public router sees, it executes 2.4 times fewer instructions.

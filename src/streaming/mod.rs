@@ -29,7 +29,13 @@ pub fn wrap(packet: &[u8], from_port: u16, to_port: u16) -> Result<Vec<u8>> {
 
 /// Unwraps a data message: protocol, sender's port, receiver's port, and contents.
 pub fn unwrap(data: &[u8]) -> Result<(u8, u16, u16, Vec<u8>)> {
-    let header = data.first_chunk::<10>().ok_or(Error::Truncated)?;
+    let (protocol, from, to) = header(data).ok_or(Error::Truncated)?;
+    Ok((protocol, from, to, gunzip(data, MAX_DATA)?))
+}
+
+/// What a data message says without unpacking it: protocol, sender's port and receiver's port.
+pub fn header(data: &[u8]) -> Option<(u8, u16, u16)> {
+    let header = data.first_chunk::<10>()?;
     let port = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
-    Ok((header[9], port(4), port(6), gunzip(data, MAX_DATA)?))
+    Some((header[9], port(4), port(6)))
 }

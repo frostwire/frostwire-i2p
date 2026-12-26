@@ -196,9 +196,11 @@
 //!
 //! | Command | What it does here |
 //! |---|---|
-//! | `HELLO VERSION` | Agrees on 3.0 through 3.2. Defaults to 3.1 without MAX. |
+//! | `HELLO VERSION` | Agrees on 3.0 through 3.3. Defaults to 3.1 without MAX. |
 //! | `DEST GENERATE` | Makes Ed25519 keys (`SIGNATURE_TYPE=7`, the only type we make). |
 //! | `SESSION CREATE STYLE=STREAM` | Opens a destination, `TRANSIENT` or from private keys. Replies once others can reach it. |
+//! | `SESSION CREATE STYLE=PRIMARY` | Opens a destination for subsessions, with 3.3. `MASTER` is its older name. |
+//! | `SESSION ADD`, `SESSION REMOVE` | Adds a STREAM, DATAGRAM or RAW subsession to it, or ends one and its streams. |
 //! | `STREAM CONNECT` | Connects to a `.b32.i2p` name, a name in `hosts.txt` or a whole destination. |
 //! | `STREAM ACCEPT` | Waits for one incoming stream. |
 //! | `STREAM FORWARD` | Hands every incoming stream to a server on loopback. |
@@ -215,6 +217,14 @@
 //! sender authentication. Use FROM_PORT and TO_PORT for stream and packet ports.
 //! Set [`Config::sam_udp`] to a fixed loopback address to enable UDP input and
 //! session PORT forwarding. Anyone on that computer can use the bridge.
+//!
+//! A PRIMARY session carries streams and datagrams on one destination, as a torrent client with a
+//! DHT needs. Add its subsessions, at most 32, on the connection that made it, and use their IDs
+//! from other connections or over UDP. Incoming traffic goes by protocol and `LISTEN_PORT`, which is
+//! `FROM_PORT` unless given; 0 takes what no other subsession does. RAW ones may also choose a
+//! `LISTEN_PROTOCOL`, 0 for any but streams. Datagram subsessions need [`Config::sam_udp`] and a
+//! `PORT`. DATAGRAM2, DATAGRAM3 and the per-datagram options of 3.3 (`SEND_TAGS`, `TAG_THRESHOLD`,
+//! `EXPIRES`, `SEND_LEASESET`) are not supported: those styles are refused, those options ignored.
 //!
 //! ## I2CP sessions
 //!

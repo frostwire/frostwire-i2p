@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use common::net::Net;
-use i2p::core::{ClientId, ClientSettings, StreamHandle};
+use i2p::core::{ClientId, ClientSettings, Sink, StreamHandle};
 use i2p::data::{Destination, Hash, Keys, Lease, LeaseSet, Mapping};
 use i2p::i2np::Entry;
 use i2p::{Error, Result};
@@ -586,6 +586,57 @@ fn test_a_datagram_client_can_reach_more_than_256_peers_over_time() {
             net.run(40, |_| false);
         }
     }
+}
+
+/// Whoever gets everything, as I2CP clients do, has one limit for all it sends.
+#[test]
+fn test_streaming_packets_of_an_external_client_count_as_waiting() {
+    let mut net = Net::new(40, 1, 40);
+    let site = open(&mut net, 0);
+    let (sender, _unused) = mpsc::channel(1);
+    net.cores[0].1.subscribe(site.client, sender);
+    let packet = i2p::streaming::wrap(b"stream", 1, 2).unwrap();
+    let now = net.now;
+    let core = &mut net.cores[0].1;
+    let sent = (0..200u32)
+        .filter(|i| core.send_payload(site.client, Hash::of(&i.to_be_bytes()), packet.clone(), now).is_ok())
+        .count();
+    assert_eq!(sent, 64);
+}
+
+/// A torrent client asks many peers for streams, most of them offline, and its DHT many more.
+#[test]
+fn test_streams_and_datagrams_of_one_destination_do_not_hold_each_other_up() {
+    let mut net = Net::new(60, 2, 60);
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let (sender, _unused) = mpsc::channel(1);
+    let (receiver, mut arrived) = mpsc::channel(32);
+    net.cores[0].1.add_listener(alice.client, 0, Sink::Packets(18, sender)).unwrap();
+    net.cores[1].1.add_listener(bob.client, 0, Sink::Packets(18, receiver)).unwrap();
+    let stream = connect(&mut net, &alice, bob.keys.public()).unwrap();
+    let mut other = bob.incoming.try_recv().unwrap();
+    let now = net.now;
+    let mut offline = Vec::new();
+    for _ in 0..100 {
+        let (reply, answer) = oneshot::channel();
+        net.cores[0].1.connect_stream(alice.client, Keys::destination().public().clone(), reply, now);
+        offline.push(answer);
+    }
+    let mut packet = i2p::streaming::wrap(b"dht", 1, 2).unwrap();
+    packet[9] = 18;
+    // The hundred openings that wait for lease sets are no datagrams.
+    net.cores[0].1.send_payload(alice.client, bob.keys.public().hash(), packet.clone(), now).unwrap();
+    assert!(net.run(30, |_| !arrived.is_empty()));
+    assert_eq!(arrived.try_recv().unwrap(), packet);
+    for i in 1..=300u32 {
+        let now = net.now;
+        net.cores[0].1.send_payload(alice.client, Hash::of(&i.to_be_bytes()), packet.clone(), now).unwrap();
+        if i % 20 == 0 {
+            net.run(40, |_| false);
+        }
+    }
+    write(&mut net, 0, &stream, b"still open");
+    assert_eq!(read(&mut net, &mut other, 60).0, b"still open");
 }
 
 #[test]

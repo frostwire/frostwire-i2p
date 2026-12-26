@@ -12,7 +12,7 @@ mod lookups;
 mod transit;
 mod tunnels;
 
-pub use client::{ClientSettings, Inbound, StreamHandle};
+pub use client::{ClientSettings, Inbound, Sink, StreamHandle};
 pub use transit::{ForwardFailures, MIN_SHARE, TransitStats};
 pub use tunnels::TunnelStats;
 

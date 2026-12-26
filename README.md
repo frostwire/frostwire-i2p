@@ -46,6 +46,7 @@ Experimental. Nobody has reviewed it for anonymity: do not rely on it where that
 | I2CP | one session per connection, signed LeaseSet2 with X25519, fast and queued receive | in-memory only |
 | HTTP GET, HEAD, CONNECT and SOCKS5 CONNECT | optional loopback proxies, .i2p only | no |
 | SAM Datagram1, RAW, optional UDP and 3.2 stream ports | tested over loopback and in-memory tunnels | no |
+| SAM 3.3: `SESSION CREATE` (PRIMARY, MASTER), `SESSION ADD`, `SESSION REMOVE` | tested over loopback and in-memory tunnels | no |
 | Traffic for others (transit): middle hop, inbound gateway, outbound endpoint, within `Config::share` (64 KiB/s unless set) | tested in both directions with Emissary 0.4.0 in memory | yes: a class P router on a public server is picked by others, accepts their tunnels and carries their traffic |
 | Floodfill | missing | |
 | Post-quantum handshakes, encrypted lease sets, ECDSA P-521 and RSA identities | missing | |

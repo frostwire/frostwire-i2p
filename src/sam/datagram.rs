@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! SAM 3.x datagrams. Keep authentication outside the streaming state machine.
-use super::{Bridge, Endpoint, Line};
+use super::{Bridge, Endpoint, Kind, Line};
 use crate::{
     data::Destination,
     error::{Error, Result},
@@ -8,7 +8,7 @@ use crate::{
     wire::Reader,
 };
 use std::{net::SocketAddr, sync::Arc};
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, sync::mpsc};
 
 /// Maximum local datagram size, leaving room for a signed destination and tunnel framing.
 pub const MAX: usize = 30 * 1024;
@@ -39,6 +39,8 @@ pub(super) struct Mode {
     pub raw: bool,
     ports: (u16, u16),
     protocol: u8,
+    /// The protocol it receives; none for any but streaming.
+    listen: Option<u8>,
     target: Option<SocketAddr>,
     header: bool,
     extended: bool,
@@ -48,10 +50,21 @@ fn protocol(line: &Line, default: u8) -> Result<u8> {
     let value = line
         .get("PROTOCOL")
         .map_or(Ok(default), |v| v.parse().map_err(|_| Error::Invalid("SAM protocol")))?;
-    if matches!(value, 6 | 17) {
+    unreserved(value)
+}
+
+/// Refuses the protocols of streams and of the repliable kinds of datagrams.
+const fn unreserved(protocol: u8) -> Result<u8> {
+    if matches!(protocol, 6 | 17 | 19 | 20) {
         return Err(Error::Invalid("reserved RAW protocol"));
     }
-    Ok(value)
+    Ok(protocol)
+}
+
+/// The port a subsession listens on: `LISTEN_PORT`, or else its `FROM_PORT`.
+pub(super) fn listen_port(line: &Line) -> Result<u16> {
+    let port = line.get("LISTEN_PORT").or_else(|| line.get("FROM_PORT"));
+    port.map_or(Ok(0), |port| port.parse().map_err(|_| Error::Invalid("SAM port")))
 }
 
 impl Mode {
@@ -67,14 +80,30 @@ impl Mode {
         } else {
             None
         };
+        let protocol = if raw { protocol(line, 18)? } else { 17 };
         Ok(Self {
             raw,
             ports: ports(line, (0, 0))?,
-            protocol: if raw { protocol(line, 18)? } else { 17 },
+            protocol,
+            listen: Some(protocol),
             target,
             header: super::is_true(line.get("HEADER")),
             extended,
         })
+    }
+    /// What a subsession of this kind listens to: a protocol and a port.
+    pub fn listen(&mut self, line: &Line) -> Result<(u8, u16)> {
+        if self.target.is_none() {
+            return Err(Error::Invalid("a datagram subsession needs a PORT"));
+        }
+        let mut protocol = self.protocol;
+        if self.raw
+            && let Some(wanted) = line.get("LISTEN_PROTOCOL")
+        {
+            protocol = unreserved(wanted.parse().map_err(|_| Error::Invalid("SAM protocol"))?)?;
+        }
+        self.listen = (protocol != 0).then_some(protocol);
+        Ok((protocol, listen_port(line)?))
     }
     pub async fn send(self, ep: &Endpoint, line: &Line, dest: &str, data: &[u8]) -> Result<()> {
         if data.len() > MAX {
@@ -99,7 +128,7 @@ impl Mode {
     }
     pub fn receive(self, frame: &[u8]) -> Result<(Option<SocketAddr>, Vec<u8>)> {
         let (proto, from, to, packet) = streaming::unwrap(frame)?;
-        if proto != self.protocol {
+        if self.listen.is_some_and(|protocol| protocol != proto) {
             return Err(Error::Invalid("protocol mismatch"));
         }
         let mut header = String::new();
@@ -145,6 +174,15 @@ impl Mode {
     }
 }
 
+/// Hands a subsession's datagrams to its client until the subsession ends.
+pub(super) async fn forward(mode: Mode, mut packets: mpsc::Receiver<Vec<u8>>, socket: Arc<UdpSocket>) {
+    while let Some(frame) = packets.recv().await {
+        if let Ok((Some(at), packet)) = mode.receive(&frame) {
+            let _ = socket.send_to(&packet, at).await; // Like UDP: it may get lost.
+        }
+    }
+}
+
 pub(super) async fn udp(bridge: Arc<Bridge>, socket: Arc<UdpSocket>) {
     let mut buf = vec![0; 65536];
     while let Ok((n, from)) = socket.recv_from(&mut buf).await {
@@ -164,7 +202,7 @@ pub(super) async fn udp(bridge: Arc<Bridge>, socket: Arc<UdpSocket>) {
         if version.strip_prefix("3.").is_none_or(|v| v.parse::<u8>().is_err()) {
             continue;
         }
-        let Some((ep, Some(mode))) = bridge.entry(id) else { continue };
+        let Some((ep, Kind::Packets(mode))) = bridge.entry(id) else { continue };
         let Ok(line) = Line::parse(&format!("UDP SEND {}", words.collect::<Vec<_>>().join(" "))) else {
             continue;
         };

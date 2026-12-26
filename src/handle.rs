@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::core::{ClientId, ClientSettings, Core, Inbound, StreamHandle};
+use crate::core::{ClientId, ClientSettings, Core, Inbound, Sink, StreamHandle};
 use crate::crypto::KeyPair;
 use crate::data::{Destination, Hash, Keys, Lease, LeaseSet};
 use crate::error::{Error, Result};
@@ -46,8 +46,12 @@ pub enum Command {
     Payload(ClientId, Hash, Vec<u8>, oneshot::Sender<Result<()>>),
     /// Close a local destination.
     Close(ClientId),
-    /// Open a stream.
-    Connect(ClientId, Destination, (u16, u16), oneshot::Sender<Result<StreamHandle>>),
+    /// Listen on another port of a local destination.
+    Listen(ClientId, u16, Sink, oneshot::Sender<Result<u32>>),
+    /// Stop that, and end its streams.
+    Unlisten(ClientId, u32),
+    /// Open a stream of a listener.
+    Connect(ClientId, u32, Destination, (u16, u16), oneshot::Sender<Result<StreamHandle>>),
     /// Send data down a stream.
     Write(ClientId, u32, Vec<u8>),
     /// End our side of a stream.
@@ -92,7 +96,15 @@ impl Command {
             Self::Close(client) => core.close_client(client),
             Self::Subscribe(id, tx) => core.subscribe(id, tx),
             Self::Payload(id, to, data, reply) => drop(reply.send(core.send_payload(id, to, data, now))),
-            Self::Connect(client, to, ports, reply) => core.connect_ports(client, to, ports, reply, now),
+            Self::Listen(client, port, sink, reply) => {
+                if let Err(Ok(listener)) = reply.send(core.add_listener(client, port, sink)) {
+                    core.remove_listener(client, listener, now); // Nobody waits for it any more.
+                }
+            }
+            Self::Unlisten(client, listener) => core.remove_listener(client, listener, now),
+            Self::Connect(client, listener, to, ports, reply) => {
+                core.connect_ports(client, listener, to, ports, reply, now);
+            }
             Self::Write(client, stream, data) => core.write(client, stream, &data, now),
             Self::CloseStream(client, stream) => core.close_stream(client, stream, now),
             Self::Resolve(key, reply) => core.resolve(key, reply, now),
@@ -121,7 +133,24 @@ impl Handle {
 
     /// Opens a local destination and waits until others can reach it.
     pub async fn open(&self, keys: Keys, settings: ClientSettings) -> Result<Endpoint> {
-        let (inbound, incoming) = mpsc::channel(64);
+        self.open_with(keys, settings, mpsc::channel(64)).await
+    }
+
+    /// Opens a local destination that takes nothing itself, only through [`Endpoint::streams`] and
+    /// [`Endpoint::packets`].
+    pub async fn open_shared(&self, keys: Keys, settings: ClientSettings) -> Result<Endpoint> {
+        let (inbound, mut incoming) = mpsc::channel(1);
+        incoming.close(); // Nobody can get in before the first listener.
+        self.open_with(keys, settings, (inbound, incoming)).await
+    }
+
+    /// Opens a local destination whose streams go to a channel.
+    async fn open_with(
+        &self,
+        keys: Keys,
+        settings: ClientSettings,
+        (inbound, incoming): (Inbound, mpsc::Receiver<StreamHandle>),
+    ) -> Result<Endpoint> {
         let (id, id_reply) = oneshot::channel();
         let (ready, is_ready) = oneshot::channel();
         let command = Command::Open { keys: Box::new(keys.clone()), settings, inbound, id, ready };
@@ -132,6 +161,7 @@ impl Handle {
             id,
             keys,
             ports: (0, 0),
+            listener: 0,
             incoming: tokio::sync::Mutex::new(incoming),
         };
         is_ready.await.map_err(|_| Error::Stopped)??;
@@ -189,13 +219,15 @@ impl Handle {
     }
 }
 
-/// An open local destination. Dropping it closes it.
+/// An open local destination, or a listener on one. Dropping it closes it.
 pub struct Endpoint {
     pub(crate) ports: (u16, u16),
     /// Reaches the core.
     handle: Handle,
     /// Its number in the core.
     id: ClientId,
+    /// Its listener; 0 for the destination itself.
+    listener: u32,
     /// Its keys.
     pub keys: Keys,
     /// Streams that others opened.
@@ -210,8 +242,37 @@ impl Endpoint {
     /// Open a stream specifying the local and remote port.
     pub async fn connect_ports(&self, to: Destination, ports: (u16, u16)) -> Result<StreamIo> {
         let (reply, answer) = oneshot::channel();
-        let stream = self.handle.call(Command::Connect(self.id, to, ports, reply), answer).await??;
+        let stream =
+            self.handle.call(Command::Connect(self.id, self.listener, to, ports, reply), answer).await??;
         Ok(StreamIo { handle: self.handle.clone(), stream })
+    }
+
+    /// Listens for streams to a port of this destination, or with 0 to any that nobody else takes.
+    pub async fn streams(&self, port: u16) -> Result<Self> {
+        let (inbound, incoming) = mpsc::channel(64);
+        self.listen(port, Sink::Streams(inbound), incoming).await
+    }
+
+    /// Listens for data messages of a protocol other than streaming to a port. 0 stands for any
+    /// that nobody else takes, for both.
+    pub async fn packets(&self, protocol: u8, port: u16) -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
+        let (sender, receiver) = mpsc::channel(32);
+        let nothing = mpsc::channel(1).1;
+        Ok((self.listen(port, Sink::Packets(protocol, sender), nothing).await?, receiver))
+    }
+
+    /// Adds a listener.
+    async fn listen(&self, port: u16, sink: Sink, incoming: mpsc::Receiver<StreamHandle>) -> Result<Self> {
+        let (reply, answer) = oneshot::channel();
+        let listener = self.handle.call(Command::Listen(self.id, port, sink, reply), answer).await??;
+        Ok(Self {
+            handle: self.handle.clone(),
+            id: self.id,
+            listener,
+            keys: self.keys.clone(),
+            ports: (0, 0),
+            incoming: tokio::sync::Mutex::new(incoming),
+        })
     }
 
     /// Subscribe once before making the endpoint available to clients.
@@ -225,9 +286,12 @@ impl Endpoint {
         let (tx, rx) = oneshot::channel();
         self.handle.call(Command::Payload(self.id, to, data, tx), rx).await?
     }
-    /// Closes the destination at once, although others may still hold this endpoint.
+    /// Closes the destination or listener at once, although others may still hold this endpoint.
     pub fn close(&self) {
-        self.handle.send_later(Command::Close(self.id));
+        self.handle.send_later(match self.listener {
+            0 => Command::Close(self.id),
+            listener => Command::Unlisten(self.id, listener),
+        });
     }
 
     /// Waits for a stream that somebody else opens.
