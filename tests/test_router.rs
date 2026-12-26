@@ -598,8 +598,10 @@ fn open_router(
 #[test]
 fn test_others_can_dial_a_router_that_listens() {
     let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    // As below: all twelve links at once can take a while, and quiet ones would close meanwhile.
+    seen.chatty.store(true, Ordering::Relaxed);
     let (router, info, _served, dir) = open_router("open", &runtime, &seen);
-    wait(&router, |status| status.peers == 12);
+    wait_up_to(180, &router, |status| status.peers == 12);
     assert_eq!(router.status().links_accepted, 0);
     // A port scanner is nobody.
     drop(std::net::TcpStream::connect(home(info.ntcp2().unwrap().socket().unwrap())).unwrap());
@@ -630,8 +632,10 @@ fn test_others_can_dial_a_router_that_listens() {
 fn test_others_can_dial_a_router_that_listens_over_ssu2() {
     use i2p::transport::ssu2::endpoint::{Endpoint, Output};
     let (runtime, seen) = (Runtime::new().unwrap(), Arc::new(Seen::default()));
+    // As below: all twelve links at once can take a while, and quiet ones would close meanwhile.
+    seen.chatty.store(true, Ordering::Relaxed);
     let (router, info, _served, dir) = open_router("open-udp", &runtime, &seen);
-    wait(&router, |status| status.peers == 12);
+    wait_up_to(180, &router, |status| status.peers == 12);
     // UDP is published where TCP is.
     let address = info.ssu2().unwrap().clone();
     assert_eq!(address.socket(), info.ntcp2().unwrap().socket());

@@ -53,7 +53,9 @@ async fn serve(external: &'static str, asked: Arc<Asked>, refusing: bool) -> Soc
     let ssdp_at = ssdp.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buffer = [0; 1500];
-        while let Ok((_, from)) = ssdp.recv_from(&mut buffer).await {
+        loop {
+            // Windows reports here that whoever asked is gone, which must not end the gateway.
+            let Ok((_, from)) = ssdp.recv_from(&mut buffer).await else { continue };
             // A stranger's answer first, which must be ignored, then the gateway's.
             let wrong = "HTTP/1.1 200 OK\r\nLOCATION: http://10.9.9.9:1/x.xml\r\n\r\n".to_owned();
             let right = format!("HTTP/1.1 200 OK\r\nLOCATION: http://{web_at}/rootDesc.xml\r\n\r\n");

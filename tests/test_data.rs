@@ -501,6 +501,7 @@ fn test_a_tunnel_takes_no_two_routers_that_java_i2p_keeps_apart() {
 fn test_choosing_a_hop_among_thousands_of_routers_is_quick() {
     let mut netdb = NetDb::new(Hash([0; 32]));
     let options = Mapping::of(&[("netId", "2"), ("caps", "PR"), ("router.version", "0.9.71")]);
+    let mut known = Vec::new();
     for number in 0..2_000 {
         // Both transports, as most routers have.
         let mut addresses = describe(&Keys::router(), number, "PR").addresses().to_vec();
@@ -509,18 +510,27 @@ fn test_choosing_a_hop_among_thousands_of_routers_is_quick() {
         udp.options.0.retain(|(key, _)| key != "i");
         udp.options.0.push(("i".into(), base64_encode(&[7; 32])));
         addresses.push(udp);
-        assert!(
-            netdb.add(RouterInfo::create(&Keys::router(), NOW_MS, &addresses, &options).unwrap(), NOW_MS)
-        );
+        known.push(RouterInfo::create(&Keys::router(), NOW_MS, &addresses, &options).unwrap());
+        assert!(netdb.add(known[number].clone(), NOW_MS));
     }
     let (skip, restricted) = (HashSet::new(), HashSet::from(["p1".to_owned()]));
     // A busy router chooses a hop whenever a link opens. Reading the text of every address again
-    // each time took 1.9 s here.
-    let started = std::time::Instant::now();
-    for _ in 0..1_000 {
-        assert!(netdb.pick_hop(&skip, &restricted, None, false, NOW_MS).is_some());
-    }
-    assert!(started.elapsed() < std::time::Duration::from_millis(700), "{:?}", started.elapsed());
+    // each time took more than twice as long as reading it here. Measured against that reading and not against the clock,
+    // because a busy or instrumented build is slower at both. The fastest round is the least disturbed.
+    let fastest = |work: &dyn Fn()| {
+        let round = || {
+            let started = std::time::Instant::now();
+            work();
+            started.elapsed()
+        };
+        (0..100).map(|_| round()).min().unwrap()
+    };
+    let choosing = fastest(&|| assert!(netdb.pick_hop(&skip, &restricted, None, false, NOW_MS).is_some()));
+    let reading = fastest(&|| {
+        let read = |address: &Address| address.dialable_ntcp2() || address.dialable_ssu2();
+        assert!(known.iter().all(|info| info.addresses().iter().all(read)));
+    });
+    assert!(choosing < reading, "{choosing:?}, and reading every address takes {reading:?}");
 }
 
 #[test]
