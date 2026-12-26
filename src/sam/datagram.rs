@@ -183,9 +183,20 @@ pub(super) async fn forward(mode: Mode, mut packets: mpsc::Receiver<Vec<u8>>, so
     }
 }
 
+/// Reads the datagrams that clients send, as long as the bridge runs.
 pub(super) async fn udp(bridge: Arc<Bridge>, socket: Arc<UdpSocket>) {
     let mut buf = vec![0; 65536];
-    while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+    loop {
+        let (n, from) = match socket.recv_from(&mut buf).await {
+            Ok(received) => received,
+            // Windows says so here if a client we sent to is gone. The others still need the socket.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            // Whatever else it is, do not spin on it.
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         if !from.ip().is_loopback() {
             continue;
         }

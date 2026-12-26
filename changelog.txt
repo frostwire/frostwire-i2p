@@ -4,6 +4,9 @@
     torrent client needs for its DHT. Create a session with `STYLE=PRIMARY` (or `MASTER`), then
     `SESSION ADD` and `SESSION REMOVE` its parts; each gets the traffic of its protocol and port.
 
+  - SAM on Windows: a client that went away could end UDP datagrams for every other client until
+    the router was restarted.
+
   - SAM: RAW sessions refuse the protocols 19 and 20, which belong to newer kinds of datagrams.
 
   - A router with many links uses far less processor time. It looked at every open SSU2 session for

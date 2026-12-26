@@ -992,3 +992,25 @@ fn test_subsessions_are_limited() {
     assert!(control.ask("SESSION REMOVE ID=s1").contains("=OK"));
     added(&mut control, "STYLE=STREAM ID=more FROM_PORT=200");
 }
+
+/// Windows reports a datagram to a closed port as an error of the next receive. Other clients need
+/// the socket after that.
+#[test]
+fn test_a_client_that_is_gone_does_not_end_udp_for_the_others() {
+    let (bridge, sam_udp) = bridge33("gone");
+    let (gone, gone_port) = udp_client();
+    let (stays, stays_port) = udp_client();
+    let (mut server, address) = primary(&bridge, "server", "PRIMARY");
+    added(&mut server, &format!("STYLE=RAW ID=gone PORT={gone_port} LISTEN_PORT=1"));
+    added(&mut server, &format!("STYLE=RAW ID=stays PORT={stays_port} LISTEN_PORT=2"));
+    added(&mut server, &format!("STYLE=RAW ID=out PORT={stays_port} LISTEN_PORT=3"));
+    drop(gone);
+    for _ in 0..3 {
+        // The second one is behind the first in every queue: when it is here, the first was sent.
+        for to in [1, 2] {
+            let header = format!("3.3 out {address} TO_PORT={to}");
+            stays.send_to(format!("{header}\nstill here").as_bytes(), sam_udp).unwrap();
+        }
+        assert_eq!(received(&stays), b"still here");
+    }
+}
