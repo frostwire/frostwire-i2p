@@ -716,7 +716,10 @@ fn test_packets_that_arrive_out_of_order_are_all_taken_and_acknowledged() {
 fn test_an_outage_both_ways_heals_once_packets_flow_again() {
     let mut link = Link::new();
     for i in 0..700u32 {
-        link.alice.send(&data(20, (i % 250) as u8), link.now);
+        // IDs of their own: two random ones among 700 are the same in about one run of 9,000, and the
+        // second is then dropped as a message that came twice.
+        let message = Message { id: i + 1, ..data(20, (i % 250) as u8) };
+        link.alice.send(&message, link.now);
     }
     // After the first packets, twenty in a row are lost, acknowledgements included.
     link.run(120_000, |n| u8::from(n <= 3 || n > 23));
