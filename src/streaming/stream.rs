@@ -167,6 +167,8 @@ pub struct Stream {
     pub full: bool,
     /// When to say "stop" or "go on" again, in milliseconds.
     signal_at: Option<u64>,
+    /// Whether every packet says "go on", because no data has shown yet that the peer heard it.
+    releasing: bool,
     /// How often "go on" was said.
     releases: u32,
     /// Whether our side is done writing.
@@ -246,6 +248,7 @@ impl Stream {
             choking: false,
             full: false,
             signal_at: None,
+            releasing: false,
             releases: 0,
             closing: false,
             close_sent: false,
@@ -338,17 +341,14 @@ impl Stream {
             self.moved = now; // The peer's time starts again when it may go on.
             self.signal_at = Some(now);
             self.releases = 0;
+            self.releasing = !stop;
         }
     }
 
-    /// Whether it is time to say "stop" or "go on", for the first time or again.
-    fn signals(&mut self, now: u64) -> bool {
-        if self.signal_at.is_none_or(|at| at > now) {
-            return false;
-        }
+    /// Notes that we have just said "stop" or "go on", and when to say it again.
+    fn signalled(&mut self, now: u64) {
         self.releases += u32::from(!self.choking);
         self.signal_at = (self.choking || self.releases < RELEASES).then_some(now + CHOKE_AGAIN);
-        true
     }
 
     /// Handles a packet of this stream. The caller has checked who sent it, and the signatures of
@@ -395,6 +395,9 @@ impl Stream {
         }
         self.unacked += 1;
         self.reminders = 0;
+        if new && self.signal_at.is_none() {
+            self.releasing = false; // What was on its way when we said "go on" has long arrived.
+        }
         let repeated = packet.seq < self.expected || self.early.contains_key(&packet.seq);
         if repeated {
             self.tally.repeated += 1;
@@ -619,7 +622,7 @@ impl Stream {
         let silent = self.open && now.saturating_sub(self.last.0) > KEEPALIVE;
         let remind = self.reminds(now);
         self.reminders += u32::from(remind);
-        let signal = self.peer_id != 0 && self.signals(now);
+        let signal = self.peer_id != 0 && self.signal_at.is_some_and(|at| at <= now);
         if out.is_empty()
             && self.peer_id != 0
             && (silent || remind || signal || self.ack_at.is_some_and(|at| at <= now))
@@ -627,6 +630,9 @@ impl Stream {
             // Whatever carries data carries the acknowledgement too; this one stands alone.
             let packet = self.packet(0, 0, Vec::new());
             out.push(packet.encode(None));
+        }
+        if signal {
+            self.signalled(now);
         }
         if !out.is_empty() {
             self.last.0 = now;
@@ -780,7 +786,8 @@ impl Stream {
                 packet.nacks = Packet::receiver_nacks(&self.peer.hash());
             }
         }
-        packet.delay = self.choking.then_some(u16::MAX);
+        // Java I2P goes on only when it is told so: a packet without a delay changes nothing for it.
+        packet.delay = if self.choking { Some(u16::MAX) } else { self.releasing.then_some(0) };
         packet
     }
 

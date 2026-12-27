@@ -534,11 +534,42 @@ fn test_stop_is_repeated_while_it_holds_and_go_on_a_few_times() {
             wire.now += 50;
             let sent = wire.ends[0].poll(wire.now);
             let packets = sent.iter().map(|raw| Packet::decode(raw, NOW).unwrap());
-            count += packets.filter(|packet| (packet.delay == Some(u16::MAX)) == stop).count();
+            let said = if stop { u16::MAX } else { 0 };
+            count += packets.filter(|packet| packet.delay == Some(said)).count();
         }
         count
     };
     assert_eq!((signals(&mut wire, true), signals(&mut wire, false)), (10, 3));
+}
+
+/// Regression: Java I2P goes on only when a packet carries a short delay. We just left the "stop" out,
+/// so a stream from Java never moved again. If the path is down while we say it, later packets have to
+/// say it too, until data comes.
+#[test]
+fn test_every_packet_says_go_on_until_data_comes() {
+    let mut wire = Wire::new(0);
+    for _ in 0..60 {
+        wire.step();
+    }
+    wire.ends[0].choke(true, wire.now);
+    wire.ends[0].poll(wire.now);
+    wire.ends[0].choke(false, wire.now);
+    // All that is said in the first 30 seconds gets lost.
+    for _ in 0..600 {
+        wire.now += 50;
+        wire.ends[0].poll(wire.now);
+    }
+    let said = |wire: &mut Wire| {
+        wire.ends[0].write(b"anything");
+        let sent = wire.ends[0].poll(wire.now);
+        Packet::decode(sent.last().unwrap(), NOW).unwrap().delay
+    };
+    assert_eq!(said(&mut wire), Some(0));
+    wire.ends[1].write(b"data");
+    for _ in 0..60 {
+        wire.step();
+    }
+    assert_eq!(said(&mut wire), None);
 }
 
 /// Regression: a packet that brought a transient key was checked with that key, whoever it was from.

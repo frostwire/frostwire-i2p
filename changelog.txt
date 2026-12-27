@@ -1,5 +1,8 @@
 0.1.9 unreleased
 
+  - A stream from a Java I2P router no longer stops for ever once our side was slow to read. Java goes
+    on only when a packet says so; we just stopped saying "stop".
+
   - Streams no longer send packets again that others merely overtook. On a path without losses that
     was up to one packet in ten. The round trip was measured once for each acknowledged packet, which
     left no room for delays; now it is once for each acknowledgement. Found with the test router that
