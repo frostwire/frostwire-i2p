@@ -5,6 +5,9 @@
     left no room for delays; now it is once for each acknowledgement. Found with the test router that
     Java I2P has for its own streaming, `LocalClientManager`.
 
+  - A packet that got lost several times in a row no longer ends its stream within seconds on a fast
+    path. The peer reports it with everything it sends, and that used up all the tries.
+
 0.1.8 2026-12-26
 
   - SAM 3.3: one destination can carry streams, signed datagrams and raw datagrams together, as a

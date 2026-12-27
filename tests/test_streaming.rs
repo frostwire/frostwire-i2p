@@ -115,6 +115,8 @@ struct Wire {
     stalls: Option<(u64, u64)>,
     /// Whether the path from each end swallows everything, until that end asks for another.
     dead: [bool; 2],
+    /// A packet of the second end that never arrives before some time, whatever else does.
+    unlucky: Option<(u32, u64)>,
     /// How many packets the first end keeps beyond a missing one. It drops others and says stop,
     /// as Java I2P does.
     keeps: Option<usize>,
@@ -143,6 +145,7 @@ impl Wire {
             jitter: 200,
             stalls: None,
             dead: [false; 2],
+            unlucky: None,
             keeps: None,
             needs: (1, BTreeSet::new(), 0),
             now,
@@ -200,7 +203,10 @@ impl Wire {
                 self.dead[from] = false;
             }
             for raw in packets {
-                if self.below(100) >= self.loss && !self.dead[from] {
+                let seq = Packet::decode(&raw, NOW).unwrap().seq;
+                let swallowed =
+                    from == 1 && self.unlucky.is_some_and(|(which, until)| seq == which && self.now < until);
+                if self.below(100) >= self.loss && !self.dead[from] && !swallowed {
                     let mut at = self.now + self.delay + self.below(self.jitter);
                     if let Some((every, len)) = self.stalls
                         && at % every < len
@@ -336,6 +342,24 @@ fn test_packets_overtake_each_other_and_none_is_sent_twice() {
     for (delay, jitter) in [(50, 100), (100, 100), (450, 200)] {
         let (_, again) = rate(|wire| (wire.delay, wire.jitter) = (delay, jitter));
         assert!(again == 0, "{again} of 2,200 packets for nothing, {delay} + {jitter} ms");
+    }
+}
+
+/// Found with Java I2P's `LocalClientManager`: the peer reports a missing packet with everything it
+/// sends, so on a fast path all retries were used up in a second.
+#[test]
+fn test_a_packet_that_stays_missing_gets_more_than_a_second() {
+    for (len, seconds) in [(4_000_000, 20), (100_000, 20), (4_000_000, 1)] {
+        let mut wire = Wire::new(0);
+        (wire.delay, wire.jitter) = (50, 1);
+        wire.unlucky = Some((40, wire.now + seconds * 1000));
+        let down = data(len);
+        wire.ends[1].write(&down);
+        wire.ends[1].close(wire.now);
+        wire.ends[0].close(wire.now);
+        let took = wire.finish();
+        assert!(!wire.ends[1].is_dead(), "{len} bytes, {seconds} s: gave up after {took} s");
+        assert!(wire.heard[0] == down);
     }
 }
 

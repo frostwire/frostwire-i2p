@@ -70,6 +70,8 @@ struct Sent {
     tries: u32,
     /// Whether an acknowledgement said it is missing.
     missing: bool,
+    /// How often it was sent again because of that.
+    reported: u32,
 }
 
 /// How a stream deals with a silence that was longer than its timeout.
@@ -209,7 +211,7 @@ struct Tally {
 impl Stream {
     /// A stream to or from `peer`.
     fn new(keys: Keys, peer: Destination, inbound: bool, now: u64) -> Self {
-        let syn = Sent { payload: Vec::new(), flags: SYN, at: 0, tries: 0, missing: false };
+        let syn = Sent { payload: Vec::new(), flags: SYN, at: 0, tries: 0, missing: false, reported: 0 };
         Self {
             id: random_id(),
             peer_id: 0,
@@ -504,11 +506,25 @@ impl Stream {
         self.update_rto();
     }
 
+    /// The timeout that the measured round trips give.
+    fn measured_rto(&self) -> Option<u64> {
+        let (mean, deviation) = self.rtt?;
+        Some((whole(4.0_f64.mul_add(deviation, mean)) + ACK_DELAY).clamp(RTO_RANGE.0, RTO_RANGE.1))
+    }
+
     /// Sets the timeout from the measured round trips.
     fn update_rto(&mut self) {
-        if let Some((mean, deviation)) = self.rtt {
-            self.rto = (whole(4.0_f64.mul_add(deviation, mean)) + ACK_DELAY).clamp(RTO_RANGE.0, RTO_RANGE.1);
+        if let Some(rto) = self.measured_rto() {
+            self.rto = rto;
         }
+    }
+
+    /// How long to wait at least before we send a packet again that was reported missing and sent
+    /// again this often. The peer reports it with all it sends, so on a fast path the tries would not
+    /// last a second. After two of them each wait is twice as long.
+    fn pause(&self, reported: u32) -> u64 {
+        let Some(doubled) = reported.checked_sub(2) else { return 0 };
+        (self.measured_rto().unwrap_or(INITIAL_RTO) << doubled.min(MAX_TRIES)).min(RTO_RANGE.1)
     }
 
     /// Widens the window for one acknowledged packet.
@@ -627,10 +643,10 @@ impl Stream {
 
     /// Sends lost packets again.
     fn resend(&mut self, now: u64, out: &mut Vec<Vec<u8>>) {
-        let oldest = self.in_flight.first_key_value().map(|(seq, sent)| (*seq, sent.at, sent.tries));
-        let Some((oldest, at, tries)) = oldest else { return };
-        let quiet = now.saturating_sub(at.max(self.progress));
-        if tries > 0 && quiet >= self.rto {
+        let Some((oldest, sent)) = self.in_flight.first_key_value() else { return };
+        let (oldest, tries) = (*oldest, sent.tries);
+        let quiet = now.saturating_sub(sent.at.max(self.progress));
+        if tries > 0 && quiet >= self.rto.max(self.pause(sent.reported)) {
             if !matches!(self.recovery, Recovery::Probing(_)) {
                 self.recovery = Recovery::Probing(now);
                 self.shrunk = 0;
@@ -651,11 +667,16 @@ impl Stream {
         let missing: Vec<u32> = self
             .in_flight
             .iter()
-            .filter(|(_, sent)| sent.missing && now.saturating_sub(sent.at) >= patience)
+            .filter(|(_, sent)| {
+                sent.missing && now.saturating_sub(sent.at) >= patience.max(self.pause(sent.reported))
+            })
             .map(|(seq, _)| *seq)
             .take(MAX_AGAIN)
             .collect();
         for seq in &missing {
+            if let Some(sent) = self.in_flight.get_mut(seq) {
+                sent.reported += 1;
+            }
             self.send_again(*seq, now, out);
         }
         if let Some(seq) = missing.last() {
@@ -726,7 +747,8 @@ impl Stream {
             self.next_seq = self.next_seq.saturating_add(1);
             let packet = self.packet(seq, flags, payload.clone());
             out.push(self.encode(&packet));
-            self.in_flight.insert(seq, Sent { payload, flags, at: now, tries: 1, missing: false });
+            self.in_flight
+                .insert(seq, Sent { payload, flags, at: now, tries: 1, missing: false, reported: 0 });
         }
     }
 
