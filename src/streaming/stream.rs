@@ -149,6 +149,8 @@ pub struct Stream {
     rto: u64,
     /// Since when the peer wants us to stop, in milliseconds.
     choked: Option<u64>,
+    /// How often we asked since then whether we may go on.
+    asked: u32,
     /// Whether it ever told us to stop.
     cramped: bool,
     /// How often we called a packet missing since the last one arrived.
@@ -239,6 +241,7 @@ impl Stream {
             rtt: None,
             rto: INITIAL_RTO,
             choked: None,
+            asked: 0,
             cramped: false,
             reminders: 0,
             expected: 0,
@@ -345,6 +348,11 @@ impl Stream {
         }
     }
 
+    /// Whether the peer told us to stop, and lately enough that we obey.
+    fn is_choked(&self, now: u64) -> bool {
+        self.choked.is_some_and(|since| now.saturating_sub(since) < CHOKE_LIMIT)
+    }
+
     /// Notes that we have just said "stop" or "go on", and when to say it again.
     fn signalled(&mut self, now: u64) {
         self.releases += u32::from(!self.choking);
@@ -371,7 +379,16 @@ impl Stream {
                 self.choked = Some(now);
                 self.cramped = true;
             }
-            _ => self.choked = None,
+            _ => {
+                if self.choked.take().is_some() {
+                    self.asked = 0;
+                    // What it dropped meanwhile was no loss, so the tries begin again.
+                    for sent in self.in_flight.values_mut() {
+                        sent.tries = sent.tries.min(2);
+                        sent.reported = 0;
+                    }
+                }
+            }
         }
         if !packet.has(NO_ACK) && self.peer_id != 0 {
             heard.acknowledged = self.acknowledge(&packet, now);
@@ -659,6 +676,19 @@ impl Stream {
     fn resend(&mut self, now: u64, out: &mut Vec<Vec<u8>>) {
         let Some((oldest, sent)) = self.in_flight.first_key_value() else { return };
         let (oldest, tries) = (*oldest, sent.tries);
+        // Tunnels reorder packets: one that others overtook is lost only if it had ample time to
+        // arrive and be acknowledged. Peers report seldom, so counting reports would take long.
+        let patience = self.rtt.map_or(self.rto, |(mean, deviation)| whole(6.0_f64.mul_add(deviation, mean)));
+        if self.is_choked(now) {
+            // Its buffer is full and it drops what we send. Java I2P says "go on" only when a packet
+            // comes that it can take, so ask with the oldest.
+            let pause = (patience.max(MIN_RTO) << self.asked.min(MAX_TRIES)).min(CHOKE_AGAIN.max(patience));
+            if now.saturating_sub(sent.at) >= pause {
+                self.asked += 1;
+                self.send_again(oldest, now, out);
+            }
+            return;
+        }
         let quiet = now.saturating_sub(sent.at.max(self.progress));
         if tries > 0 && quiet >= self.rto.max(self.pause(sent.reported)) {
             if !matches!(self.recovery, Recovery::Probing(_)) {
@@ -675,9 +705,6 @@ impl Stream {
             self.rto = (self.rto * 2).min(self.max_rto());
             return;
         }
-        // Tunnels reorder packets: one that others overtook is lost only if it had ample time to
-        // arrive and be acknowledged. Peers report seldom, so counting reports would take long.
-        let patience = self.rtt.map_or(self.rto, |(mean, deviation)| whole(6.0_f64.mul_add(deviation, mean)));
         let missing: Vec<u32> = self
             .in_flight
             .iter()
@@ -719,8 +746,9 @@ impl Stream {
 
     /// Sends one packet in flight, or ends the stream if that was tried too often.
     fn send_again(&mut self, seq: u32, now: u64, out: &mut Vec<Vec<u8>>) {
+        let choked = self.is_choked(now);
         let Some(sent) = self.in_flight.get_mut(&seq) else { return };
-        if sent.tries >= MAX_TRIES {
+        if sent.tries >= MAX_TRIES && !choked {
             self.dead = true;
             return;
         }
@@ -736,8 +764,7 @@ impl Stream {
     /// Packs and sends new data as far as the window allows.
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "between 1 and 128")]
     fn send_new(&mut self, now: u64, out: &mut Vec<Vec<u8>>) {
-        let choked = self.choked.is_some_and(|since| now.saturating_sub(since) < CHOKE_LIMIT);
-        if !self.open || choked {
+        if !self.open || self.is_choked(now) {
             return;
         }
         if self.in_flight.is_empty() {

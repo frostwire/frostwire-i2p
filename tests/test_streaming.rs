@@ -120,6 +120,8 @@ struct Wire {
     /// How many packets the first end keeps beyond a missing one. It drops others and says stop,
     /// as Java I2P does.
     keeps: Option<usize>,
+    /// Until when the first end's reader takes nothing, so that its buffer is full.
+    reads_from: u64,
     /// What the first end needs next, what it got beyond that, and how many it dropped.
     needs: (u32, BTreeSet<u32>, u32),
     now: u64,
@@ -147,6 +149,7 @@ impl Wire {
             dead: [false; 2],
             unlucky: None,
             keeps: None,
+            reads_from: 0,
             needs: (1, BTreeSet::new(), 0),
             now,
             seed: 88_172_645_463_325_252,
@@ -179,8 +182,12 @@ impl Wire {
             {
                 let (next, beyond, dropped) = &mut self.needs;
                 let full = packet.seq > *next && beyond.len() >= keeps && !beyond.contains(&packet.seq);
-                self.ends[0].choke(full, self.now);
-                if full {
+                let stopped = self.now < self.reads_from;
+                if stopped {
+                    self.ends[0].choke(false, self.now); // It answers each packet with a stop.
+                }
+                self.ends[0].choke(full || stopped, self.now);
+                if full || stopped {
                     *dropped += 1;
                     continue;
                 }
@@ -399,6 +406,43 @@ fn test_a_lost_packet_does_not_let_us_flood_the_receiver() {
     }
     // Of 12,000 packets. It was 981 before we knew better.
     assert!((1..300).contains(&dropped), "{dropped} packets dropped");
+}
+
+/// Regression: Java I2P drops what its full buffer can't take and answers "stop". We sent those
+/// packets again until the tries were used up, and ended the stream after a minute. Java goes on only
+/// when a packet arrives that it can take, so we have to keep asking, but seldom.
+#[test]
+fn test_a_reader_that_stops_for_minutes_costs_neither_the_stream_nor_many_packets() {
+    let mut wire = Wire::new(0);
+    let down = data(1_000_000);
+    wire.keeps = Some(130);
+    wire.ends[1].write(&down);
+    wire.ends[1].close(wire.now);
+    wire.ends[0].close(wire.now);
+    while wire.heard[0].len() < 300_000 {
+        wire.step();
+    }
+    let (had, before) = (wire.heard[0].len(), wire.needs.2);
+    wire.reads_from = wire.now + 240_000;
+    while wire.now < wire.reads_from {
+        wire.step();
+        assert!(!wire.ends[1].is_dead(), "after {} s", 240 - (wire.reads_from - wire.now) / 1000);
+    }
+    assert_eq!(wire.heard[0].len(), had);
+    let dropped = wire.needs.2 - before;
+    assert!(dropped < 200, "{dropped} packets dropped");
+    let from = wire.now;
+    while wire.heard[0].len() < had + 100_000 {
+        wire.step();
+        assert!(
+            wire.now - from < 60_000,
+            "stuck: {:?}",
+            wire.ends.each_ref().map(|end| (end.is_dead(), end.trace()))
+        );
+    }
+    assert!(wire.now - from < 10_000, "{} ms until it went on", wire.now - from);
+    wire.finish();
+    assert!(wire.heard[0] == down);
 }
 
 /// Java I2P takes a packet for lost, and halves its speed, once three acknowledgements call it
