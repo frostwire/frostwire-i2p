@@ -345,6 +345,23 @@ fn test_packets_overtake_each_other_and_none_is_sent_twice() {
     }
 }
 
+/// Two slow tunnels can make a round trip take a minute. With a timeout below that, every packet goes
+/// out again and nothing can be measured.
+#[test]
+fn test_a_round_trip_of_a_minute_is_no_loss() {
+    let mut wire = Wire::new(0);
+    (wire.delay, wire.jitter) = (30_000, 1);
+    let down = data(200_000);
+    wire.ends[1].write(&down);
+    wire.ends[1].close(wire.now);
+    wire.ends[0].close(wire.now);
+    let took = wire.finish();
+    assert!(wire.heard[0] == down);
+    let again = wire.ends[1].retransmitted;
+    // Only what went out before the first measurement, and that not often.
+    assert!(again < 20 && took < 500, "{again} again, {took} s");
+}
+
 /// Found with Java I2P's `LocalClientManager`: the peer reports a missing packet with everything it
 /// sends, so on a fast path all retries were used up in a second.
 #[test]

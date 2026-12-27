@@ -15,8 +15,11 @@ pub const MAX_PAYLOAD: u16 = 1812;
 const MIN_PAYLOAD: u16 = 512;
 /// First retransmission timeout, in milliseconds.
 const INITIAL_RTO: u64 = 7_000;
-/// Bounds of the retransmission timeout, in milliseconds.
-const RTO_RANGE: (u64, u64) = (1_000, 45_000);
+/// The shortest retransmission timeout, in milliseconds.
+const MIN_RTO: u64 = 1_000;
+/// The longest retransmission timeout for a round trip of up to 30 s, and until one is measured, in
+/// milliseconds. Two slow tunnels can make a round trip take a minute.
+const MAX_RTO: (u64, u64) = (45_000, 90_000);
 /// Transmissions of one packet after which the stream is dead.
 const MAX_TRIES: u32 = 9;
 /// How long to stay on a path although packets come twice, in milliseconds.
@@ -495,7 +498,7 @@ impl Stream {
     #[expect(clippy::cast_precision_loss, reason = "round trips are far below 2^52 ms")]
     fn measure(&mut self, took: u64) {
         self.shortest = self.shortest.min(took);
-        let took = took.min(60_000) as f64;
+        let took = took.min(DEAD_AFTER) as f64;
         self.rtt = Some(match self.rtt {
             None => (took, took / 2.0),
             Some((mean, deviation)) => {
@@ -506,10 +509,15 @@ impl Stream {
         self.update_rto();
     }
 
+    /// The longest timeout. It has to be above the round trip, or every packet goes out again.
+    fn max_rto(&self) -> u64 {
+        self.rtt.map_or(MAX_RTO.1, |(mean, _)| MAX_RTO.0.max(whole(mean * 1.5)))
+    }
+
     /// The timeout that the measured round trips give.
     fn measured_rto(&self) -> Option<u64> {
         let (mean, deviation) = self.rtt?;
-        Some((whole(4.0_f64.mul_add(deviation, mean)) + ACK_DELAY).clamp(RTO_RANGE.0, RTO_RANGE.1))
+        Some((whole(4.0_f64.mul_add(deviation, mean)) + ACK_DELAY).clamp(MIN_RTO, self.max_rto()))
     }
 
     /// Sets the timeout from the measured round trips.
@@ -524,7 +532,7 @@ impl Stream {
     /// last a second. After two of them each wait is twice as long.
     fn pause(&self, reported: u32) -> u64 {
         let Some(doubled) = reported.checked_sub(2) else { return 0 };
-        (self.measured_rto().unwrap_or(INITIAL_RTO) << doubled.min(MAX_TRIES)).min(RTO_RANGE.1)
+        (self.measured_rto().unwrap_or(INITIAL_RTO) << doubled.min(MAX_TRIES)).min(self.max_rto())
     }
 
     /// Widens the window for one acknowledged packet.
@@ -658,7 +666,7 @@ impl Stream {
                 self.tally.late += 1;
                 self.send_again(seq, now, out);
             }
-            self.rto = (self.rto * 2).min(RTO_RANGE.1);
+            self.rto = (self.rto * 2).min(self.max_rto());
             return;
         }
         // Tunnels reorder packets: one that others overtook is lost only if it had ample time to

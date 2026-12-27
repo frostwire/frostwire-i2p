@@ -8,6 +8,9 @@
   - A packet that got lost several times in a row no longer ends its stream within seconds on a fast
     path. The peer reports it with everything it sends, and that used up all the tries.
 
+  - Streams work with a round trip of a minute. The timeout ended at 45 seconds, so every packet was
+    sent again: 200 KB took 1170 seconds and now take 450.
+
 0.1.8 2026-12-26
 
   - SAM 3.3: one destination can carry streams, signed datagrams and raw datagrams together, as a
