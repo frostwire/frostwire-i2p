@@ -1,4 +1,4 @@
-0.1.8 unreleased
+0.1.8 2026-12-26
 
   - SAM 3.3: one destination can carry streams, signed datagrams and raw datagrams together, as a
     torrent client needs for its DHT. Create a session with `STYLE=PRIMARY` (or `MASTER`), then
