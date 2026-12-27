@@ -1,3 +1,10 @@
+0.1.9 unreleased
+
+  - Streams no longer send packets again that others merely overtook. On a path without losses that
+    was up to one packet in ten. The round trip was measured once for each acknowledged packet, which
+    left no room for delays; now it is once for each acknowledgement. Found with the test router that
+    Java I2P has for its own streaming, `LocalClientManager`.
+
 0.1.8 2026-12-26
 
   - SAM 3.3: one destination can carry streams, signed datagrams and raw datagrams together, as a

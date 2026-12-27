@@ -441,6 +441,9 @@ impl Stream {
         let probing = if let Recovery::Probing(since) = self.recovery { Some(since) } else { None };
         // Packets of which the original arrived, although we gave them up.
         let mut mistaken = false;
+        // One measurement per acknowledgement, of the packet sent last. One for each packet would make
+        // the average follow the last acknowledgement of a large window, and leave no deviation.
+        let mut measured = None;
         for seq in &acked {
             let Some(sent) = self.in_flight.remove(seq) else { continue };
             bytes += sent.payload.len();
@@ -448,11 +451,14 @@ impl Stream {
             let took = now.saturating_sub(sent.at);
             match probing {
                 Some(since) if sent.at < since => mistaken = true,
-                _ if sent.tries == 1 => self.measure(took),
+                _ if sent.tries == 1 => measured = Some(took),
                 // Nothing is answered that fast: this is about the original.
                 _ => mistaken |= took < self.shortest,
             }
             self.grow(now);
+        }
+        if let Some(took) = measured {
+            self.measure(took);
         }
         if !acked.is_empty() {
             self.progress = now;

@@ -109,6 +109,8 @@ struct Wire {
     loss: u64,
     /// The shortest way from end to end, in milliseconds.
     delay: u64,
+    /// How much longer a packet may take, in milliseconds.
+    jitter: u64,
     /// How often the link holds everything back, and for how long, in milliseconds.
     stalls: Option<(u64, u64)>,
     /// Whether the path from each end swallows everything, until that end asks for another.
@@ -138,6 +140,7 @@ impl Wire {
             finished: [false; 2],
             loss,
             delay: 300,
+            jitter: 200,
             stalls: None,
             dead: [false; 2],
             keeps: None,
@@ -198,7 +201,7 @@ impl Wire {
             }
             for raw in packets {
                 if self.below(100) >= self.loss && !self.dead[from] {
-                    let mut at = self.now + self.delay + self.below(200);
+                    let mut at = self.now + self.delay + self.below(self.jitter);
                     if let Some((every, len)) = self.stalls
                         && at % every < len
                     {
@@ -324,6 +327,16 @@ fn test_speed_survives_what_tunnels_do() {
     // The window allows 170. Taking delays for losses once left 32, 16 and 17.
     assert!(calm.0 > 120 && stalls.0 > 100 && lossy.0 > 95, "{calm:?} {stalls:?} {lossy:?}");
     assert!(calm.1 < 100 && stalls.1 < 120, "{calm:?} {stalls:?}");
+}
+
+/// Found with Java I2P's `LocalClientManager`: a measurement for each packet of a large window left no
+/// deviation, so packets that others overtook were taken for lost.
+#[test]
+fn test_packets_overtake_each_other_and_none_is_sent_twice() {
+    for (delay, jitter) in [(50, 100), (100, 100), (450, 200)] {
+        let (_, again) = rate(|wire| (wire.delay, wire.jitter) = (delay, jitter));
+        assert!(again == 0, "{again} of 2,200 packets for nothing, {delay} + {jitter} ms");
+    }
 }
 
 /// A receiver has to keep whatever follows a lost packet. Java I2P has room for 130, drops the rest,
