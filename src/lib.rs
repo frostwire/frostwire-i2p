@@ -249,7 +249,9 @@
 //! ## BitTorrent
 //!
 //! libtorrent brings its own SAM client: set `i2p_hostname` and `i2p_port` to
-//! [`Router::sam_address`]. It finds peers through trackers that are I2P destinations themselves. A
+//! [`Router::sam_address`]. It finds peers through HTTP trackers that are I2P destinations themselves,
+//! and through peer exchange. It has no UDP trackers and no DHT over I2P yet; the router already carries
+//! the datagrams they need. A
 //! download between two libtorrent sessions on two routers has been seen to work. Expect tens of
 //! KiB/s for each peer.
 //!
@@ -354,7 +356,7 @@
 //! - It finds no path MTU: SSU2 datagrams are as large as a 1500-byte MTU allows, or as the other
 //!   router publishes.
 //! - It carries traffic for others, but keeps no part of the NetDB for them: it is never a floodfill.
-//! - SAM omits TLS, authentication, multisession, Datagram2 and Datagram3.
+//! - SAM omits TLS, authentication, Datagram2 and Datagram3.
 //! - There are no encrypted lease sets (the long `.b32.i2p` names), no post-quantum handshakes, and no
 //!   subscriptions to address books.
 //! - Destinations of our own always use Ed25519 signatures.

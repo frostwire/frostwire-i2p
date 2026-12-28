@@ -23,6 +23,22 @@ router.stop();
 
 The API is synchronous; the router owns its threads and ends them in `stop`.
 
+## What it is for
+
+It is a router for all of I2P, not only for torrents: any program that speaks SAM v3 can open and
+accept streams and send datagrams through it, and there are optional HTTP and SOCKS5 proxies for
+`.i2p` sites. It has no address book subscriptions, no web console and no outproxy.
+
+The router carries the traffic. What a torrent client does with it is up to the client. With
+libtorrent, which FrostWire uses:
+
+| Over I2P | Router | libtorrent |
+|---|---|---|
+| HTTP trackers | ready | works |
+| Peer exchange (PEX) | ready | works, as `i2p_pex` |
+| UDP trackers | carries their datagrams, not tried with a tracker yet | missing: [#8006](https://github.com/arvidn/libtorrent/issues/8006) |
+| DHT | carries its datagrams, not tried with a DHT yet | missing. [#9483](https://github.com/arvidn/libtorrent/pull/9483) prepares it and UDP trackers |
+
 ## Status
 
 Experimental. Nobody has reviewed it for anonymity: do not rely on it where that matters.
