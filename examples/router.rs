@@ -19,6 +19,9 @@ use i2p::{Config, Router, Status};
 /// How often to print.
 const PACE: Duration = Duration::from_secs(10);
 
+/// How to help, shown with the usage and at the start.
+const SUPPORT: &str = "Support development: https://www.frostwire.com/give";
+
 /// One line for people.
 fn describe(s: &Status) -> String {
     format!(
@@ -72,7 +75,10 @@ fn describe(s: &Status) -> String {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let data_dir = args.next().ok_or("usage: router DATA_DIR [SAM_ADDRESS]")?;
+    let Some(data_dir) = args.next() else {
+        eprintln!("usage: router DATA_DIR [SAM_ADDRESS]\n\n{SUPPORT}");
+        std::process::exit(2);
+    };
     let at = args.next().unwrap_or_else(|| "127.0.0.1:7656".to_owned()).parse()?;
     let mut config = Config::new(data_dir).sam(at);
     if let Some(share) = std::env::var("I2P_SHARE").ok().and_then(|share| share.parse().ok()) {
@@ -82,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config = config.incoming(listen.parse()?, public.parse()?);
     }
     let router = Router::start(config)?;
-    println!("SAM bridge at {at}; close standard input to stop");
+    println!("SAM bridge at {at}; close standard input to stop\n{SUPPORT}");
 
     let (closed, input_closed) = channel();
     std::thread::spawn(move || {
