@@ -168,8 +168,8 @@ pub struct Stream {
     early: BTreeMap<u32, Packet>,
     /// When the next acknowledgement is due, in milliseconds.
     ack_at: Option<u64>,
-    /// For how many more packets the peer counts as hasty: it asked for answers without delay, as Java
-    /// I2P does in most packets of a large transfer.
+    /// For how many more packets the peer counts as hasty: it asked for answers without delay. Java I2P
+    /// does when less than a third of its window is left, so in a large transfer with losses nearly always.
     hasty: u32,
     /// Packets received since the last acknowledgement.
     unacked: u32,

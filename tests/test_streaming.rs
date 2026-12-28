@@ -475,7 +475,7 @@ fn test_a_late_packet_is_not_called_missing_three_times() {
     assert!(wire.ends[0].poll(wire.now + 1).is_empty());
 }
 
-/// Regression: Java I2P asks for an answer without delay in most packets of a large transfer. We
+/// Regression: Java I2P asks for an answer without delay whenever its window is almost full. We
 /// answered every fourth packet and every closed gap at once, so when tunnels shuffled the packets a
 /// little it heard three times that one was missing, and sent up to a quarter again for nothing.
 #[test]
