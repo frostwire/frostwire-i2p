@@ -37,10 +37,17 @@ const MAX_AHEAD: u32 = 128;
 const CUBIC: (f64, f64) = (0.7, 0.4);
 /// How long an acknowledgement may wait for company, in milliseconds.
 const ACK_DELAY: u64 = 250;
+/// How long it waits when the peer asks for an answer without delay, in milliseconds, unless a
+/// sixteenth of the round trip is shorter. Tunnels shuffle packets that are sent together, so an answer
+/// to each would call many missing that are only late.
+const HASTY_DELAY: u64 = 60;
+/// For how many more packets that holds once the peer no longer asks. Java I2P leaves it out now and
+/// then, and our own streams ask only for a moment after a "stop".
+const HASTY_FOR: u32 = 32;
 /// How long nothing has to arrive before we call a packet missing again, in milliseconds, unless half
 /// a round trip is longer. Every time after the third it is twice as long, up to 16 times.
 const REMIND_AFTER: u64 = 1_000;
-/// Packets received after which an acknowledgement does not wait.
+/// Packets received after which an acknowledgement does not wait, unless the peer is hasty.
 const ACK_EVERY: u32 = 4;
 /// How far beyond the next expected packet we keep early ones.
 const MAX_EARLY: u32 = 256;
@@ -161,6 +168,9 @@ pub struct Stream {
     early: BTreeMap<u32, Packet>,
     /// When the next acknowledgement is due, in milliseconds.
     ack_at: Option<u64>,
+    /// For how many more packets the peer counts as hasty: it asked for answers without delay, as Java
+    /// I2P does in most packets of a large transfer.
+    hasty: u32,
     /// Packets received since the last acknowledgement.
     unacked: u32,
     /// Whether we asked the peer to stop.
@@ -247,6 +257,7 @@ impl Stream {
             expected: 0,
             early: BTreeMap::new(),
             ack_at: None,
+            hasty: 0,
             unacked: 0,
             choking: false,
             full: false,
@@ -424,11 +435,19 @@ impl Stream {
             }
         }
         // Java I2P takes a packet for lost when three acknowledgements call it missing. Tunnels make
-        // packets late, so these are never hurried; the one that says it came is.
+        // packets late, so these are not hurried; the one that says it came is. A hasty peer gets one
+        // answer to all that comes within a short time instead.
         let next = packet.seq == self.expected;
         let hurry =
             repeated || packet.has(CLOSE) || next && (self.unacked >= ACK_EVERY || !self.early.is_empty());
-        let due = if hurry { now } else { now + ACK_DELAY };
+        self.hasty = if packet.delay == Some(0) { HASTY_FOR } else { self.hasty.saturating_sub(1) };
+        let due = if self.hasty > 0 && !packet.has(CLOSE) {
+            now + self.rtt.map_or(0, |(mean, _)| whole(mean / 16.0)).min(HASTY_DELAY)
+        } else if hurry {
+            now
+        } else {
+            now + ACK_DELAY
+        };
         self.ack_at = Some(self.ack_at.map_or(due, |at| at.min(due)));
         if packet.seq >= self.expected && packet.seq < self.expected.saturating_add(MAX_EARLY) {
             self.early.entry(packet.seq).or_insert(packet);

@@ -4,7 +4,7 @@
 //! The streaming protocol: packets, and streams over a link that loses and reorders them.
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use i2p::data::{Hash, Keys};
 use i2p::streaming::packet::{CLOSE, NO_ACK, Packet, RESET, SYN};
@@ -473,6 +473,78 @@ fn test_a_late_packet_is_not_called_missing_three_times() {
     assert!((1..3).contains(&called_missing), "{called_missing} times");
     // Once it is there, we say so at once.
     assert!(wire.ends[0].poll(wire.now + 1).is_empty());
+}
+
+/// Regression: Java I2P asks for an answer without delay in most packets of a large transfer. We
+/// answered every fourth packet and every closed gap at once, so when tunnels shuffled the packets a
+/// little it heard three times that one was missing, and sent up to a quarter again for nothing.
+#[test]
+fn test_one_acknowledgement_answers_several_packets_of_java() {
+    let mut wire = Wire::new(0);
+    (wire.delay, wire.jitter) = (500, 1);
+    for _ in 0..60 {
+        wire.step();
+    }
+    let (to, from) = (wire.ends[0].id, wire.ends[1].id);
+    // Sent 5 ms apart, and each takes up to 50 ms longer than the fastest.
+    let mut arrivals: Vec<_> = (1..=120)
+        .map(|seq| {
+            let packet =
+                Packet { to, from, seq, delay: Some(0), payload: vec![0; 1000], ..Packet::default() };
+            (u64::from(seq) * 5 + wire.below(50), packet)
+        })
+        .collect();
+    arrivals.sort_by_key(|(at, _)| *at);
+    let (start, mut arrivals) = (wire.now + 1000, arrivals.into_iter().peekable());
+    let (mut answers, mut reports, mut waited, mut since) = (0, BTreeMap::new(), 0, None);
+    for at in 0..2000 {
+        while let Some((_, packet)) = arrivals.next_if(|(due, _)| *due == at) {
+            wire.ends[0].receive(packet, start + at);
+            since.get_or_insert(at);
+        }
+        for raw in wire.ends[0].poll(start + at) {
+            answers += 1;
+            waited = waited.max(at - since.take().unwrap());
+            for seq in Packet::decode(&raw, NOW).unwrap().nacks {
+                *reports.entry(seq).or_insert(0) += 1;
+            }
+        }
+    }
+    assert!(reports.values().all(|times| *times < 3), "{reports:?}");
+    assert!((8..20).contains(&answers), "{answers} answers");
+    assert!((40..=60).contains(&waited), "waited {waited} ms");
+}
+
+/// Our own streams ask for an answer without delay only for a moment, after a "stop". From then on a
+/// packet that is late must not be called missing in a hurry again.
+#[test]
+fn test_a_peer_that_no_longer_asks_is_not_hurried() {
+    let mut wire = Wire::new(0);
+    (wire.delay, wire.jitter) = (100, 1);
+    for _ in 0..60 {
+        wire.step();
+    }
+    let (to, from) = (wire.ends[0].id, wire.ends[1].id);
+    let packet = |seq, delay| Packet { to, from, seq, delay, payload: vec![0; 1000], ..Packet::default() };
+    let mut now = wire.now + 1000;
+    for (seq, delay) in [(1, Some(0))].into_iter().chain((2..=40).map(|seq| (seq, None))) {
+        wire.ends[0].receive(packet(seq, delay), now);
+        now += 20;
+        wire.ends[0].poll(now);
+    }
+    now += 1000;
+    wire.ends[0].poll(now);
+    // The first of these four comes last, 45 ms late.
+    let mut reports = 0;
+    for step in 0..60 {
+        if let Some(seq) = [(0, 42), (15, 43), (30, 44), (45, 41)].iter().find(|(at, _)| *at == step) {
+            wire.ends[0].receive(packet(seq.1, None), now + step);
+        }
+        for raw in wire.ends[0].poll(now + step) {
+            reports += usize::from(Packet::decode(&raw, NOW).unwrap().nacks.contains(&41));
+        }
+    }
+    assert_eq!(reports, 0);
 }
 
 /// After a burst of losses nothing new comes, so nothing to acknowledge. Java I2P still waits for
