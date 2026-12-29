@@ -32,9 +32,22 @@ struct Bridge {
 
 impl Bridge {
     fn new(name: &str) -> Self {
-        Self::with_udp(name, None)
+        Self::start(name, None).unwrap()
     }
-    fn with_udp(name: &str, udp: Option<SocketAddr>) -> Self {
+
+    /// With SAM over UDP, and its address. Another test can take the port between our choice and the bind.
+    fn with_udp(name: &str) -> (Self, SocketAddr) {
+        for _ in 0..50 {
+            let at = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            match Self::start(name, Some(at)) {
+                Err(i2p::Error::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                started => return (started.unwrap(), at),
+            }
+        }
+        panic!("no free UDP port");
+    }
+
+    fn start(name: &str, udp: Option<SocketAddr>) -> i2p::Result<Self> {
         let dir = std::env::temp_dir().join(format!("i2p-sam-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let runtime =
@@ -42,7 +55,7 @@ impl Bridge {
         let (commands, mut receiver) = tokio::sync::mpsc::channel(1024);
         let at = "127.0.0.1:0".parse().unwrap();
         let handle = Handle::new(commands);
-        let at = runtime.block_on(sam::listen_udp(at, udp, handle.clone(), &dir)).unwrap();
+        let at = runtime.block_on(sam::listen_udp(at, udp, handle.clone(), &dir))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let driver = std::thread::spawn(move || {
@@ -57,7 +70,7 @@ impl Bridge {
                 std::thread::sleep(Duration::from_micros(500));
             }
         });
-        Self { handle, at, dir, stop, driver: Some(driver), runtime }
+        Ok(Self { handle, at, dir, stop, driver: Some(driver), runtime })
     }
 
     fn client(&self) -> Client {
@@ -333,8 +346,7 @@ fn test_udp_forwarding_headers_and_binary_body() {
     use std::net::UdpSocket;
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
     client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let at = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let bridge = Bridge::with_udp("samudp", Some(at));
+    let (bridge, at) = Bridge::with_udp("samudp");
     let mut sender = bridge.client();
     assert!(sender.ask("SESSION CREATE STYLE=DATAGRAM ID=send DESTINATION=TRANSIENT").contains("RESULT=OK"));
     let mut receiver = bridge.raw();
@@ -641,8 +653,7 @@ fn test_no_listener_accepts_a_public_bind() {
 #[test]
 fn test_sam_rejects_bad_datagram_options_and_udp_targets() {
     use std::net::UdpSocket;
-    let at = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let bridge = Bridge::with_udp("malformed", Some(at));
+    let (bridge, at) = Bridge::with_udp("malformed");
     let mut c = bridge.client();
     for options in [
         "HOST=10.0.0.1 PORT=80",
@@ -755,12 +766,6 @@ fn test_a_destination_is_refused_while_it_is_in_use_and_free_again_after() {
     assert!(again.ask(&create("c")).contains("RESULT=OK"));
 }
 
-/// A SAM 3.3 bridge with UDP, and the address its datagrams go to.
-fn bridge33(name: &str) -> (Bridge, SocketAddr) {
-    let at = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    (Bridge::with_udp(name, Some(at)), at)
-}
-
 /// A PRIMARY session without subsessions, and its destination.
 fn primary(bridge: &Bridge, id: &str, style: &str) -> (Client, String) {
     let mut control = bridge.raw();
@@ -794,7 +799,7 @@ fn added(control: &mut Client, options: &str) {
 /// What a torrent client with a DHT does: streams, signed and raw datagrams, one destination.
 #[test]
 fn test_one_destination_carries_streams_and_datagrams() {
-    let (bridge, sam_udp) = bridge33("primary");
+    let (bridge, sam_udp) = Bridge::with_udp("primary");
     let (signed, signed_port) = udp_client();
     let (raw, raw_port) = udp_client();
     let (mut server, address) = primary(&bridge, "server", "PRIMARY");
@@ -828,7 +833,7 @@ fn test_one_destination_carries_streams_and_datagrams() {
 /// Each subsession gets what its listen port and protocol say; port 0 gets the rest.
 #[test]
 fn test_subsessions_are_told_apart_by_protocol_and_port() {
-    let (bridge, sam_udp) = bridge33("routing");
+    let (bridge, sam_udp) = Bridge::with_udp("routing");
     let (mut server, address) = primary(&bridge, "server", "PRIMARY");
     let (one, one_port) = udp_client();
     let (rest, rest_port) = udp_client();
@@ -859,7 +864,7 @@ fn test_subsessions_are_told_apart_by_protocol_and_port() {
 
 #[test]
 fn test_a_removed_subsession_ends_and_leaves_the_others() {
-    let (bridge, sam_udp) = bridge33("removed");
+    let (bridge, sam_udp) = Bridge::with_udp("removed");
     let (mut server, address) = primary(&bridge, "server", "PRIMARY");
     let (socket, port) = udp_client();
     added(&mut server, "STYLE=STREAM ID=gone FROM_PORT=1");
@@ -905,7 +910,7 @@ fn test_a_removed_subsession_ends_and_leaves_the_others() {
 
 #[test]
 fn test_subsession_commands_that_are_refused() {
-    let (bridge, _) = bridge33("refused");
+    let (bridge, _) = Bridge::with_udp("refused");
     let mut old = bridge.client();
     let create = "SESSION CREATE STYLE=PRIMARY ID=old DESTINATION=TRANSIENT";
     assert!(old.ask(create).contains("RESULT=I2P_ERROR"), "needs 3.3");
@@ -981,7 +986,7 @@ fn test_a_plain_raw_session_hears_only_its_own_protocol() {
 /// Regression: a session may not grow without bounds.
 #[test]
 fn test_subsessions_are_limited() {
-    let (bridge, _) = bridge33("many");
+    let (bridge, _) = Bridge::with_udp("many");
     let (mut control, _) = primary(&bridge, "main", "PRIMARY");
     let ok = (1..=100)
         .filter(|port| {
@@ -997,7 +1002,7 @@ fn test_subsessions_are_limited() {
 /// the socket after that.
 #[test]
 fn test_a_client_that_is_gone_does_not_end_udp_for_the_others() {
-    let (bridge, sam_udp) = bridge33("gone");
+    let (bridge, sam_udp) = Bridge::with_udp("gone");
     let (gone, gone_port) = udp_client();
     let (stays, stays_port) = udp_client();
     let (mut server, address) = primary(&bridge, "server", "PRIMARY");
