@@ -15,6 +15,7 @@ and the tests on macOS and Windows too.
 
 - Tests live in `tests/`. `tests/common` holds hops, gateways and floodfills written from the
   specifications, not from this crate, and a network of them in memory.
+- Speed tests count work or compare workloads on the same machine. Avoid fixed time limits.
 - A bug gets a test that fails without the fix.
 - Fuzzing: `make fuzz TARGET=i2np FUZZ_SECONDS=600`, then `make fuzz-cmin TARGET=i2np` before
   committing the corpus, then `make fuzz-clean`. `examples/fuzz_seeds.rs` writes valid inputs.

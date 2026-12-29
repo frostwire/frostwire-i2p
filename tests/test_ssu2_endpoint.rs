@@ -4,8 +4,10 @@
 //! SSU2 endpoints that exchange datagrams in memory: dials with and without a token, lost
 //! handshake packets, refusals, sessions that end, and peer tests behind firewalls and NATs.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use i2p::Reachability;
 use i2p::crypto::{KeyPair, random};
@@ -19,6 +21,7 @@ use i2p::transport::ssu2::header::{self, Header, nonce_ids};
 use i2p::transport::ssu2::peer_test::{Context, endpoint_bytes, parse, signed_part};
 use i2p::transport::ssu2::relay::{Relays, parse_request};
 use i2p::transport::ssu2::session::{Event, Session};
+use i2p::transport::ssu2::sessions::{Links, Listed};
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -1528,14 +1531,36 @@ fn test_old_peer_test_messages_are_refused() {
 
 #[test]
 fn test_polling_the_relays_stays_cheap_with_many_sessions_and_tags() {
+    struct Counted {
+        sessions: Vec<Listed>,
+        lookups: Cell<usize>,
+        scans: Cell<usize>,
+    }
+
+    impl Links for Counted {
+        fn link(&self, id: u64) -> Option<(Hash, SocketAddr)> {
+            self.lookups.set(self.lookups.get() + 1);
+            self.sessions.link(id)
+        }
+
+        fn links(&self) -> Box<dyn Iterator<Item = Listed> + '_> {
+            self.scans.set(self.scans.get() + 1);
+            self.sessions.links()
+        }
+    }
+
     let node = Node::helper(1);
-    let sessions: Vec<(u64, Hash, SocketAddr)> = (0..1_100).map(|id| (id, Hash(random()), at(1))).collect();
+    let links = Counted {
+        sessions: (0..1_100).map(|id| (id, Hash(random()), at(1))).collect(),
+        lookups: Cell::new(0),
+        scans: Cell::new(0),
+    };
     let infos = std::collections::HashMap::new();
     let context = |now| Context {
         keys: &node.identity,
         us: node.hash,
         now,
-        sessions: &sessions,
+        sessions: &links,
         infos: &infos,
         address: None,
         reachable: true,
@@ -1543,21 +1568,32 @@ fn test_polling_the_relays_stays_cheap_with_many_sessions_and_tags() {
         route: &|at| at,
     };
     let mut relays = Relays::default();
-    for (id, ..) in sessions.iter().rev().take(256) {
-        relays.in_session(&context(NOW), *id, Block::RelayTagRequest);
+    for (id, ..) in links.sessions.iter().rev().take(256) {
+        assert!(!relays.in_session(&context(NOW), *id, Block::RelayTagRequest).is_empty());
     }
-    // One second of a busy driver. Looking through all sessions for each tag took about 1 s here.
-    let started = std::time::Instant::now();
-    for _ in 0..30 {
-        for n in 0..1_000 {
+    // One second of a busy driver should cost one sweep and no per-tag lookups.
+    links.scans.set(0);
+    links.lookups.set(0);
+    for n in 0..1_000 {
+        for _ in 0..30 {
             relays.poll(&context(NOW + n));
         }
     }
-    assert!(started.elapsed() < std::time::Duration::from_millis(300), "{:?}", started.elapsed());
+    assert_eq!(links.scans.get(), 1);
+    assert_eq!(links.lookups.get(), 0);
 }
 
 #[test]
 fn test_idle_sessions_cost_next_to_nothing_while_one_is_busy() {
+    fn round(endpoint: &mut Endpoint, now: u64) -> Duration {
+        let started = Instant::now();
+        for _ in 0..2_000 {
+            assert!(endpoint.wakeup(now) > now);
+            assert!(endpoint.poll(now).is_empty());
+        }
+        started.elapsed()
+    }
+
     const IDLE: u8 = 200;
     let mut net = Net::of((1..=IDLE).map(Node::new).collect());
     for other in 1..usize::from(IDLE) {
@@ -1567,15 +1603,15 @@ fn test_idle_sessions_cost_next_to_nothing_while_one_is_busy() {
         }
     }
     net.run(3_000, |_| true);
-    let (now, hub) = (net.now, &mut net.nodes[0].endpoint);
-    assert_eq!(hub.sessions(), usize::from(IDLE) - 1);
-    // What a driver does for each datagram. Looking at every session took 1.6 s here.
-    let started = std::time::Instant::now();
-    for _ in 0..300_000 {
-        assert!(hub.wakeup(now) > now);
-        assert!(hub.poll(now).is_empty());
+    assert_eq!(net.nodes[0].endpoint.sessions(), usize::from(IDLE) - 1);
+    assert_eq!(net.nodes[1].endpoint.sessions(), 1);
+    // Alternate short rounds and take the best of each to discount scheduler interruptions.
+    let (mut hub, mut peer) = (Duration::MAX, Duration::MAX);
+    for _ in 0..15 {
+        hub = hub.min(round(&mut net.nodes[0].endpoint, net.now));
+        peer = peer.min(round(&mut net.nodes[1].endpoint, net.now));
     }
-    assert!(started.elapsed() < std::time::Duration::from_millis(300), "{:?}", started.elapsed());
+    assert!(hub < 3 * peer, "hub {hub:?}, peer {peer:?}");
 }
 
 #[test]
