@@ -9,9 +9,9 @@ FUZZ_SECONDS?=60
 # No `unsafe` here, so AddressSanitizer would only slow the fuzzers down.
 # Without --target, a prebuilt cargo-fuzz on Linux builds for the musl target it was made for itself.
 FUZZ_FLAGS=-s none --target $(shell rustc -vV | sed -n 's/^host: //p')
-# Ratchet: the measured coverage, rounded down. Only ever raise these (docs/ENGINEERING.md).
-COVERAGE_LINES?=90
-COVERAGE_FUNCTIONS?=90
+# Ratchet: at least 2 points below what CI measures on Linux. Only ever raise these (docs/ENGINEERING.md).
+COVERAGE_LINES?=93
+COVERAGE_FUNCTIONS?=93
 COVERAGE_REGIONS?=90
 COVERAGE_DIR=target/coverage
 # The modules that are not `#[doc(hidden)]`.
