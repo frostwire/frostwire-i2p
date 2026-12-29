@@ -72,7 +72,7 @@ jobs:
         run: cat target/coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
 
   fuzz:
-    # Builds every target and replays the corpora. Fuzzing itself is done by hand: `make fuzz`.
+    # Builds every target and replays the corpora. fuzz.yml fuzzes them weekly.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

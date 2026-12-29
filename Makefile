@@ -1,6 +1,6 @@
 # Created by Angel Leon (@gubatron)
 # Makefile of frostwire-i2p. `make gates` is what CI runs; every CI step is one of these targets.
-.PHONY: help fmt fmt-check clippy test doc doc-examples msrv deny coverage gates release release-test fuzz-build fuzz-replay fuzz fuzz-cmin fuzz-clean package-check live load clean-coverage
+.PHONY: help fmt fmt-check clippy test doc doc-examples msrv deny coverage gates release release-test fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin fuzz-clean package-check live load clean-coverage
 
 default: help
 CARGO_CMD=/usr/bin/env cargo
@@ -53,8 +53,9 @@ doc-examples: ## Fail if a public item of the supported API has no compiled exam
 msrv: ## Type-check on the minimum supported Rust version
 	$(CARGO_CMD) +$(MSRV) check --all-targets --locked
 
-deny: ## Advisories, licences, bans and sources (deny.toml)
+deny: ## Advisories, licences, bans and sources (deny.toml); advisories and sources of fuzz/ too
 	cargo deny --locked check
+	cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories sources
 
 coverage: ## Tests under instrumentation; fails under the floors
 	mkdir -p $(COVERAGE_DIR)
@@ -68,6 +69,9 @@ gates: fmt-check clippy test doc doc-coverage doc-examples release-test ## The c
 
 fuzz-build: ## Build every fuzz target (nightly, cargo-fuzz)
 	$(CARGO_CMD) +nightly fuzz build $(FUZZ_FLAGS)
+
+fuzz-targets: ## List the fuzz targets as a JSON array (fuzz.yml reads it)
+	@$(CARGO_CMD) +nightly fuzz list | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))'
 
 fuzz-replay: ## Run each committed corpus once
 	for t in $$($(CARGO_CMD) +nightly fuzz list); do $(CARGO_CMD) +nightly fuzz run $(FUZZ_FLAGS) $$t fuzz/corpus/$$t -- -runs=0 || exit 1; done

@@ -17,6 +17,9 @@ and the tests on macOS and Windows too.
   specifications, not from this crate, and a network of them in memory.
 - Speed tests count work or compare workloads on the same machine. Avoid fixed time limits.
 - A bug gets a test that fails without the fix.
+- `audit.yml` runs `make deny` daily, `fuzz.yml` fuzzes every target for five minutes weekly. A red run
+  comes first: reproduce the uploaded crash file with `cargo +nightly fuzz run TARGET FILE`, then fix it
+  with a test that failed before.
 - Fuzzing: `make fuzz TARGET=i2np FUZZ_SECONDS=600`, then `make fuzz-cmin TARGET=i2np` before
   committing the corpus, then `make fuzz-clean`. `examples/fuzz_seeds.rs` writes valid inputs.
 - Live checks: `make live`. It asks reseed hosts only when fewer than 40 routers are known; keep its
