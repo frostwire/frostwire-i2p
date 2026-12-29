@@ -3,6 +3,7 @@
 
 //! A home gateway on loopback that speaks UPnP, written from the specifications.
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,9 +27,23 @@ pub const DESCRIPTION: &str = r#"<?xml version="1.0"?>
  </device>
 </root>"#;
 
+/// How the gateway ends each HTTP answer.
+#[derive(Clone, Copy, Default)]
+pub enum Reply {
+    /// Close after the answer.
+    #[default]
+    Close,
+    /// Send a length and wait for the client to close.
+    Length,
+    /// Send chunks and wait for the client to close.
+    Chunked,
+}
+
 /// What the fake gateway was asked.
 #[derive(Default)]
 pub struct Asked {
+    /// Framing for the description and all SOAP calls.
+    pub reply: Reply,
     /// Each call: the action and the lease asked for.
     pub calls: Mutex<Vec<String>>,
     /// How many more calls fail, as while a gateway restarts.
@@ -106,12 +121,24 @@ async fn serve(external: &'static str, asked: Arc<Asked>, refusing: bool) -> Soc
                 let protocol =
                     element(&text, "NewProtocol").map_or_else(String::new, |name| format!(" {name}"));
                 asked.calls.lock().unwrap().push(format!("{action}{protocol}{lease}"));
-                // Chunked, as many gateways answer.
-                let answer = format!(
-                    "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
-                    body.len()
-                );
+                let answer = match asked.reply {
+                    Reply::Close => format!("HTTP/1.1 {status} X\r\n\r\n{body}"),
+                    Reply::Length => {
+                        format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    }
+                    Reply::Chunked => {
+                        let mut answer = format!("HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n");
+                        if !body.is_empty() {
+                            write!(answer, "{:x}\r\n{body}\r\n", body.len()).unwrap();
+                        }
+                        answer.push_str("0\r\n\r\n");
+                        answer
+                    }
+                };
                 socket.write_all(answer.as_bytes()).await.unwrap();
+                if !matches!(asked.reply, Reply::Close) {
+                    let _ = socket.read(&mut buffer).await;
+                }
             });
         }
     });

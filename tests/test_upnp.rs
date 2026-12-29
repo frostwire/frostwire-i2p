@@ -9,11 +9,11 @@ mod common;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use common::igd::{Asked, DESCRIPTION, gateway};
+use common::igd::{Asked, DESCRIPTION, Reply, gateway};
 
 use i2p::upnp::{
-    Protocol, Url, add_mapping, control_url, delete_mapping, element, external_address, fault, find_gateway,
-    http_body, location, only_permanent, parse_url,
+    HttpProgress, Protocol, Url, add_mapping, control_url, delete_mapping, element, external_address, fault,
+    find_gateway, http_body, http_progress, location, only_permanent, parse_url,
 };
 use tokio::net::UdpSocket;
 
@@ -77,6 +77,31 @@ fn test_http_answers_plain_and_chunked() {
 }
 
 #[test]
+fn test_when_an_http_answer_is_complete() {
+    for (response, complete, body) in [
+        ("Content-Length: 2\r\n\r", false, None),
+        ("Content-Length: 2\r\n\r\no", false, Some("o")),
+        ("Content-Length: 2\r\n\r\nok", true, Some("ok")),
+        ("content-length: 2\r\n\r\nokmore", true, Some("ok")),
+        ("Content-Length: +2\r\n\r\nokmore", false, Some("okmore")),
+        ("Content-Length: bad\r\n\r\nok", false, Some("ok")),
+        ("Connection: close\r\n\r\nok", false, Some("ok")),
+        ("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", false, None),
+        ("Transfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n2\r\nok\r\n0\r\n", true, Some("ok")),
+    ] {
+        let answer = format!("HTTP/1.1 200 OK\r\n{response}");
+        let bytes = answer.as_bytes();
+        let mut progress = HttpProgress::Headers;
+        for end in 1..=bytes.len() {
+            progress = http_progress(&bytes[..end], progress);
+        }
+        assert_eq!(progress == HttpProgress::Complete, complete, "{response:?}");
+        assert_eq!(http_progress(bytes, HttpProgress::Headers), progress);
+        assert_eq!(http_body(bytes), body.map(|text| (200, text.as_bytes().to_vec())));
+    }
+}
+
+#[test]
 fn test_soap_values_and_faults() {
     let answer =
         "<s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress> 11.22.33.44 </NewExternalIPAddress>";
@@ -89,12 +114,27 @@ fn test_soap_values_and_faults() {
 }
 
 #[test]
+fn test_gateway_keeps_open_after_content_length() {
+    check_gateway(Reply::Length);
+}
+
+#[test]
+fn test_gateway_keeps_open_after_last_chunk() {
+    check_gateway(Reply::Chunked);
+}
+
+#[test]
 fn test_a_gateway_is_found_asked_and_told_to_forward_a_port() {
+    check_gateway(Reply::Close);
+}
+
+fn check_gateway(reply: Reply) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let asked = Arc::new(Asked::default());
+    let asked = Arc::new(Asked { reply, ..Asked::default() });
     runtime.block_on(async {
         let ssdp = gateway("11.22.33.44", asked.clone()).await;
-        let found = find_gateway(ssdp).await.unwrap();
+        let found =
+            find_gateway(ssdp).await.expect("gateway sent its description but discovery returned None");
         assert_eq!(found.service, "urn:schemas-upnp-org:service:WANIPConnection:1");
         assert_eq!((found.control.path.as_str(), found.local), ("/ctl/IPConn", Ipv4Addr::LOCALHOST));
         assert_eq!(external_address(&found).await.unwrap(), Ipv4Addr::new(11, 22, 33, 44));

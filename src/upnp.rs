@@ -146,34 +146,97 @@ pub fn control_url(description: &str, origin: &Url) -> Option<(String, Url)> {
     SERVICES.get(rank).map(|service| ((*service).to_owned(), url))
 }
 
-/// Splits an HTTP answer into its status code and body, undoing chunked transfer encoding.
-pub fn http_body(answer: &[u8]) -> Option<(u16, Vec<u8>)> {
+enum Framing {
+    Chunked,
+    Plain(Option<usize>),
+}
+
+fn http_parts(answer: &[u8]) -> Option<(u16, Framing, &[u8])> {
     let split = answer.windows(4).position(|window| window == b"\r\n\r\n")?;
     let head = std::str::from_utf8(answer.get(..split)?).ok()?;
     let body = answer.get(split.checked_add(4)?..)?;
     let mut lines = head.split("\r\n");
     let status = lines.next()?.split(' ').nth(1)?.parse().ok()?;
-    let chunked = lines.any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.trim().eq_ignore_ascii_case("chunked")
-        })
-    });
-    if !chunked {
-        return Some((status, body.to_vec()));
+    let mut length = None;
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        let value = value.trim();
+        if name.trim().eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked") {
+            return Some((status, Framing::Chunked, body));
+        }
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            length = value.parse().ok().filter(|_| value.bytes().all(|b| b.is_ascii_digit()));
+        }
+    }
+    Some((status, Framing::Plain(length), body))
+}
+
+// The data range relative to the start of this chunk. An empty range is the last chunk.
+fn chunk(rest: &[u8]) -> Option<std::ops::Range<usize>> {
+    let end = rest.windows(2).position(|window| window == b"\r\n")?;
+    let size = std::str::from_utf8(rest.get(..end)?).ok()?;
+    let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
+    let start = end.checked_add(2)?;
+    Some(start..start.checked_add(size)?)
+}
+
+/// What to wait for as the gateway's HTTP answer grows.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub enum HttpProgress {
+    /// The end of the headers.
+    #[default]
+    Headers,
+    /// The declared end of the body, counted from the start of the answer.
+    Length(usize),
+    /// The next chunk size at this offset in the answer.
+    Chunk(usize),
+    /// Only closing the connection can end this answer.
+    Close,
+    /// The whole answer has arrived.
+    Complete,
+}
+
+/// Checks the accumulated answer, skipping chunks whose sizes we already know.
+pub fn http_progress(answer: &[u8], mut next: HttpProgress) -> HttpProgress {
+    use HttpProgress::{Chunk, Close, Complete, Headers, Length};
+    loop {
+        next = match next {
+            Headers => {
+                let Some((_, framing, body)) = http_parts(answer) else { return Headers };
+                let start = answer.len().saturating_sub(body.len());
+                match framing {
+                    Framing::Chunked => Chunk(start),
+                    Framing::Plain(Some(size)) => Length(start.saturating_add(size)),
+                    Framing::Plain(None) => Close,
+                }
+            }
+            Length(end) if answer.len() >= end => Complete,
+            Chunk(at) => {
+                let Some(data) = answer.get(at..).and_then(chunk) else { return Chunk(at) };
+                if data.is_empty() {
+                    return Complete;
+                }
+                Chunk(at.saturating_add(data.end).saturating_add(2))
+            }
+            other => return other,
+        };
+    }
+}
+
+/// Splits an HTTP answer into its status code and body, undoing chunked transfer encoding.
+pub fn http_body(answer: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let (status, framing, mut body) = http_parts(answer)?;
+    if let Framing::Plain(length) = framing {
+        // Keep a short answer on EOF, as for gateways that send no length.
+        return Some((status, length.and_then(|n| body.get(..n)).unwrap_or(body).to_vec()));
     }
     let mut out = Vec::new();
-    let mut rest = body;
     loop {
-        let end = rest.windows(2).position(|window| window == b"\r\n")?;
-        let size = std::str::from_utf8(rest.get(..end)?).ok()?;
-        let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
-        let start = end.checked_add(2)?;
-        if size == 0 {
+        let data = chunk(body)?;
+        if data.is_empty() {
             return Some((status, out));
         }
-        out.extend_from_slice(rest.get(start..start.checked_add(size)?)?);
-        rest = rest.get(start.checked_add(size)?.checked_add(2)?..)?;
+        out.extend_from_slice(body.get(data.clone())?);
+        body = body.get(data.end.checked_add(2)?..)?;
     }
 }
 
@@ -225,7 +288,14 @@ async fn http(url: &Url, method: &str, headers: &str, body: &str) -> Result<(u16
         socket.write_all(request.as_bytes()).await?;
         let mut answer = Vec::new();
         let limit = u64::try_from(MAX_RESPONSE).unwrap_or(u64::MAX);
-        (&mut socket).take(limit).read_to_end(&mut answer).await?;
+        let mut reader = socket.take(limit);
+        let mut progress = HttpProgress::Headers;
+        while reader.read_buf(&mut answer).await? != 0 {
+            progress = http_progress(&answer, progress);
+            if progress == HttpProgress::Complete {
+                break;
+            }
+        }
         let (status, body) = http_body(&answer).ok_or(Error::Invalid("HTTP answer of the gateway"))?;
         Ok((status, String::from_utf8_lossy(&body).into_owned(), local))
     };

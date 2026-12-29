@@ -273,8 +273,9 @@
 //! To be useful, a router must also be reachable. Once it has met others, it listens on a port of its
 //! own ([`Config::listen`], [`Config::port`]) and finds out where others can dial it
 //! ([`Config::upnp`]): at its own address if that is public, or at the home gateway's, which it asks
-//! with UPnP to forward the port, and to stop again when the router stops. Behind a gateway without
-//! UPnP, you can forward the port by hand and give it to [`Config::incoming`].
+//! with UPnP to forward the port, and to stop again when the router stops. This also works when the
+//! gateway keeps the connection open after a complete reply. Behind a gateway without UPnP,
+//! you can forward the port by hand and give it to [`Config::incoming`].
 //!
 //! Over UDP, a configured or mapped address is advertised until a test finds it unreachable.
 //! Addresses learned from other routers and IPv6 addresses require a successful test first.

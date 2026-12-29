@@ -1,5 +1,7 @@
 0.1.9 unreleased
 
+  - UPnP port forwarding now works with home routers that keep the connection open after replying.
+
   - A stream from a Java I2P router no longer stops for ever once our side was slow to read. Java goes
     on only when a packet says so; we just stopped saying "stop".
 
