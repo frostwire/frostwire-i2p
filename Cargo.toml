@@ -64,7 +64,6 @@ sha2 = "0.11"
 # Already in the tree through Tokio; for an IPv6 socket that leaves IPv4 to its own.
 socket2 = "0.6"
 siphasher = { version = "1", default-features = false }
-subtle = "2.6"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "fs", "macros"] }
 # `ureq/rustls` would bring aws-lc, a second and much larger crypto library in C, next to ring.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

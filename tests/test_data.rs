@@ -451,7 +451,7 @@ fn test_a_full_netdb_makes_room_for_newer_routers() {
         number += 1;
     }
     let full = netdb.len();
-    assert!(full >= 1000, "{full}");
+    assert_eq!(full, 4000, "beyond 5000 routers, Java I2P drops router infos after an hour");
     let options = Mapping::of(&[("netId", "2"), ("caps", "PR"), ("router.version", "0.9.71")]);
     let newer = describe(&Keys::router(), number + 1, "PR");
     let newer = RouterInfo::create(&Keys::router(), NOW_MS + 1000, newer.addresses(), &options).unwrap();

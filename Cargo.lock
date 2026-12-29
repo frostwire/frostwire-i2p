@@ -337,7 +337,6 @@ dependencies = [
  "sha2",
  "siphasher",
  "socket2",
- "subtle",
  "tokio",
  "ureq",
  "x25519-dalek",

@@ -13,7 +13,6 @@ use chacha20poly1305::aead::{AeadInOut, Tag};
 use getrandom::rand_core::UnwrapErr;
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -72,11 +71,6 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
         hasher.update(part);
     }
     hasher.finalize().into()
-}
-
-/// Whether two byte strings are equal, in time that depends only on their lengths.
-pub fn equal(a: &[u8], b: &[u8]) -> bool {
-    a.ct_eq(b).into()
 }
 
 /// HKDF-SHA256 with one 32-byte output.

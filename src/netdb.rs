@@ -28,8 +28,6 @@ const MAX_ROUTERS: usize = 4000;
 const MIN_AGE_LIMIT: u64 = 3_600_000;
 /// Java I2P keeps router infos for 1 h + 26 h x this / (routers known + 1).
 const AGE_LIMIT_ROUTERS: u64 = 90;
-/// Beyond this many routers, router infos are kept for [`MIN_AGE_LIMIT`].
-const MANY_ROUTERS: usize = 5000;
 /// Older than this, a router info that says nobody can dial the router, or that has no address or
 /// only introducers, is of no use, in milliseconds.
 const OLD_UNREACHABLE: u64 = 54 * 60_000;
@@ -167,15 +165,14 @@ impl NetDb {
     }
 
     /// How old a router info may be: 14 days while we know few routers, 27 hours in our first hour,
-    /// then as in Java I2P 1 h + 26 h x 90 / (routers + 1), and 1 h beyond 5000 routers.
+    /// then as in Java I2P 1 h + 26 h x 90 / (routers + 1). Java I2P's limit of 1 h beyond 5000 routers
+    /// is left out: we never hold more than [`MAX_ROUTERS`].
     fn age_limit(&self, now: u64) -> u64 {
         let known = self.routers.len();
         if known < POOR {
             MAX_AGE_WHEN_POOR
         } else if now.saturating_sub(self.started) < SETTLED {
             MAX_AGE
-        } else if known > MANY_ROUTERS {
-            MIN_AGE_LIMIT
         } else {
             let scaled = (MAX_AGE - MIN_AGE_LIMIT) * AGE_LIMIT_ROUTERS / (known as u64 + 1);
             MAX_AGE.min(MIN_AGE_LIMIT + scaled)
