@@ -7,6 +7,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A new minor or major version waits two weeks, so others find its problems
+    # first. Security updates never wait.
+    cooldown:
+      default-days: 3
+      semver-minor-days: 14
+      semver-major-days: 14
     # Patch and minor updates arrive as one pull request; majors stay separate
     # because they are the ones that need reading.
     groups:
@@ -16,6 +22,10 @@ updates:
     directory: /fuzz
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
+      semver-minor-days: 14
+      semver-major-days: 14
     groups:
       minor-and-patch:
         update-types: [minor, patch]

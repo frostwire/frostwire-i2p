@@ -52,6 +52,8 @@ dsa = { version = "0.7", default-features = false }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 # Pinned: one release and one author so far. See DEPENDENCIES.md before moving it.
 elligator2 = "=0.1.0"
+# Held at 1.1.11 in both lock files until 2027-01-10: 1.2.0 (2026-12-27) brings two
+# new crates, sirocco and adler32furious. Read them before moving.
 flate2 = "1"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 hkdf = "0.13"
