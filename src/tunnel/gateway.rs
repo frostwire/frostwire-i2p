@@ -4,11 +4,6 @@
 //! Cutting I2NP messages into tunnel cells at the gateway, and putting them together at the end.
 //!
 //! See <https://i2p.net/en/docs/specs/tunnel-message/>.
-#![expect(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    reason = "Cell space and fragment offsets."
-)]
 
 use std::collections::HashMap;
 
@@ -75,8 +70,10 @@ impl Packer {
                 0x40
             }
         };
-        let whole = 1 + target.len() + 2 + message.len();
-        let room = CAPACITY - self.current.len();
+        let invalid = || Error::Invalid("message length for a tunnel");
+        let header = target.len().checked_add(3).ok_or_else(invalid)?;
+        let whole = header.checked_add(message.len()).ok_or_else(invalid)?;
+        let room = CAPACITY.checked_sub(self.current.len()).ok_or_else(invalid)?;
         if whole <= room {
             self.current.put_u8(kind);
             self.current.put(&target);
@@ -84,13 +81,14 @@ impl Packer {
             self.current.put(message);
             return Ok(());
         }
-        let header = 1 + target.len() + 4 + 2;
-        if whole <= CAPACITY || room < header + MIN_FIRST_FRAGMENT {
+        // A fragmented message also needs a four-byte ID.
+        let space = room.saturating_sub(header).saturating_sub(4);
+        if whole <= CAPACITY || space < MIN_FIRST_FRAGMENT {
             self.close();
             return self.push(delivery, message);
         }
         let id = random_id();
-        let (first, mut rest) = message.split_at(room - header);
+        let (first, mut rest) = message.split_at_checked(space).ok_or_else(invalid)?;
         self.current.put_u8(kind | 0x08);
         self.current.put(&target);
         self.current.put_u32(id);
@@ -120,14 +118,16 @@ impl Packer {
             return;
         }
         let mut cell = [0; TUNNEL_DATA_LEN];
-        let start = TUNNEL_DATA_LEN - self.current.len();
-        random_fill(&mut cell[..start]);
+        let Some(start) = TUNNEL_DATA_LEN.checked_sub(self.current.len()) else { return };
+        let Some((prefix, data)) = cell.split_at_mut_checked(start) else { return };
+        random_fill(prefix);
+        let Some((marker, padding)) = prefix.get_mut(20..).and_then(<[_]>::split_last_mut) else { return };
         // The padding must not contain zeros: the first zero marks the start of the data.
-        for byte in &mut cell[20..start - 1] {
+        for byte in padding {
             *byte = (*byte).max(1);
         }
-        cell[start - 1] = 0;
-        cell[start..].copy_from_slice(&self.current);
+        *marker = 0;
+        data.copy_from_slice(&self.current);
         let checksum = sha256(&[&self.current, &cell[..16]]);
         cell[16..20].copy_from_slice(&checksum[..4]);
         self.cells.push(cell);

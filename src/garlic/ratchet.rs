@@ -6,16 +6,14 @@
 //! See <https://i2p.net/en/docs/specs/ecies/>. The first side sends *New Session* messages until
 //! the other answers with a *New Session Reply*; from then on every message costs one symmetric
 //! key, found by an eight-byte tag. [`Sessions`] holds all sessions of one local destination.
-#![expect(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    reason = "Tag prefixes, key numbers and session windows."
-)]
+
+mod keys;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use zeroize::Zeroize as _;
 
+use self::keys::Ratchet;
 use super::{Clove, NextKey, Payload, Target};
 use crate::crypto::{HiddenKeyPair, Key, KeyPair, Noise, hkdf1, hkdf2, open, seal};
 use crate::data::Hash;
@@ -107,12 +105,12 @@ impl TagSet {
     /// The next message's number, tag and key.
     pub fn advance(&mut self) -> Option<(u16, [u8; 8], Key)> {
         let number = u16::try_from(self.next).ok().filter(|_| self.next < MAX_MESSAGES)?;
-        self.next += 1;
+        self.next = self.next.checked_add(1)?;
         let (tag_chain, tag) = hkdf2(&self.tag_chain, &*self.tag_constant, "SessionTagKeyGen");
         let (key_chain, key) = hkdf2(&self.key_chain, &[], "SymmetricRatchet");
         self.tag_chain = tag_chain;
         self.key_chain = key_chain;
-        Some((number, std::array::from_fn(|at| tag[at]), key))
+        Some((number, *tag.first_chunk()?, key))
     }
 
     /// The tag set that follows this one after a Diffie-Hellman exchange.
@@ -194,25 +192,6 @@ struct Offer {
     since: u64,
 }
 
-/// Our half of the Diffie-Hellman ratchet in one direction.
-#[derive(Default)]
-struct Ratchet {
-    /// Our newest key and its number.
-    ours: Option<(u16, KeyPair)>,
-    /// The peer's newest key and its number.
-    theirs: Option<(u16, [u8; 32])>,
-}
-
-impl Ratchet {
-    /// Both keys' shared secret and the number of the tag set it makes.
-    fn agree(&self) -> Option<(Key, u16)> {
-        let (our_id, ours) = self.ours.as_ref()?;
-        let (their_id, theirs) = self.theirs.as_ref()?;
-        let id = our_id.checked_add(*their_id)?.checked_add(1)?;
-        Some((ours.dh(theirs).ok()?, id))
-    }
-}
-
 /// The direction in which we send.
 struct Sending {
     /// The ratchets.
@@ -236,9 +215,8 @@ impl Sending {
         }
         // Tag set 1 needs a key from each side; then the sides take turns, the sender first.
         let fresh = self.tags.id % 2 == 1 || self.tags.id == 0;
-        if fresh {
-            let id = self.ratchet.ours.as_ref().map_or(0, |(id, _)| id + 1);
-            self.ratchet.ours = Some((id, KeyPair::generate()));
+        if fresh && self.ratchet.advance().is_none() {
+            return;
         }
         self.announced = self.ratchet.ours.as_ref().map(|(id, pair)| NextKey {
             id: *id,
@@ -336,6 +314,12 @@ pub struct Sessions {
     seen_at: VecDeque<(u64, [u8; 32])>,
     /// Numbers sets and handshakes.
     serial: u64,
+}
+
+/// Reserves a serial number without reusing one from an earlier session.
+fn next_serial(serial: &mut u64) -> Result<u64> {
+    *serial = serial.checked_add(1).ok_or(Error::Crypto("session is used up"))?;
+    Ok(*serial)
 }
 
 impl Sessions {
@@ -444,9 +428,8 @@ impl Sessions {
         let key = noise.mix_key(&*self.keys.dh(to)?);
         let payload = Payload { time: Some(crate::i2np::seconds(now)), ..Payload::of(cloves) };
         out.put(&noise.seal(&key, 0, &payload.encode()));
-        self.serial += 1;
-        let serial = self.serial;
-        self.listen(to, reply_tags(&noise), SetKind::Reply(serial));
+        let serial = next_serial(&mut self.serial)?;
+        self.listen(to, reply_tags(&noise), SetKind::Reply(serial))?;
         let peer = self.peers.entry(*to).or_default();
         peer.asked.push(Asked { serial, noise, ephemeral: ephemeral.pair, since: now });
         if peer.asked.len() > MAX_PENDING {
@@ -475,10 +458,10 @@ impl Sessions {
         out.put(&seal(&key, 0, noise.hash(), &Payload::of(cloves).encode()));
         let receive = TagSet::new(noise.chaining_key(), &alice, 0);
         let send = TagSet::new(noise.chaining_key(), &bob, 0);
-        self.serial += 1;
-        invited.offered.push(Offer { set: self.serial, send, since: now });
+        let serial = next_serial(&mut self.serial)?;
+        invited.offered.push(Offer { set: serial, send, since: now });
         let dropped = (invited.offered.len() > MAX_PENDING).then(|| invited.offered.remove(KEEP_FIRST).set);
-        self.listen_as(self.serial, to, receive, SetKind::Session);
+        self.listen_as(serial, to, receive, SetKind::Session);
         self.drop_set(dropped);
         Ok(out)
     }
@@ -531,7 +514,7 @@ impl Sessions {
         if peer.sending.is_none() {
             peer.sending = Some(Sending::new(TagSet::new(noise.chaining_key(), &alice, 0)));
             let receive = TagSet::new(noise.chaining_key(), &bob, 0);
-            let set = self.listen(&entry.peer, receive, SetKind::Session);
+            let set = self.listen(&entry.peer, receive, SetKind::Session)?;
             self.start_receiving(&entry.peer, set);
         }
         Ok(Received { peer: Some(entry.peer), payload })
@@ -604,9 +587,8 @@ impl Sessions {
             None if ratchet.theirs.as_ref().is_some_and(|(id, _)| *id == next.id) => {}
             None => return,
         }
-        if next.wants_reverse {
-            let id = ratchet.ours.as_ref().map_or(0, |(id, _)| id + 1);
-            ratchet.ours = Some((id, KeyPair::generate()));
+        if next.wants_reverse && ratchet.advance().is_none() {
+            return;
         }
         let Some((shared, id)) = ratchet.agree() else { return };
         if Some(id) != old.tags.id.checked_add(1) {
@@ -620,8 +602,8 @@ impl Sessions {
         });
         peer.receiving.handled = Some(next.clone());
         let tags = old.tags.ratchet(&shared, id);
-        old.until = Some(now + OLD_SET_LIFETIME);
-        let set = self.listen(from, tags, SetKind::Session);
+        old.until = Some(now.saturating_add(OLD_SET_LIFETIME));
+        let Ok(set) = self.listen(from, tags, SetKind::Session) else { return };
         if let Some(peer) = self.peers.get_mut(from) {
             peer.receiving.set = Some(set);
         }
@@ -724,9 +706,11 @@ impl Sessions {
 
     /// Forgets what is over: call it every few seconds.
     pub fn expire(&mut self, now: u64) {
+        const REPLAY_WINDOW: u32 = (NEW_SESSION_AGE.0 + NEW_SESSION_AGE.1) * 1000;
         let old = |since: u64, limit: u64| now.saturating_sub(since) > limit;
-        let replay_window = u64::from(NEW_SESSION_AGE.0 + NEW_SESSION_AGE.1) * 1000;
-        while let Some((_, key)) = self.seen_at.pop_front_if(|(since, _)| old(*since, replay_window)) {
+        while let Some((_, key)) =
+            self.seen_at.pop_front_if(|(since, _)| old(*since, u64::from(REPLAY_WINDOW)))
+        {
             self.seen.remove(&key);
         }
         let idle: HashSet<PeerKey> = self
@@ -801,15 +785,15 @@ impl Sessions {
         peer.acks.clear();
         // The old set goes with the old session, except that stragglers are welcome for a while.
         if let Some(old) = old.set.filter(|old| *old != set).and_then(|old| self.sets.get_mut(&old)) {
-            old.until = Some(peer.used + OLD_SET_LIFETIME);
+            old.until = Some(peer.used.saturating_add(OLD_SET_LIFETIME));
         }
     }
 
     /// Starts listening under a new set.
-    fn listen(&mut self, peer: &PeerKey, tags: TagSet, kind: SetKind) -> u64 {
-        self.serial += 1;
-        self.listen_as(self.serial, peer, tags, kind);
-        self.serial
+    fn listen(&mut self, peer: &PeerKey, tags: TagSet, kind: SetKind) -> Result<u64> {
+        let serial = next_serial(&mut self.serial)?;
+        self.listen_as(serial, peer, tags, kind);
+        Ok(serial)
     }
 
     /// Starts listening under a new set that already has its serial number.
@@ -828,12 +812,14 @@ impl Sessions {
         let Some(set) = self.sets.get_mut(&serial) else { return };
         let ahead = if set.kind == SetKind::Session { LOOKAHEAD } else { REPLY_LOOKAHEAD };
         set.waiting.retain(|(_, tag)| self.tags.contains_key(tag));
-        while (set.tags.next as usize) < set.reached + ahead {
+        while (set.tags.next as usize) < set.reached.saturating_add(ahead) {
             let Some((number, tag, key)) = set.tags.advance() else { break };
             set.waiting.push_back((number, tag));
             self.tags.insert(tag, TagEntry { peer: *peer, set: serial, number, key });
         }
-        let behind = |(number, _): &mut (u16, _)| usize::from(*number) + ahead * LOOKBEHIND < set.reached;
+        let behind = |(number, _): &mut (u16, _)| {
+            usize::from(*number) < set.reached.saturating_sub(ahead.saturating_mul(LOOKBEHIND))
+        };
         while let Some((_, tag)) = set.waiting.pop_front_if(behind) {
             self.tags.remove(&tag);
         }

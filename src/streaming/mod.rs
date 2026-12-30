@@ -34,13 +34,9 @@ pub fn unwrap(data: &[u8]) -> Result<(u8, u16, u16, Vec<u8>)> {
 }
 
 /// What a data message says without unpacking it: protocol, sender's port and receiver's port.
-#[expect(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    reason = "Both ports fit in the ten-byte header."
-)]
 pub fn header(data: &[u8]) -> Option<(u8, u16, u16)> {
     let header = data.first_chunk::<10>()?;
-    let port = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
-    Some((header[9], port(4), port(6)))
+    let from = u16::from_be_bytes([header[4], header[5]]);
+    let to = u16::from_be_bytes([header[6], header[7]]);
+    Some((header[9], from, to))
 }

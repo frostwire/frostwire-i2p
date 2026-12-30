@@ -6,11 +6,6 @@
 //! See <https://i2p.net/en/docs/specs/ntcp2/>. [`Initiator`] makes message 1, reads message 2 and
 //! makes message 3; [`Initiator::finish`] then yields a [`Sealer`] and an [`Opener`].
 //! [`Responder`] is the other side.
-#![expect(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    reason = "Handshake fields, key material and frame lengths."
-)]
 
 use std::hash::Hasher as _;
 
@@ -100,14 +95,23 @@ pub struct Initiator {
     reply: Option<(Key, [u8; 32], usize)>,
 }
 
+/// Appends random handshake padding and includes it in the transcript.
+fn pad_handshake(message: &mut Vec<u8>, noise: &mut Noise, len: usize) -> Result<()> {
+    if len != 0 {
+        let start = message.len();
+        message.resize(start.checked_add(len).ok_or(Error::Invalid("NTCP2 padding length"))?, 0);
+        let padding = message.get_mut(start..).ok_or(Error::Truncated)?;
+        random_fill(padding);
+        noise.mix_hash(padding);
+    }
+    Ok(())
+}
+
 impl Initiator {
     /// Starts a handshake and returns message 1. `now` is in seconds since the epoch.
     pub fn new(ours: &KeyPair, info: &RouterInfo, peer: &Peer, now: u32) -> Result<(Self, Vec<u8>)> {
-        let mut payload = Vec::with_capacity(info.as_bytes().len() + 80);
-        payload.put_u8(ROUTER_INFO);
-        payload.put_len16(info.as_bytes().len() + 1);
-        payload.put_u8(0); // No flooding requested.
-        payload.put(info.as_bytes());
+        let mut payload = Vec::with_capacity(info.as_bytes().len().saturating_add(80));
+        put_router_info(&mut payload, info)?;
         put_padding(&mut payload, random_below(MAX_FRAME_PADDING));
 
         let mut noise = Noise::new(PROTOCOL, &peer.static_key);
@@ -120,7 +124,7 @@ impl Initiator {
         options.put_u8(NETWORK_ID);
         options.put_u8(2); // Protocol version.
         options.put_len16(padding);
-        options.put_len16(payload.len() + TAG_LEN);
+        options.put_len16(payload.len().checked_add(TAG_LEN).ok_or(Error::Invalid("frame is too large"))?);
         options.put_u16(0);
         options.put_u32(now);
         options.put_u32(0);
@@ -128,15 +132,9 @@ impl Initiator {
         let mut message = ephemeral.public().to_vec();
         let cipher = AesCbc::new(&peer.hash.0);
         cipher.encrypt(&peer.iv, &mut message);
-        let mut iv = [0; 16];
-        iv.copy_from_slice(&message[16..32]);
+        let iv = *message.last_chunk().ok_or(Error::Truncated)?;
         message.put(&noise.seal(&key, 0, &options));
-        if padding > 0 {
-            let start = message.len();
-            message.resize(start + padding, 0);
-            random_fill(&mut message[start..]);
-            noise.mix_hash(&message[start..]);
-        }
+        pad_handshake(&mut message, &mut noise, padding)?;
         let this =
             Self { noise, ours: ours.clone(), ephemeral, obfuscation: (cipher, iv), payload, reply: None };
         Ok((this, message))
@@ -261,19 +259,14 @@ impl Responder {
         let mut message = self.ephemeral.public().to_vec();
         self.obfuscation.0.encrypt(&self.obfuscation.1, &mut message);
         message.put(&self.noise.seal(&key, 0, &options));
-        if ours > 0 {
-            let start = message.len();
-            message.resize(start + ours, 0);
-            random_fill(&mut message[start..]);
-            self.noise.mix_hash(&message[start..]);
-        }
+        pad_handshake(&mut message, &mut self.noise, ours)?;
         self.key = Some(key);
         Ok(message)
     }
 
     /// The length of message 3.
     pub const fn message3_len(&self) -> usize {
-        SEALED_KEY + self.introduction
+        SEALED_KEY.saturating_add(self.introduction)
     }
 
     /// Reads message 3; returns who dialed and the two halves of the link.
@@ -335,8 +328,12 @@ impl Drop for FrameKeys {
 impl FrameKeys {
     /// Splits the SipHash material into two keys and an IV.
     fn new(key: Key, sip: &[u8; 32]) -> Self {
-        let word = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| sip[at + i]));
-        Self { key, counter: 0, sip: (word(0), word(8)), iv: word(16) }
+        let word = |bytes: &[u8]| {
+            let mut buf = [0; 8];
+            buf.copy_from_slice(bytes);
+            u64::from_le_bytes(buf)
+        };
+        Self { key, counter: 0, sip: (word(&sip[..8]), word(&sip[8..16])), iv: word(&sip[16..24]) }
     }
 
     /// Hides or reveals the next frame length.
@@ -364,22 +361,27 @@ impl Sealer {
     /// Encrypts a payload of whole blocks into a frame with its length.
     fn seal(&mut self, mut blocks: Vec<u8>) -> Result<Vec<u8>> {
         // `blocks` starts with two spare bytes for the length.
-        let len = blocks.len() - 2 + TAG_LEN;
+        let len = blocks
+            .len()
+            .checked_sub(2)
+            .ok_or(Error::Invalid("frame length"))?
+            .checked_add(TAG_LEN)
+            .ok_or(Error::Invalid("frame is too large"))?;
         let len = u16::try_from(len).map_err(|_| Error::Invalid("frame is too large"))?;
         let counter = self.0.next()?;
         seal_in_place(&self.0.key, counter, &[], &mut blocks, 2);
-        blocks[..2].copy_from_slice(&self.0.mask(len.to_be_bytes()));
+        *blocks.first_chunk_mut().ok_or(Error::Truncated)? = self.0.mask(len.to_be_bytes());
         Ok(blocks)
     }
 
     /// A frame with an already encoded I2NP message (9-byte header).
     pub fn message(&mut self, short: &[u8]) -> Result<Vec<u8>> {
-        let mut blocks = Vec::with_capacity(short.len() + MAX_FRAME_PADDING + 24);
+        let mut blocks = Vec::with_capacity(short.len().saturating_add(MAX_FRAME_PADDING + 24));
         blocks.put_u16(0);
         blocks.put_u8(I2NP);
         blocks.put_len16(short.len());
         blocks.put(short);
-        let room = MAX_FRAME.saturating_sub(blocks.len() + TAG_LEN + 3);
+        let room = (MAX_FRAME - TAG_LEN - 3).saturating_sub(blocks.len());
         put_padding(&mut blocks, random_below(MAX_FRAME_PADDING.min(room)));
         self.seal(blocks)
     }
@@ -394,10 +396,8 @@ impl Sealer {
 
     /// A frame with our current router info.
     pub fn router_info(&mut self, info: &RouterInfo) -> Result<Vec<u8>> {
-        let mut blocks = vec![0, 0, ROUTER_INFO];
-        blocks.put_len16(info.as_bytes().len() + 1);
-        blocks.put_u8(0);
-        blocks.put(info.as_bytes());
+        let mut blocks = vec![0, 0];
+        put_router_info(&mut blocks, info)?;
         put_padding(&mut blocks, random_below(MAX_FRAME_PADDING));
         self.seal(blocks)
     }
@@ -412,11 +412,20 @@ impl Sealer {
     }
 }
 
+/// Adds our router info to a handshake or data frame.
+fn put_router_info(payload: &mut Vec<u8>, info: &RouterInfo) -> Result<()> {
+    payload.put_u8(ROUTER_INFO);
+    payload.put_len16(info.as_bytes().len().checked_add(1).ok_or(Error::Invalid("frame is too large"))?);
+    payload.put_u8(0); // No flooding requested.
+    payload.put(info.as_bytes());
+    Ok(())
+}
+
 /// Appends a padding block of zeros, which encryption hides.
 fn put_padding(blocks: &mut Vec<u8>, len: usize) {
     blocks.put_u8(PADDING);
     blocks.put_len16(len);
-    blocks.resize(blocks.len() + len, 0);
+    blocks.extend(std::iter::repeat_n(0, len));
 }
 
 /// The receiving half of a link.

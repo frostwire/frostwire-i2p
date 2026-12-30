@@ -1,5 +1,7 @@
 0.1.9 unreleased
 
+  - A peer that keeps requesting new session keys can no longer overflow the key counter.
+
   - I2CP sessions keep delivering packets and answering requests while looking up names.
 
   - Busy routers use less CPU when many streams are open.

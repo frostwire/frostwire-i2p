@@ -232,7 +232,7 @@ impl Keys {
     /// assert_ne!(i2p::data::Keys::destination().public(), i2p::data::Keys::destination().public());
     /// ```
     pub fn destination() -> Self {
-        #[allow(clippy::expect_used)] // Our own encoder and decoder agree on a fixed-size structure.
+        #[expect(clippy::expect_used, reason = "The destination comes from our fixed-size encoder.")]
         Self::build(Signer::generate(), None).expect("a generated identity parses")
     }
 
@@ -243,7 +243,7 @@ impl Keys {
     /// When the operating system has no randomness to give.
     #[doc(hidden)]
     pub fn router() -> Self {
-        #[allow(clippy::expect_used)] // As above.
+        #[expect(clippy::expect_used, reason = "The router identity comes from our fixed-size encoder.")]
         Self::build(Signer::generate(), Some(KeyPair::generate())).expect("a generated identity parses")
     }
 

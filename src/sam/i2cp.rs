@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Loopback I2CP. One session per socket, client-signed LeaseSet2, X25519.
-#![expect(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    reason = "Two-option windows and session deadlines."
-)]
 use super::Bridge;
 use crate::{
     core::ClientSettings,
@@ -59,7 +54,7 @@ pub fn config(bytes: &[u8], now: u64) -> Result<(Hash, Mapping)> {
     let mut r = Reader::new(bytes);
     let owner = Destination::read(&mut r)?;
     let options = Mapping::read(&mut r)?;
-    if r.u64()?.abs_diff(now) > 30_000 || !options.0.windows(2).all(|w| w[0].0 < w[1].0) {
+    if r.u64()?.abs_diff(now) > 30_000 || !options.0.is_sorted_by(|a, b| a.0 < b.0) {
         return Err(Error::Invalid("I2CP date or options"));
     }
     let signed = bytes.get(..bytes.len().saturating_sub(r.remaining())).ok_or(Error::Truncated)?;
@@ -191,7 +186,8 @@ async fn session(
     let mut waiting = HashMap::new();
     let mut id = 0u32;
     let mut installed = false;
-    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let mut deadline =
+        tokio::time::Instant::now().checked_add(Duration::from_secs(180)).ok_or(Error::Timeout)?;
     loop {
         // Keep partial frame reads alive while the core delivers packets and renewals.
         let next = frame(rx);
@@ -207,7 +203,7 @@ async fn session(
                 Some(list)=leases.recv()=>{
                     request(tx,list).await?;
                     installed=false;
-                    deadline=tokio::time::Instant::now()+WAIT;
+                    deadline = tokio::time::Instant::now().checked_add(WAIT).ok_or(Error::Timeout)?;
                 }
                 Some(packet)=packets.recv()=>{
                     id=id.wrapping_add(1);

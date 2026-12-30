@@ -4,6 +4,11 @@
 //! Garlic payloads, one-way messages to routers, tagged answers, and sessions between destinations.
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
+// Start at the key-number boundary without running thousands of handshakes.
+#[path = "../src/garlic/ratchet/keys.rs"]
+mod keys;
+
+use i2p::crypto;
 use i2p::crypto::{KeyPair, random};
 use i2p::data::Hash;
 use i2p::garlic::ratchet::{PeerKey, Received, Sessions};
@@ -546,4 +551,17 @@ fn test_forgetting_many_peers_is_cheap() {
     assert!(bob.is_empty());
     // Compared with the handshakes, so that a slow computer does not matter.
     assert!(forgot * 6 < made, "{forgot:?} to forget what took {made:?} to make");
+}
+
+#[test]
+fn test_ratchet_does_not_reuse_key_zero_after_the_last_key() {
+    let mut ratchet = keys::Ratchet {
+        ours: Some((u16::MAX - 1, KeyPair::generate())),
+        theirs: Some((0, *KeyPair::generate().public())),
+    };
+    assert_eq!(ratchet.agree().unwrap().1, u16::MAX);
+    ratchet.advance().unwrap();
+    assert!(ratchet.agree().is_none());
+    assert!(ratchet.advance().is_none());
+    assert_eq!(ratchet.ours.unwrap().0, u16::MAX);
 }
