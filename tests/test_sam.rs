@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use common::net::Net;
 use i2p::data::{Destination, Keys};
-use i2p::handle::Handle;
+use i2p::handle::{Command, Handle};
 use i2p::sam::{self, Line};
 use i2p::{Config, Router, State};
 
@@ -32,14 +32,14 @@ struct Bridge {
 
 impl Bridge {
     fn new(name: &str) -> Self {
-        Self::start(name, None).unwrap()
+        Self::start(name, None, None).unwrap()
     }
 
     /// With SAM over UDP, and its address. Another test can take the port between our choice and the bind.
     fn with_udp(name: &str) -> (Self, SocketAddr) {
         for _ in 0..50 {
             let at = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-            match Self::start(name, Some(at)) {
+            match Self::start(name, Some(at), None) {
                 Err(i2p::Error::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse => {}
                 started => return (started.unwrap(), at),
             }
@@ -47,7 +47,11 @@ impl Bridge {
         panic!("no free UDP port");
     }
 
-    fn start(name: &str, udp: Option<SocketAddr>) -> i2p::Result<Self> {
+    fn start(
+        name: &str,
+        udp: Option<SocketAddr>,
+        hold: Option<std::sync::mpsc::Sender<Command>>,
+    ) -> i2p::Result<Self> {
         let dir = std::env::temp_dir().join(format!("i2p-sam-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let runtime =
@@ -62,6 +66,12 @@ impl Bridge {
             let mut net = Net::new(60, 1, 60);
             while !stopping.load(Ordering::Acquire) {
                 while let Ok(command) = receiver.try_recv() {
+                    if let Some(held) = &hold
+                        && matches!(command, Command::Resolve(..))
+                    {
+                        held.send(command).unwrap();
+                        continue;
+                    }
                     let now = net.now;
                     command.run(&mut net.cores[0].1, now);
                 }
@@ -71,6 +81,12 @@ impl Bridge {
             }
         });
         Ok(Self { handle, at, dir, stop, driver: Some(driver), runtime })
+    }
+
+    fn i2cp(&self) -> SocketAddr {
+        self.runtime
+            .block_on(sam::i2cp::listen("127.0.0.1:0".parse().unwrap(), self.handle.clone(), &self.dir))
+            .unwrap()
     }
 
     fn client(&self) -> Client {
@@ -469,33 +485,11 @@ fn i2cp_open(at: SocketAddr) -> TcpStream {
     socket
 }
 
-#[test]
-fn test_client_signed_i2cp_session_and_two_way_raw_sam_delivery() {
-    for fast in [true, false] {
-        i2cp_delivery(fast);
-    }
-}
-
-fn i2cp_delivery(fast: bool) {
+fn i2cp_session(at: SocketAddr, owner: &Keys, fast: bool) -> TcpStream {
     use i2p::data::{Hash, Lease, LeaseSet, LeaseSetKeys};
-    use i2p::wire::{Put, Reader};
-    let bridge = Bridge::new("i2cp");
-    let at = bridge
-        .runtime
-        .block_on(sam::i2cp::listen("127.0.0.1:0".parse().unwrap(), bridge.handle.clone(), &bridge.dir))
-        .unwrap();
-    let mut sam = bridge.client();
-    assert!(sam.ask("SESSION CREATE STYLE=RAW ID=raw DESTINATION=TRANSIENT").contains("RESULT=OK"));
-    let raw = sam.ask("NAMING LOOKUP NAME=ME");
-    let dest = Destination::from_base64(raw.split_once("VALUE=").unwrap().1).unwrap();
-    let owner = Keys::destination();
-    let mut invalid = i2cp_open(at);
-    let mut bad = i2cp_config(&owner, fast);
-    *bad.last_mut().unwrap() ^= 1;
-    i2cp_write(&mut invalid, 1, &bad);
-    assert_eq!(i2cp_read(&mut invalid, 20), [0, 1, 3]);
+    use i2p::wire::Reader;
     let mut socket = i2cp_open(at);
-    i2cp_write(&mut socket, 1, &i2cp_config(&owner, fast));
+    i2cp_write(&mut socket, 1, &i2cp_config(owner, fast));
     assert_eq!(i2cp_read(&mut socket, 20), [0, 1, 1]);
     let request = i2cp_read(&mut socket, 37);
     let mut r = Reader::new(&request);
@@ -510,7 +504,7 @@ fn i2cp_delivery(fast: bool) {
     assert!(r.is_empty());
     let key = LeaseSetKeys::generate();
     let now = leases[0].expires - 600;
-    let set = LeaseSet::create(&owner, key.public(), &leases, now).unwrap();
+    let set = LeaseSet::create(owner, key.public(), &leases, now).unwrap();
     let mut answer = vec![0, 1, 3];
     answer.extend(set.as_bytes());
     answer.extend([1, 0, 4, 0, 32]);
@@ -523,13 +517,19 @@ fn i2cp_delivery(fast: bool) {
     wrong[n - 10] ^= 1;
     assert!(sam::i2cp::keys(&wrong[3..], now).is_err());
     i2cp_write(&mut socket, 41, &answer);
-    // A legacy lookup has no session ID, even on an established socket.
-    i2cp_write(&mut socket, 34, &dest.hash().0);
-    assert_eq!(i2cp_read(&mut socket, 35), dest.as_bytes());
-    i2cp_write(&mut socket, 34, &[0; 32]);
-    assert_eq!(i2cp_read(&mut socket, 35), [0; 32]);
-    i2cp_write(&mut socket, 8, &[]);
-    assert_eq!(i2cp_read(&mut socket, 23).len(), 64);
+    socket
+}
+
+fn raw_session(bridge: &Bridge) -> (Client, Destination) {
+    let mut sam = bridge.client();
+    assert!(sam.ask("SESSION CREATE STYLE=RAW ID=raw DESTINATION=TRANSIENT").contains("RESULT=OK"));
+    let raw = sam.ask("NAMING LOOKUP NAME=ME");
+    let dest = Destination::from_base64(raw.split_once("VALUE=").unwrap().1).unwrap();
+    (sam, dest)
+}
+
+fn i2cp_send(socket: &mut TcpStream, sam: &mut Client, dest: &Destination) {
+    use i2p::wire::Put;
     let mut payload = i2p::streaming::wrap(b"hello", 0, 0).unwrap();
     payload[9] = 18;
     let mut message = vec![0, 1];
@@ -539,16 +539,89 @@ fn i2cp_delivery(fast: bool) {
     message.put_u32(59);
     let mut stale = message.clone();
     stale.put_u64(1);
-    i2cp_write(&mut socket, 36, &stale);
-    assert_eq!(i2cp_read(&mut socket, 22)[6], 3);
-    i2cp_write(&mut socket, 5, &message);
-    let status = i2cp_read(&mut socket, 22);
+    i2cp_write(socket, 36, &stale);
+    assert_eq!(i2cp_read(socket, 22)[6], 3);
+    i2cp_write(socket, 5, &message);
+    let status = i2cp_read(socket, 22);
     assert_eq!(status[6], 1);
     assert_eq!(&status[11..], 59u32.to_be_bytes());
     assert_eq!(sam.line(), "RAW RECEIVED SIZE=5");
     let mut body = [0; 5];
     sam.0.read_exact(&mut body).unwrap();
     assert_eq!(&body, b"hello");
+}
+
+#[test]
+fn test_i2cp_traffic_during_lookups() {
+    use i2p::wire::Put;
+    let (hold, pending) = std::sync::mpsc::channel();
+    let bridge = Bridge::start("held", None, Some(hold)).unwrap();
+    let at = bridge.i2cp();
+    let (mut sam, dest) = raw_session(&bridge);
+    let owner = Keys::destination();
+    let mut socket = i2cp_session(at, &owner, true);
+    i2cp_send(&mut socket, &mut sam, &dest);
+    let lookup = |socket: &mut TcpStream, id: u32| {
+        let mut request = vec![0, 1];
+        request.put_u32(id);
+        request.put_u32(60_000);
+        request.push(0);
+        request.extend(owner.public().hash().0);
+        i2cp_write(socket, 38, &request);
+    };
+    lookup(&mut socket, 42);
+    let Command::Resolve(hash, reply) = pending.recv_timeout(Duration::from_secs(10)).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(hash, owner.public().hash());
+    i2cp_write(&mut socket, 8, &[]);
+    assert_eq!(i2cp_read(&mut socket, 23).len(), 64);
+
+    sam.send(&format!("RAW SEND DESTINATION={} SIZE=4", owner.public().to_base64()));
+    sam.0.get_mut().write_all(b"ping").unwrap();
+    let packet = i2cp_read(&mut socket, 31);
+    assert_eq!(i2p::streaming::unwrap(&packet[10..]).unwrap().3, b"ping");
+    assert!(reply.send(Ok(owner.public().clone())).is_ok());
+    let answer = i2cp_read(&mut socket, 39);
+    assert_eq!(&answer[..7], &[0, 1, 0, 0, 0, 42, 0]);
+    assert_eq!(&answer[7..], owner.public().as_bytes());
+
+    for id in 1..=129 {
+        lookup(&mut socket, id);
+    }
+    assert_eq!(i2cp_read(&mut socket, 39), [0, 1, 0, 0, 0, 129, 1]);
+    i2cp_write(&mut socket, 34, &hash.0);
+    assert_eq!(i2cp_read(&mut socket, 35), hash.0);
+    i2cp_write(&mut socket, 34, &[0; 31]);
+    assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+}
+
+#[test]
+fn test_client_signed_i2cp_session_and_two_way_raw_sam_delivery() {
+    for fast in [true, false] {
+        i2cp_delivery(fast);
+    }
+}
+
+fn i2cp_delivery(fast: bool) {
+    let bridge = Bridge::new("i2cp");
+    let at = bridge.i2cp();
+    let (mut sam, dest) = raw_session(&bridge);
+    let owner = Keys::destination();
+    let mut invalid = i2cp_open(at);
+    let mut bad = i2cp_config(&owner, fast);
+    *bad.last_mut().unwrap() ^= 1;
+    i2cp_write(&mut invalid, 1, &bad);
+    assert_eq!(i2cp_read(&mut invalid, 20), [0, 1, 3]);
+    let mut socket = i2cp_session(at, &owner, fast);
+    // A legacy lookup has no session ID, even on an established socket.
+    i2cp_write(&mut socket, 34, &dest.hash().0);
+    assert_eq!(i2cp_read(&mut socket, 35), dest.as_bytes());
+    i2cp_write(&mut socket, 34, &[0; 32]);
+    assert_eq!(i2cp_read(&mut socket, 35), [0; 32]);
+    i2cp_write(&mut socket, 8, &[]);
+    assert_eq!(i2cp_read(&mut socket, 23).len(), 64);
+    i2cp_send(&mut socket, &mut sam, &dest);
     sam.send(&format!("RAW SEND DESTINATION={} SIZE=4", owner.public().to_base64()));
     sam.0.get_mut().write_all(b"pong").unwrap();
     if !fast {
@@ -566,10 +639,7 @@ fn i2cp_delivery(fast: bool) {
 fn test_i2cp_lookups_and_connection_limits() {
     use i2p::wire::Put;
     let bridge = Bridge::new("lookup-i2cp");
-    let at = bridge
-        .runtime
-        .block_on(sam::i2cp::listen("127.0.0.1:0".parse().unwrap(), bridge.handle.clone(), &bridge.dir))
-        .unwrap();
+    let at = bridge.i2cp();
     let (_session, name) = bridge.session("lookup");
     let dest = Destination::from_base64(&name).unwrap();
     std::fs::write(bridge.dir.join("hosts.txt"), format!("found.i2p={name}\n")).unwrap();

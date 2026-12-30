@@ -18,9 +18,11 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::{Semaphore, mpsc},
+    task::JoinSet,
     time::timeout,
 };
 
+const MAX_LOOKUPS: usize = 128; // Match MAX_SEARCHES per owner in the core.
 const SID: u16 = 1;
 const LIMIT: usize = 65536;
 const WAIT: Duration = Duration::from_secs(60);
@@ -102,20 +104,23 @@ async fn deliver(tx: &mut OwnedWriteHalf, id: u32, packet: &[u8]) -> Result<()> 
     body.put(packet);
     write(tx, 31, &body).await
 }
-async fn dest_lookup(bridge: &Bridge, tx: &mut OwnedWriteHalf, data: &[u8]) -> Result<()> {
-    let hash = Hash(data.try_into().map_err(|_| Error::Invalid("destination hash length"))?);
-    if let Ok(Ok(dest)) = timeout(WAIT, bridge.handle.resolve(hash)).await {
-        write(tx, 35, dest.as_bytes()).await
-    } else {
-        write(tx, 35, &hash.0).await
-    }
-}
 
-async fn lookup(bridge: &Bridge, tx: &mut OwnedWriteHalf, data: &[u8]) -> Result<()> {
+// Without a free slot, return the usual negative reply without asking the core.
+async fn lookup(bridge: Option<&Bridge>, kind: u8, data: &[u8]) -> Result<(u8, Vec<u8>)> {
+    if kind == 34 {
+        let hash = Hash(data.try_into().map_err(|_| Error::Invalid("destination hash length"))?);
+        if let Some(bridge) = bridge
+            && let Ok(Ok(dest)) = timeout(WAIT, bridge.handle.resolve(hash)).await
+        {
+            return Ok((35, dest.as_bytes().to_vec()));
+        }
+        return Ok((35, hash.0.to_vec()));
+    }
     let mut r = Reader::new(data);
     let mut body = r.bytes(6)?.to_vec();
     let wait = Duration::from_millis(u64::from(r.u32()?.clamp(1, 60000)));
     let query = async {
+        let bridge = bridge.ok_or(Error::Stopped)?;
         match r.u8()? {
             0 => bridge.handle.resolve(Hash(r.array()?)).await,
             1 => bridge.find(r.string()?).await,
@@ -128,7 +133,7 @@ async fn lookup(bridge: &Bridge, tx: &mut OwnedWriteHalf, data: &[u8]) -> Result
     } else {
         body.push(1);
     }
-    write(tx, 39, &body).await
+    Ok((39, body))
 }
 
 async fn send(
@@ -159,7 +164,7 @@ async fn send(
 }
 
 async fn session(
-    bridge: &Bridge,
+    bridge: &Arc<Bridge>,
     rx: &mut OwnedReadHalf,
     tx: &mut OwnedWriteHalf,
     owner: Hash,
@@ -177,6 +182,7 @@ async fn session(
     let client = bridge.handle.external(owner, settings, requests, payloads).await?;
     write(tx, 20, &[0, 1, 1]).await?;
     let fast = super::is_true(options.get("i2cp.fastReceive"));
+    let mut lookups = JoinSet::<Result<(u8, Vec<u8>)>>::new();
     let mut waiting = HashMap::new();
     let mut id = 0u32;
     let mut installed = false;
@@ -189,6 +195,10 @@ async fn session(
             tokio::select! {
                 result=&mut next=>break result?,
                 ()=tokio::time::sleep_until(deadline), if !installed=>return Err(Error::Timeout),
+                Some(result)=lookups.join_next()=>{
+                    let (kind, body) = result.map_err(|_| Error::Stopped)??;
+                    write(tx, kind, &body).await?;
+                }
                 Some(list)=leases.recv()=>{
                     request(tx,list).await?;
                     installed=false;
@@ -204,12 +214,14 @@ async fn session(
                 }
             }
         };
-        if kind == 34 {
-            dest_lookup(bridge, tx, &body).await?;
-            continue;
-        }
-        if kind == 38 {
-            lookup(bridge, tx, &body).await?;
+        if matches!(kind, 34 | 38) {
+            if lookups.len() < MAX_LOOKUPS {
+                let bridge = bridge.clone();
+                lookups.spawn(async move { lookup(Some(&bridge), kind, &body).await });
+            } else {
+                let (kind, body) = lookup(None, kind, &body).await?;
+                write(tx, kind, &body).await?;
+            }
             continue;
         }
         if kind == 8 {
@@ -248,7 +260,7 @@ async fn session(
     }
 }
 
-async fn serve(bridge: &Bridge, socket: TcpStream) -> Result<()> {
+async fn serve(bridge: &Arc<Bridge>, socket: TcpStream) -> Result<()> {
     let (mut rx, mut tx) = socket.into_split();
     if timeout(WAIT, rx.read_u8()).await.map_err(|_| Error::Timeout)?? != 42 {
         return Err(Error::Invalid("I2CP preamble"));
@@ -266,8 +278,10 @@ async fn serve(bridge: &Bridge, socket: TcpStream) -> Result<()> {
                 dated = true;
             }
             8 => write(&mut tx, 23, &[0; 64]).await?,
-            34 => dest_lookup(bridge, &mut tx, &data).await?,
-            38 => lookup(bridge, &mut tx, &data).await?,
+            34 | 38 => {
+                let (kind, body) = lookup(Some(bridge), kind, &data).await?;
+                write(&mut tx, kind, &body).await?;
+            }
             1 if dated => {
                 let Ok((owner, options)) = config(&data, now_ms()) else {
                     return write(&mut tx, 20, &[0, 1, 3]).await;

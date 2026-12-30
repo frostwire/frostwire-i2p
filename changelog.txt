@@ -1,5 +1,7 @@
 0.1.9 unreleased
 
+  - I2CP sessions keep delivering packets and answering requests while looking up names.
+
   - Busy routers use less CPU when many streams are open.
 
   - UPnP port forwarding now works with home routers that keep the connection open after replying.
