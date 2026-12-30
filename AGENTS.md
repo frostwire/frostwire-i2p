@@ -17,6 +17,6 @@ you touch the real network.
    the behaviour. Examples run unless they need the network; only those are `no_run`.
 8. Never tag, publish or change the repository's visibility unasked.
 9. Release only with `make release VERSION=X.Y.Z` (the plan) and then `GO=1`, never step by step by
-   hand: it publishes the crate, tags, creates the GitHub release, builds docs.frostwire.com, updates
+   hand: it publishes the crate, tags, creates the GitHub release and blog post, builds docs.frostwire.com, updates
    the frostwire.com downloads page and verifies each one live. Before it: dated changelog section,
    Cargo.toml and the `src/lib.rs` install snippet bumped, `releases/X.Y.Z.md` written, pushed to master.

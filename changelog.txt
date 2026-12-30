@@ -1,4 +1,4 @@
-0.1.9 unreleased
+0.1.9 2026-12-30
 
   - A peer that keeps requesting new session keys can no longer overflow the key counter.
 
