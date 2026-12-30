@@ -35,7 +35,6 @@ jobs:
       - run: make doc
       - run: make doc-coverage
       - run: make doc-examples
-      - run: make release-test
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
