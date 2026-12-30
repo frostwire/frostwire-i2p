@@ -25,6 +25,7 @@
 //! }
 //! assert_eq!(clock.offset_ms(), 120_000);
 //! ```
+#![expect(clippy::arithmetic_side_effects, reason = "Skews are clamped and the sample count is capped.")]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};

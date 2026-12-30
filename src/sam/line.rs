@@ -2,7 +2,6 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! SAM commands: two words, then `KEY=value` options.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use crate::error::{Error, Result};
 

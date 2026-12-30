@@ -10,7 +10,6 @@
 //!
 //! Everything a gateway says is untrusted: answers are bounded, and the description must come from
 //! the address that answered the search, on the local network.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Mutex, PoisonError};

@@ -2,6 +2,11 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! The embeddable router: its settings, its status, and the threads that drive it.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Runtime counters, deadlines, port ranges and the IV prefix."
+)]
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

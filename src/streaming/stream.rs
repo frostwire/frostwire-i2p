@@ -2,6 +2,7 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! One stream: sequence numbers, acknowledgements, retransmission and congestion control.
+#![expect(clippy::arithmetic_side_effects, reason = "Stream counters, window sizes and timers.")]
 
 use std::collections::{BTreeMap, VecDeque};
 

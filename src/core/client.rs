@@ -2,6 +2,11 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! Local destinations: lease sets, sessions with other destinations, and streams.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Client counters, deadlines and bounded lease lists."
+)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;

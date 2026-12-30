@@ -8,6 +8,11 @@
 //! room in the share of bandwidth that [`Core::set_share`] grants, and refuse with code 30, which
 //! the specification asks every refusal to use so that it tells nothing. Cells beyond the share are
 //! dropped, as a congested hop would.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Transit budgets, counters and fixed cell offsets."
+)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 

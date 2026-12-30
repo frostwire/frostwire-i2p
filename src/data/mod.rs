@@ -98,6 +98,7 @@ impl Hash {
 
     /// The XOR distance to another hash, for Kademlia ordering.
     #[doc(hidden)]
+    #[expect(clippy::indexing_slicing, reason = "Both hashes have the output length.")]
     pub fn distance(&self, other: &Self) -> [u8; 32] {
         std::array::from_fn(|at| self.0[at] ^ other.0[at])
     }

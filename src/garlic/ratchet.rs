@@ -6,6 +6,11 @@
 //! See <https://i2p.net/en/docs/specs/ecies/>. The first side sends *New Session* messages until
 //! the other answers with a *New Session Reply*; from then on every message costs one symmetric
 //! key, found by an eight-byte tag. [`Sessions`] holds all sessions of one local destination.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Tag prefixes, key numbers and session windows."
+)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 

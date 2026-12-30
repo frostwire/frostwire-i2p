@@ -6,6 +6,7 @@
 //! Every hop encrypts the IV, then the data with that IV, then the IV again. The creator undoes
 //! the layers of an inbound tunnel, and undoes them in advance for an outbound one, so that the
 //! last hop reveals the plaintext.
+#![expect(clippy::expect_used, reason = "A fixed cell always contains its IV.")]
 
 use crate::crypto::AesCbc;
 use crate::i2np::TUNNEL_DATA_LEN;

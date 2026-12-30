@@ -6,7 +6,6 @@
 //! [`read`] takes a decrypted payload apart; [`Block::write`] puts one block together. Unknown
 //! blocks are skipped. Relay and peer test blocks keep the part that their signer signed as it
 //! came, so that it can be passed on unchanged.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 

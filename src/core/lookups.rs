@@ -2,6 +2,7 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! NetDB searches: asking floodfills for routers and lease sets, and exploring.
+#![expect(clippy::arithmetic_side_effects, reason = "Lookup counts and deadlines.")]
 
 use std::collections::{HashMap, HashSet};
 

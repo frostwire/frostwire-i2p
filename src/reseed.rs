@@ -6,7 +6,6 @@
 //! A reseed file (`su3`) is a ZIP of router infos signed by the host's operator. The signature is
 //! checked against the certificates bundled in this crate before anything inside is looked at, and
 //! each router info then has its own signature checked.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::io::Read as _;
 use std::time::Duration;

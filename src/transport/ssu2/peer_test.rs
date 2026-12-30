@@ -16,7 +16,6 @@
 //! | yes | no | yes | firewalled, or behind a symmetric NAT if the port Charlie saw differs |
 //!
 //! See the Peer Test Process section of <https://i2p.net/en/docs/specs/ssu2/>.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

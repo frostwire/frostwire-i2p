@@ -2,7 +2,6 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! Router identities and destinations: the same bytes with different names.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::fmt;
 use std::sync::Arc;

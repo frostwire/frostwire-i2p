@@ -7,7 +7,6 @@
 //! token), reads Session Created, and sends Session Confirmed, cut into several packets when her
 //! router info does not fit one. Bob, the [`Responder`], answers. Both end with the [`DataKeys`]
 //! of the data phase. See <https://i2p.net/en/docs/specs/ssu2/>.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use zeroize::Zeroizing;
 

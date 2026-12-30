@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Loopback I2CP. One session per socket, client-signed LeaseSet2, X25519.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Two-option windows and session deadlines."
+)]
 use super::Bridge;
 use crate::{
     core::ClientSettings,

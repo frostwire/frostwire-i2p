@@ -2,6 +2,11 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! Tunnel pools: building, testing, replacing and using tunnels.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Tunnel counts, rates and nonempty hop lists."
+)]
 
 use std::collections::{HashMap, HashSet};
 

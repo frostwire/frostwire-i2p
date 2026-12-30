@@ -4,6 +4,11 @@
 //! Cutting I2NP messages into tunnel cells at the gateway, and putting them together at the end.
 //!
 //! See <https://i2p.net/en/docs/specs/tunnel-message/>.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Cell space and fragment offsets."
+)]
 
 use std::collections::HashMap;
 

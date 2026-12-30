@@ -99,6 +99,7 @@ impl Payload {
     }
 
     /// Writes the blocks and up to 15 bytes of padding.
+    #[expect(clippy::indexing_slicing, reason = "Padding is at most 15 bytes.")]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut block = |kind: u8, body: &[u8]| {

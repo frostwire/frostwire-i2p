@@ -10,7 +10,6 @@
 //! his firewall to her. Alice then starts an ordinary handshake with that token.
 //!
 //! See the Relay Process section of <https://i2p.net/en/docs/specs/ssu2/>.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;

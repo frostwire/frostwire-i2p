@@ -2,7 +2,6 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! Streaming packets on the wire.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use crate::crypto::sign::SigType;
 use crate::data::{Destination, Hash, Keys, read_offline};

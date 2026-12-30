@@ -6,7 +6,6 @@
 //! See <https://i2p.net/en/docs/specs/tunnel-creation-ecies/>. The hop finds the record that starts
 //! with its hash, opens it with its encryption key, seals its answer into the same place, and adds
 //! a ChaCha20 layer to every other record.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use super::build::{NOISE_N, RecordKeys};
 use crate::crypto::{KeyPair, Noise, chacha20_xor, random_fill, seal};

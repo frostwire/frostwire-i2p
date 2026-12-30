@@ -372,6 +372,7 @@
 //! [`data`] holds destinations, their keys and their names. [`encoding`] holds I2P's base64 and base32.
 //! Everything that can fail returns [`Error`].
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 pub mod clock;
 #[doc(hidden)]

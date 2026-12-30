@@ -284,6 +284,7 @@ pub struct Core {
     sender: Option<Hash>,
 }
 
+#[expect(clippy::arithmetic_side_effects, reason = "Link limits, deadlines and publication counts.")]
 impl Core {
     /// A router with no links yet. `info` describes it and `keys` are its own.
     pub fn new(keys: Keys, info: RouterInfo, mut netdb: NetDb, now: u64) -> Self {

@@ -13,6 +13,7 @@
 `make gates` runs formatting, lints, tests and docs; do that before a commit. CI runs every line on Linux
 and the tests on macOS and Windows too.
 
+- The library denies `indexing_slicing`, `arithmetic_side_effects`, `expect_used` and `panic`. Give each `#[expect]` a reason.
 - Tests live in `tests/`. `tests/common` holds hops, gateways and floodfills written from the
   specifications, not from this crate, and a network of them in memory.
 - Speed tests count work or compare workloads on the same machine. Avoid fixed time limits.

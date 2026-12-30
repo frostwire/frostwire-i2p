@@ -11,7 +11,6 @@
 //!
 //! Congestion control counts bytes, as TCP's NewReno does (RFC 5681, RFC 9002): slow start, half
 //! the window at a loss once per round trip, a retransmission timeout after RFC 6298.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;

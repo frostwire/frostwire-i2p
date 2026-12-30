@@ -26,7 +26,6 @@
 //! assert_eq!(base32_encode(&[7; 32]).len(), 52);
 //! # Ok::<(), i2p::Error>(())
 //! ```
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use crate::error::{Error, Result};
 

@@ -6,6 +6,11 @@
 //! See <https://i2p.net/en/docs/specs/ntcp2/>. [`Initiator`] makes message 1, reads message 2 and
 //! makes message 3; [`Initiator::finish`] then yields a [`Sealer`] and an [`Opener`].
 //! [`Responder`] is the other side.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Handshake fields, key material and frame lengths."
+)]
 
 use std::hash::Hasher as _;
 

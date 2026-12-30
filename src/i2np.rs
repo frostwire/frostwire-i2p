@@ -2,7 +2,6 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! I2NP: the messages routers exchange, inside transports, tunnels and garlic.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::io::Read as _;
 

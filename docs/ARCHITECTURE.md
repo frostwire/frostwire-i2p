@@ -77,5 +77,5 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
 ## Limits against hostile input
 
 Every table and queue has a constant next to it that bounds it. Compressed data is cut off at a
-limit. Parsers may not index, overflow or panic (`#![deny]` at the top of each file), and each has a
+limit. Parsers may not index, overflow or panic, and each has a
 fuzz target. If the core panics all the same, the status goes to `Stopped` with an error.

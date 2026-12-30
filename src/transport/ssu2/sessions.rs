@@ -7,7 +7,6 @@
 //! each time is what most of its processor time went to. So each session is filed under the time at
 //! which it next has something to do, and whoever takes a session to change it files it under "now":
 //! there is no other way to change one, so none can be forgotten.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;

@@ -2,6 +2,11 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! The network database: the routers we know, how well they served us, and who to ask for a key.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Calendar arithmetic, router selection and fixed record fields."
+)]
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

@@ -9,7 +9,6 @@
 //! bytes 16-31, and for Session Request and Created the ephemeral key after them, encrypted under
 //! `k2` with a zero IV. Masking and unmasking are the same operation, as the IVs come from the end
 //! of the packet, which they never touch.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use crate::crypto::chacha20_iv_xor;
 use crate::error::{Error, Result};

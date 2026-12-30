@@ -2,6 +2,7 @@
 // Copyright (c) 2026 FrostWire LLC. SPDX-License-Identifier: MIT
 
 //! A link to a router over TCP: dialing or answering, the handshake's round trip, and the frames after it.
+#![expect(clippy::arithmetic_side_effects, reason = "Clock skew, probe delay and frame size.")]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

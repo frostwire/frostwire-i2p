@@ -40,11 +40,13 @@ pub fn random<const N: usize>() -> [u8; N] {
 /// # Panics
 ///
 /// When the operating system has no randomness to give: nothing here may run without it.
+#[expect(clippy::expect_used, reason = "Randomness requires the system RNG.")]
 pub fn random_fill(out: &mut [u8]) {
     getrandom::fill(out).expect("the operating system provides random bytes");
 }
 
 /// A uniformly random number below `bound`, or 0 when `bound` is 0.
+#[expect(clippy::arithmetic_side_effects, reason = "The zero bound returns early.")]
 pub fn random_below(bound: usize) -> usize {
     if bound == 0 {
         return 0;
@@ -74,6 +76,7 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// HKDF-SHA256 with one 32-byte output.
+#[expect(clippy::expect_used, reason = "One key fits the HKDF output limit.")]
 pub fn hkdf1(salt: &[u8; 32], input: &[u8], info: &str) -> Key {
     let mut out = Zeroizing::new([0; 32]);
     Hkdf::<Sha256>::new(Some(salt), input)
@@ -83,6 +86,7 @@ pub fn hkdf1(salt: &[u8; 32], input: &[u8], info: &str) -> Key {
 }
 
 /// HKDF-SHA256 with two 32-byte outputs.
+#[expect(clippy::expect_used, clippy::indexing_slicing, reason = "Two keys fit HKDF and split at byte 32.")]
 pub fn hkdf2(salt: &[u8; 32], input: &[u8], info: &str) -> (Key, Key) {
     let mut out = Zeroizing::new([0; 64]);
     Hkdf::<Sha256>::new(Some(salt), input)
@@ -103,6 +107,11 @@ fn nonce(counter: u64) -> [u8; 12] {
 }
 
 /// Encrypts `data[from..]` in place with ChaCha20-Poly1305 and appends the tag.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    reason = "Callers supply a valid offset and bounded plaintext."
+)]
 pub fn seal_in_place(key: &[u8; 32], counter: u64, ad: &[u8], data: &mut Vec<u8>, from: usize) {
     let cipher = ChaCha20Poly1305::new(&Array::from(*key));
     let tag = cipher
@@ -112,6 +121,7 @@ pub fn seal_in_place(key: &[u8; 32], counter: u64, ad: &[u8], data: &mut Vec<u8>
 }
 
 /// Encrypts with ChaCha20-Poly1305; the tag follows the ciphertext.
+#[expect(clippy::arithmetic_side_effects, reason = "Capacity includes the authentication tag.")]
 pub fn seal(key: &[u8; 32], counter: u64, ad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
     out.extend_from_slice(plaintext);
@@ -257,6 +267,7 @@ impl HiddenKeyPair {
     /// # Panics
     ///
     /// When the operating system has no randomness to give.
+    #[expect(clippy::expect_used, reason = "Key generation requires an encodable pair.")]
     pub fn generate() -> Self {
         let hidden =
             elligator2::generate(&mut UnwrapErr(getrandom::SysRng)).expect("half of all keys are encodable");
@@ -288,6 +299,7 @@ impl Drop for Noise {
 impl Noise {
     /// Starts from a protocol name, with an empty prologue, and mixes in the responder's static
     /// key, which every pattern used by I2P (XK, IK, N) knows in advance.
+    #[expect(clippy::indexing_slicing, reason = "The protocol name length is checked before copying.")]
     pub fn new(protocol: &str, responder: &[u8; 32]) -> Self {
         let mut h = [0; 32];
         let name = protocol.as_bytes();

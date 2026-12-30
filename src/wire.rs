@@ -5,7 +5,6 @@
 //!
 //! Every parser of network input in this crate goes through [`Reader`], which never indexes and
 //! never does unchecked arithmetic: a short or lying input is an [`Error::Truncated`], not a panic.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use crate::error::{Error, Result};
 

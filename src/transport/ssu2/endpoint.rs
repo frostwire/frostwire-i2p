@@ -10,7 +10,6 @@
 //! A router that has no token from us gets a Retry with one before we start a handshake with it, so
 //! a spoofed source address costs us one packet and one entry in a table of fixed size. Tokens are
 //! single use.
-#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::expect_used, clippy::panic)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;

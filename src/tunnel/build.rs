@@ -6,6 +6,11 @@
 //! See <https://i2p.net/en/docs/specs/tunnel-creation-ecies/>. The creator encrypts one record to
 //! each hop, adds records that fill up the message, and undoes in advance the ChaCha20 each earlier
 //! hop will apply to the records it cannot read.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Record slots and offsets in a tunnel build."
+)]
 
 use zeroize::Zeroizing;
 

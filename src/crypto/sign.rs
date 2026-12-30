@@ -3,6 +3,11 @@
 
 //! Signature types: Ed25519 for what we sign, and what live routers and destinations still use for
 //! what we verify.
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "Point encoding and odd-length hex padding."
+)]
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use ring::signature::{
