@@ -19,9 +19,10 @@ All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public
 - **One task owns all state.** Links and SAM clients are tasks that send it messages over bounded
   channels. A full link queue drops messages, as a congested network would.
 - **We choose our neighbours.** The last hop of an inbound tunnel is always a router that we dialed,
-  as most users are behind a firewall. With `Config::incoming` others can dial us too, but that does
-  not make them hops: whoever wants to sit next to us could simply knock. Inbound tunnels are built first, then outbound ones whose answers come
-  back through them.
+  as most users are behind a firewall. Others can dial us by default through `Config::listen`
+  or at a fixed address set with `Config::incoming`. Dialing us does not make them hops.
+  Otherwise whoever wanted to sit next to us could simply knock. Inbound tunnels are built first,
+  then outbound ones whose answers come back through them.
 - **Either transport.** A router with both an NTCP2 and an SSU2 address is dialed over either, at
   random; after a failed dial we take the other one for ten minutes. Both use one port number, so
   that one UPnP request per protocol opens them.

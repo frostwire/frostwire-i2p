@@ -207,11 +207,11 @@ impl Config {
     /// Accepts links from other routers at `listen`, and tells the network to dial `public`.
     ///
     /// Use it only if `public` really leads here: a public IPv4 address of this computer, or a port
-    /// that the gateway forwards. The router does not ask the gateway for one, and it does not find
-    /// out its own address. Without this setting everything works too, but every link is one that we
-    /// dialed. [`Status::links_accepted`] tells whether somebody has come through.
+    /// that the gateway forwards. A fixed address turns off IPv6 and skips address discovery and UPnP.
     ///
-    /// It is off unless you call this.
+    /// Without a fixed address, the router listens by default and looks for its own public address.
+    /// [`listen(false)`](Config::listen) overrides even a fixed address, so the router dials every
+    /// link itself. [`Status::links_accepted`] tells whether somebody has come through.
     ///
     /// The address is published for anyone to read, with the router's identity.
     ///
@@ -299,8 +299,8 @@ impl Config {
         self.share(u32::try_from(u64::from(kib) * u64::from(percent.min(100)) / 100).unwrap_or(kib))
     }
 
-    /// Turns IPv6 on or off. On by default; it is used only if this computer has a public IPv6
-    /// address.
+    /// Turns IPv6 on or off. On by default. The router uses IPv6 only if this computer has
+    /// a public IPv6 address. A fixed address in [`Config::incoming`] turns IPv6 off.
     ///
     /// ```
     /// let config = i2p::Config::new("i2p-data").ipv6(false);

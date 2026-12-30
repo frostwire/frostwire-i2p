@@ -321,7 +321,8 @@
 //! | [`Config::listen`] | on | Whether others may dial us. |
 //! | [`Config::port`] | chosen once | The port for that, between 9111 and 30777 unless you choose. |
 //! | [`Config::upnp`] | on | Whether to find out the public address, and open the port at the gateway with UPnP. |
-//! | [`Config::incoming`] | off | Where to listen and the public address that leads there, when you know both; replaces the three above. |
+//! | [`Config::ipv6`] | on | Use IPv6 only if this computer has a public IPv6 address. Publish it only after a peer test finds it reachable. Off with `incoming`. |
+//! | [`Config::incoming`] | off | Where to listen and the public address that leads there. Replaces `port` and `upnp` and turns off IPv6. `listen(false)` overrides this setting. |
 //!
 //! | File in the data directory | Content |
 //! |---|---|

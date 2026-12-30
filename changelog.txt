@@ -27,6 +27,9 @@
   - Streams work with a round trip of a minute. The timeout ended at 45 seconds, so every packet was
     sent again: 200 KB took 1170 seconds and now take 450.
 
+  - The manual now explains that the router accepts links by default and that setting a fixed
+    incoming address turns off IPv6.
+
 0.1.8 2026-12-26
 
   - SAM 3.3: one destination can carry streams, signed datagrams and raw datagrams together, as a
