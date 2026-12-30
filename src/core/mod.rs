@@ -74,6 +74,8 @@ const PUBLISH_COPIES: usize = 4;
 const PUBLISH_TRIES: usize = 10;
 /// How long a floodfill has to confirm our router info, in milliseconds.
 const PUBLISH_TIMEOUT: u64 = 15_000;
+/// Minimum time between polls of all streams, in milliseconds.
+const STREAM_POLL_INTERVAL: u64 = 10;
 /// A clock that turns back by more than this stops our timers for too long, in milliseconds.
 const TURNED_BACK: u64 = 60_000;
 /// Longer than any timer of a tunnel, search or stream runs, in milliseconds.
@@ -268,6 +270,8 @@ pub struct Core {
     info_changed: bool,
     /// The publication under way.
     publication: Publication,
+    /// When we last polled all streams.
+    last_stream_poll: u64,
     /// When the last housekeeping was.
     housekeeping: u64,
     /// How long a link may carry nothing before we close it, in milliseconds; see
@@ -302,6 +306,7 @@ impl Core {
             published: 0,
             info_changed: false,
             publication: Publication::default(),
+            last_stream_poll: 0,
             housekeeping: 0,
             link_idle: MAX_LINK_IDLE,
             congestion_published: None,
@@ -734,9 +739,14 @@ impl Core {
     // ---- Time ----
 
     /// Does what is due. Call it every 50 to 100 ms while [`Core::busy`], else every second.
+    /// The driver also calls this after each event. Poll all streams at most every 10 ms for
+    /// timers, readers and path changes. Packets, connects, writes and closes poll their stream at once.
     pub fn tick(&mut self, now: u64) {
         self.now = now;
-        self.tick_clients();
+        if now.abs_diff(self.last_stream_poll) >= STREAM_POLL_INTERVAL {
+            self.last_stream_poll = now;
+            self.tick_clients();
+        }
         self.flush_batches();
         if now.saturating_add(TURNED_BACK) < self.housekeeping {
             self.clock_moved(now);

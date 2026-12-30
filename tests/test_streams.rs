@@ -8,6 +8,7 @@
 mod common;
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use common::net::Net;
 use i2p::Result;
@@ -104,6 +105,37 @@ fn read(net: &mut Net, stream: &mut StreamHandle, seconds: u64) -> (Vec<u8>, boo
 
 fn streams(net: &Net, core: usize) -> usize {
     net.cores[core].1.counters().streams
+}
+
+#[test]
+fn test_polling_open_streams_costs_about_the_same_with_ten_times_as_many_ticks() {
+    let mut net = Net::new(40, 2, 40);
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let mut pairs = Vec::new();
+    // Open in batches so even the first streams stay below the keepalive interval.
+    for _ in 0..16 {
+        let answers: Vec<_> = (0..16).map(|_| dial(&mut net, &alice, bob.keys.public())).collect();
+        for answer in answers {
+            pairs.push((wait(&mut net, 120, answer).unwrap(), bob.incoming.try_recv().unwrap()));
+        }
+    }
+    net.run(2, |_| false); // Let the last acknowledgements arrive.
+    assert_eq!(streams(&net, 0), pairs.len());
+
+    let mut second = |step: u64| {
+        let start = Instant::now();
+        for _ in 0..1000 / step {
+            net.now += step;
+            net.cores[0].1.tick(net.now);
+        }
+        start.elapsed()
+    };
+    let (mut frequent, mut sparse) = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        frequent = frequent.min(second(1));
+        sparse = sparse.min(second(10));
+    }
+    assert!(frequent < sparse * 3, "1000 ticks took {frequent:?}, 100 ticks took {sparse:?}");
 }
 
 /// Regression: whoever asked, said that this was all, and then heard nothing for a minute was told
