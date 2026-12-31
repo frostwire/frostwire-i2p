@@ -223,16 +223,7 @@ impl Client {
                 match event {
                     Ok(line) => line,
                     Err(frame) => {
-                        let (_, Kind::Packets(mode)) = self.own()? else { return Err(Error::Stopped) };
-                        if let Ok((target, packet)) = mode.receive(&frame) {
-                            if let Some(at) = target {
-                                if let Some(socket) = &self.bridge.udp {
-                                    let _ = socket.send_to(&packet, at).await;
-                                }
-                            } else {
-                                self.writer.write_all(&packet).await?;
-                            }
-                        }
+                        self.deliver(&frame).await?;
                         continue;
                     }
                 }
@@ -433,6 +424,21 @@ impl Client {
         Ok(id)
     }
 
+    /// Delivers one frame over TCP or to the session's UDP port.
+    async fn deliver(&mut self, frame: &[u8]) -> Result<()> {
+        let (_, Kind::Packets(mode)) = self.own()? else { return Err(Error::Stopped) };
+        if let Ok((target, packet)) = mode.receive(frame) {
+            if let Some(at) = target {
+                if let Some(socket) = &self.bridge.udp {
+                    let _ = socket.send_to(&packet, at).await;
+                }
+            } else {
+                self.writer.write_all(&packet).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// `NAMING LOOKUP`.
     async fn lookup(&mut self, line: &Line) -> Result<()> {
         let name = line.get("NAME").unwrap_or_default();
@@ -440,7 +446,17 @@ impl Client {
             let session = self.session.as_deref().and_then(|id| self.bridge.session(id));
             session.map(|session| session.keys.public().clone()).ok_or(Error::Invalid("no session"))
         } else {
-            self.bridge.find(name).await
+            // Keep delivering packets, but leave later commands queued so replies stay in order.
+            let bridge = self.bridge.clone();
+            let find = bridge.find(name);
+            tokio::pin!(find);
+            loop {
+                let Some(rx) = &mut self.incoming else { break find.await };
+                tokio::select! {
+                    result = &mut find => break result,
+                    frame = rx.recv() => self.deliver(&frame.ok_or(Error::Stopped)?).await?,
+                }
+            }
         };
         let text = match found {
             Ok(destination) => {

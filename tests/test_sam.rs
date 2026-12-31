@@ -520,11 +520,13 @@ fn i2cp_session(at: SocketAddr, owner: &Keys, fast: bool) -> TcpStream {
     socket
 }
 
-fn raw_session(bridge: &Bridge) -> (Client, Destination) {
+fn packet_session(bridge: &Bridge, style: &str, id: &str) -> (Client, Destination) {
     let mut sam = bridge.client();
-    assert!(sam.ask("SESSION CREATE STYLE=RAW ID=raw DESTINATION=TRANSIENT").contains("RESULT=OK"));
-    let raw = sam.ask("NAMING LOOKUP NAME=ME");
-    let dest = Destination::from_base64(raw.split_once("VALUE=").unwrap().1).unwrap();
+    assert!(
+        sam.ask(&format!("SESSION CREATE STYLE={style} ID={id} DESTINATION=TRANSIENT")).contains("RESULT=OK")
+    );
+    let reply = sam.ask("NAMING LOOKUP NAME=ME");
+    let dest = Destination::from_base64(reply.split_once("VALUE=").unwrap().1).unwrap();
     (sam, dest)
 }
 
@@ -552,12 +554,45 @@ fn i2cp_send(socket: &mut TcpStream, sam: &mut Client, dest: &Destination) {
 }
 
 #[test]
+fn test_sam_traffic_during_lookup() {
+    let (hold, pending) = std::sync::mpsc::channel();
+    let bridge = Bridge::start("sam-lookup", None, Some(hold)).unwrap();
+    for style in ["RAW", "DATAGRAM"] {
+        let (mut receiver, dest) = packet_session(&bridge, style, style);
+        let (mut sender, peer) = packet_session(&bridge, style, &format!("send-{style}"));
+        let name = peer.hash().b32();
+        receiver.send(&format!("NAMING LOOKUP NAME={name}"));
+        let Command::Resolve(hash, reply) = pending.recv_timeout(Duration::from_secs(10)).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(hash, peer.hash());
+        receiver.send("PING later");
+        sender.send(&format!("{style} SEND DESTINATION={} SIZE=5", dest.to_base64()));
+        sender.0.get_mut().write_all(b"hello").unwrap();
+        let header = if style == "RAW" {
+            "RAW RECEIVED SIZE=5".to_owned()
+        } else {
+            format!("DATAGRAM RECEIVED DESTINATION={} SIZE=5", peer.to_base64())
+        };
+        assert_eq!(receiver.line(), header);
+        let mut body = [0; 5];
+        receiver.0.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"hello");
+
+        let expected = format!("NAMING REPLY RESULT=OK NAME={name} VALUE={}", peer.to_base64());
+        assert!(reply.send(Ok(peer)).is_ok());
+        assert_eq!(receiver.line(), expected);
+        assert_eq!(receiver.line(), "PONG later");
+    }
+}
+
+#[test]
 fn test_i2cp_traffic_during_lookups() {
     use i2p::wire::Put;
     let (hold, pending) = std::sync::mpsc::channel();
     let bridge = Bridge::start("held", None, Some(hold)).unwrap();
     let at = bridge.i2cp();
-    let (mut sam, dest) = raw_session(&bridge);
+    let (mut sam, dest) = packet_session(&bridge, "RAW", "raw");
     let owner = Keys::destination();
     let mut socket = i2cp_session(at, &owner, true);
     i2cp_send(&mut socket, &mut sam, &dest);
@@ -606,7 +641,7 @@ fn test_client_signed_i2cp_session_and_two_way_raw_sam_delivery() {
 fn i2cp_delivery(fast: bool) {
     let bridge = Bridge::new("i2cp");
     let at = bridge.i2cp();
-    let (mut sam, dest) = raw_session(&bridge);
+    let (mut sam, dest) = packet_session(&bridge, "RAW", "raw");
     let owner = Keys::destination();
     let mut invalid = i2cp_open(at);
     let mut bad = i2cp_config(&owner, fast);
