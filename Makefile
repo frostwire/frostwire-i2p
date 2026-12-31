@@ -1,6 +1,6 @@
 # Created by Angel Leon (@gubatron)
 # Makefile of frostwire-i2p. `make gates` is what CI runs; every CI step is one of these targets.
-.PHONY: help fmt fmt-check clippy test doc doc-examples msrv deny coverage gates release fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin fuzz-clean package-check live load clean-coverage
+.PHONY: help fmt fmt-check clippy test doc doc-examples msrv deny min-versions coverage gates release fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin fuzz-clean package-check live load clean-coverage
 
 default: help
 CARGO_CMD=/usr/bin/env cargo
@@ -56,6 +56,9 @@ msrv: ## Type-check on the minimum supported Rust version
 deny: ## Advisories, licences, bans and sources (deny.toml); advisories and sources of fuzz/ too
 	cargo deny --locked check
 	cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories sources
+
+min-versions: ## Build and check the lowest direct dependency versions for advisories
+	./scripts/min_versions.sh
 
 coverage: ## Tests under instrumentation; fails under the floors
 	mkdir -p $(COVERAGE_DIR)

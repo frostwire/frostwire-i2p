@@ -6,6 +6,7 @@
 | Tests | `make test` | all pass; none uses the internet |
 | Docs | `make doc doc-coverage doc-examples` | no warning; every public item documented; an example for each public item, and a guide with one on the crate page and each public module |
 | Dependencies | `make deny` | `deny.toml` |
+| Lowest direct dependency versions | `make min-versions` | the library builds and passes the RustSec advisory check |
 | Oldest Rust | `make msrv` | 1.100 |
 | Coverage | `make coverage` | the floors in the Makefile, which only go up |
 | Fuzz corpora | `make fuzz-build fuzz-replay` | no crash |
@@ -18,7 +19,7 @@ and the tests on macOS and Windows too.
   specifications, not from this crate, and a network of them in memory.
 - Speed tests count work or compare workloads on the same machine. Avoid fixed time limits.
 - A bug gets a test that fails without the fix.
-- `audit.yml` runs `make deny` daily, `fuzz.yml` fuzzes every target for five minutes weekly. A red run
+- `audit.yml` runs `make deny` and `make min-versions` daily, `fuzz.yml` fuzzes every target for five minutes weekly. A red run
   comes first: reproduce the uploaded crash file with `cargo +nightly fuzz run TARGET FILE`, then fix it
   with a test that failed before.
 - Fuzzing: `make fuzz TARGET=i2np FUZZ_SECONDS=600`, then `make fuzz-cmin TARGET=i2np` before
