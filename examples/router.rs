@@ -5,8 +5,9 @@
 //! input ends (Ctrl-D). Prints a line about it now and then.
 //!
 //! `cargo run --release --example router -- DATA_DIR [SAM_ADDRESS [LISTEN PUBLIC]]`; the address is
-//! 127.0.0.1:7656 unless given. LISTEN and PUBLIC are for [`Config::incoming`]. With `I2P_TRACE=FILE` it also writes a line about each stream and tunnel every
-//! second, each with the time in milliseconds in front: see `Stream::trace` and `Tunnels::trace`.
+//! 127.0.0.1:7656 unless given. LISTEN and PUBLIC are for [`Config::incoming`].
+//! With `I2P_TRACE=FILE` it writes one line per destination, stream and tunnel every second,
+//! prefixed by the time in milliseconds. See `Core::trace`, `Stream::trace` and `Tunnels::trace`.
 //! With `I2P_SHARE=KIB` it shares that many KiB/s with tunnels of others ([`Config::share`]): 257
 //! or more makes it a P-class router, which others build through most. See `docs/TRANSIT.md`.
 

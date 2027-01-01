@@ -367,8 +367,8 @@
 //! - Destinations of our own always use Ed25519 signatures.
 //!
 //! Fixed bounds keep memory in check, among them the links to other routers (300 with
-//! the usual share, from 120 to 1400 with others), 1000 tunnels of others, 1024 streams for each
-//! destination and 1024 connections to the SAM bridge.
+//! the usual share, from 120 to 1400 with others), 1000 tunnels of others, 1024 streams and 4096 remembered
+//! peers per destination and 1024 connections to the SAM bridge.
 //!
 //! # The rest of the API
 //!

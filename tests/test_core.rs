@@ -239,6 +239,46 @@ fn test_a_stream_survives_when_both_ends_lose_all_tunnels_at_once() {
     assert!(up == [1; 5000] && down == [2; 5000]);
 }
 
+#[test]
+fn test_a_destination_remembers_a_limited_number_of_peers() {
+    let mut net = Net::new(60, 2, 60);
+    let start = net.now;
+    let (alice, mut bob) = (open(&mut net, 0), open(&mut net, 1));
+    let stream = connect(&mut net, &alice, bob.keys.public()).unwrap();
+    let mut other = bob.incoming.try_recv().unwrap();
+
+    let path = |net: &Net| {
+        let prefix = format!("S,{},{},", stream.client, stream.id);
+        let trace = net.cores[0].1.trace();
+        let line = trace.iter().find(|line| line.starts_with(&prefix)).unwrap();
+        let fields: Vec<_> = line.split(',').collect();
+        (fields[17].parse::<u32>().unwrap(), fields[18].parse::<u32>().unwrap())
+    };
+    let (tunnel, lease) = path(&net);
+    assert!(tunnel != 0 && lease != 0);
+    net.run(2, |_| false); // Make Bob older than all the cancelled dials.
+    for batch in 1..=9 {
+        for _ in 0..512 {
+            let (reply, answer) = oneshot::channel();
+            let to = Keys::destination().public().clone();
+            net.cores[0].1.connect_stream(alice.client, to, reply, net.now);
+            // The opening packet is queued. Cancel the dial before the next poll.
+            drop(answer);
+        }
+        let trace = net.cores[0].1.trace();
+        let line = trace.iter().find(|line| line.starts_with("D,")).unwrap();
+        let peers = line.rsplit(',').next().unwrap().parse::<usize>().unwrap();
+        assert_eq!(peers, (1 + batch * 512).min(4096));
+        net.run(1, |_| false);
+    }
+
+    // Writing could recreate an evicted peer.
+    assert_eq!(path(&net), (tunnel, lease));
+    write(&mut net, 0, &stream, b"still here");
+    assert_eq!(read(&mut net, &mut other, 30).0, b"still here");
+    assert!(net.now - start < 600_000);
+}
+
 /// Speed is judged by these numbers, so they have to be right.
 #[test]
 fn test_a_trace_tells_what_streams_and_tunnels_do() {

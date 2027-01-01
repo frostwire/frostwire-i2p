@@ -343,7 +343,8 @@ impl Core {
         self.info = info;
     }
 
-    /// All streams and tunnels, one line each, for measurements.
+    /// One line per destination, stream and tunnel. Destination lines contain `D`, the client ID,
+    /// counts of readable and unreadable encrypted messages, and the number of remembered peers.
     pub fn trace(&self) -> Vec<String> {
         let mut out = Vec::new();
         self.clients.values().for_each(|client| client.trace(&mut out));

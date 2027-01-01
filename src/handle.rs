@@ -58,7 +58,7 @@ pub enum Command {
     CloseStream(ClientId, u32),
     /// Find the destination behind a hash.
     Resolve(Hash, oneshot::Sender<Result<Destination>>),
-    /// Describe all streams and tunnels, for measurements.
+    /// Describe all destinations, streams and tunnels, for measurements.
     Trace(oneshot::Sender<Vec<String>>),
     /// Take no new tunnels of others, before stopping.
     Drain,
@@ -186,7 +186,7 @@ impl Handle {
         self.call(Command::Resolve(key, reply), answer).await?
     }
 
-    /// Describes all streams and tunnels. Blocks; for use outside of the runtime.
+    /// Describes all destinations, streams and tunnels. Blocks; for use outside of the runtime.
     pub fn trace(&self) -> Vec<String> {
         let (reply, answer) = oneshot::channel();
         // A stopped router has none.

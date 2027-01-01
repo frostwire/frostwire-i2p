@@ -345,10 +345,10 @@ impl Client {
 
     /// A line for each stream: `S`, our client, stream, peer, its numbers ([`Stream::trace`]), the
     /// outbound tunnel and the lease in use, and how often the lease changed. Before them `D`, our
-    /// client, and how many encrypted messages to it could be read and how many not: whether
-    /// answers get lost on the way or here.
+    /// client, the counts of readable and unreadable encrypted messages, and the number of peers
+    /// the client remembers.
     pub(super) fn trace(&self, out: &mut Vec<String>) {
-        out.push(format!("D,{},{},{}", self.id, self.messages.0, self.messages.1));
+        out.push(format!("D,{},{},{},{}", self.id, self.messages.0, self.messages.1, self.peers.len()));
         for (number, connection) in &self.streams {
             let peer = self.peers.get(&connection.peer);
             let tunnel = peer.and_then(|peer| peer.tunnel).unwrap_or(0);
@@ -358,6 +358,26 @@ impl Client {
             let name = name.get(..6).unwrap_or_default();
             out.push(format!("S,{},{number},{name},{numbers},{tunnel},{lease},{switches}", self.id));
         }
+    }
+
+    /// Remember a peer, making room first if needed.
+    fn peer(&mut self, to: Hash, now: u64) -> &mut Peer {
+        if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&to) {
+            // MAX_STREAMS is smaller than MAX_PEERS, so there is always a candidate.
+            let streaming: HashSet<Hash> = self.streams.values().map(|stream| stream.peer).collect();
+            let oldest = self
+                .peers
+                .iter()
+                .filter(|(id, _)| !streaming.contains(*id))
+                .min_by_key(|(_, peer)| (!peer.waiting.is_empty(), peer.used))
+                .map(|(id, _)| *id);
+            if let Some(id) = oldest {
+                self.peers.remove(&id);
+            }
+        }
+        let peer = self.peers.entry(to).or_default();
+        peer.used = now;
+        peer
     }
 
     /// Whether datagrams come and go here.
@@ -707,9 +727,6 @@ impl Core {
                 for key in client.sessions.owed(now) {
                     core.send_owed(client, &key);
                 }
-                if client.peers.len() > MAX_PEERS {
-                    client.peers.retain(|_, peer| now.saturating_sub(peer.used) < 600_000);
-                }
                 core.send_waiting(client);
                 core.update_lease_set(client);
                 core.publish_lease_set(client);
@@ -728,7 +745,7 @@ impl Core {
         let peer = client.peers.keys().copied().chain(client.sessions.home(key)).find(names_key);
         // Without a lease set there is no way to send it; a later message will carry it.
         let Some(peer) = peer else { return };
-        client.peers.entry(peer).or_default().used = now;
+        client.peer(peer, now);
         if let Ok(sealed) = client.sessions.encrypt(key, &[], now) {
             self.send_garlic(client, peer, vec![sealed]);
         }
@@ -887,10 +904,10 @@ impl Core {
     /// Sends streaming packets to a destination, or keeps them until we have its lease set.
     fn send_packets(&mut self, client: &mut Client, to: Hash, packets: Vec<Vec<u8>>) {
         let now = self.now;
-        let peer = client.peers.entry(to).or_default();
-        peer.used = now;
-        self.adopt_lease_set(client.id, &to);
-        let Some(set) = self.lease_set(Some(client.id), &to) else {
+        let id = client.id;
+        let peer = client.peer(to, now);
+        self.adopt_lease_set(id, &to);
+        let Some(set) = self.lease_set(Some(id), &to) else {
             for packet in packets {
                 if peer.waiting.len() < MAX_WAITING {
                     peer.waiting.push_back(packet);

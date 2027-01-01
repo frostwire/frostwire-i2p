@@ -645,8 +645,8 @@ impl Router {
         status
     }
 
-    /// All streams and tunnels, one line each (`Core::trace`), for `I2P_TRACE` in
-    /// `examples/router.rs`.
+    /// One line per destination, stream and tunnel for `I2P_TRACE` in `examples/router.rs`.
+    /// See [`Core::trace`] for the destination fields.
     #[doc(hidden)]
     pub fn trace(&self) -> Vec<String> {
         self.handle.trace()
