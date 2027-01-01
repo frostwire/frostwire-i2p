@@ -283,6 +283,9 @@
 //! the last test. Inconclusive tests retry in a minute and keep the previous decision for
 //! that address. Turn off [`Config::listen`] to keep both transports outbound-only.
 //!
+//! When packets arrive in bursts, the router reads up to 64 SSU2 datagrams at a time
+//! from either the IPv4 or the IPv6 socket before returning to other work.
+//!
 //! [`Status::public_address`] says where others dial, [`Status::transit_tunnels`] and
 //! [`Status::transit_bytes`] show current tunnels and the bytes charged before forwarding.
 //! [`Status::transit_builds_queued`] counts build responses admitted by a transport,

@@ -26,8 +26,31 @@ use i2p::transport::link::{LinkReader, LinkWriter, dial};
 use i2p::transport::ntcp2::{Block, Peer};
 use i2p::{Config, Error, Router, State, Status};
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::runtime::Runtime;
+
+#[tokio::test]
+async fn test_udp_batches_preserve_order_and_leave_the_rest_for_next_turn() {
+    for address in ["[::1]:0", "127.0.0.1:0"] {
+        let socket = UdpSocket::bind(address).await.unwrap();
+        let local = socket.local_addr().unwrap();
+        for number in 0..70 {
+            socket.send_to(&[number], local).await.unwrap();
+        }
+
+        let mut buffer = [0; 8];
+        for expected in [0..64, 64..70] {
+            let first = socket.recv_from(&mut buffer).await.unwrap();
+            let mut numbers = Vec::new();
+            i2p::transport::receive_batch(&socket, &mut buffer, first, |from, bytes| {
+                assert_eq!(from, local);
+                numbers.push(bytes[0]);
+            });
+            assert_eq!(numbers.len(), expected.len(), "{address}");
+            assert!(numbers.into_iter().eq(expected));
+        }
+    }
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64

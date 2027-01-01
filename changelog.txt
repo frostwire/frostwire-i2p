@@ -6,6 +6,8 @@ Unreleased
 
   - SAM RAW and DATAGRAM sessions keep receiving packets during name lookups.
 
+  - The router now reads up to 64 UDP packets at a time over IPv6, as it does over IPv4.
+
 0.1.9 2026-12-30
 
   - A peer that keeps requesting new session keys can no longer overflow the key counter.

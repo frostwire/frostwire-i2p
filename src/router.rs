@@ -29,6 +29,7 @@ use crate::i2np::{Message, seconds};
 use crate::netdb::NetDb;
 use crate::transport::link::{self, Door, LinkReader, LinkWriter};
 use crate::transport::ntcp2::{Block, Peer};
+use crate::transport::receive_batch;
 use crate::transport::ssu2::endpoint::{Endpoint, Output};
 use crate::transport::ssu2::peer_test::{Observations, Reachability, Verdict, tests_others};
 use crate::transport::ssu2::relay::{Introducer, MAX_INTRODUCERS, introduces_others};
@@ -93,8 +94,6 @@ const LINK_PATIENCE: (Duration, Duration) = (Duration::from_secs(30), Duration::
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to prefer the other transport to a router after a dial failed.
 const FAILED_FOR: Duration = Duration::from_mins(10);
-/// Datagrams read in one go before the driver looks at anything else.
-const DATAGRAMS_AT_ONCE: usize = 64;
 /// How often the router asks others whether they reach its UDP port.
 const RETEST: Duration = Duration::from_mins(20);
 /// A clock that turns back by more than this starts SSU2 anew, in milliseconds.
@@ -1054,18 +1053,13 @@ impl Driver {
                 },
                 Some(event) = incoming.recv() => self.handle(event, &events),
                 received = receive(socket.as_deref(), &mut datagram) => {
-                    if let Ok((len, from)) = received {
-                        self.datagram(from, datagram.get(..len).unwrap_or_default());
-                        // More may be waiting; reading them now saves trips through the loop.
-                        for _ in 1..DATAGRAMS_AT_ONCE {
-                            let Some(Ok((len, from))) = socket.as_deref().map(|s| s.try_recv_from(&mut datagram)) else { break };
-                            self.datagram(from, datagram.get(..len).unwrap_or_default());
-                        }
+                    if let (Some(socket), Ok(first)) = (socket.as_deref(), received) {
+                        receive_batch(socket, &mut datagram, first, |from, bytes| self.datagram(from, bytes));
                     }
                 }
                 received = receive(socket6.as_deref(), &mut datagram6) => {
-                    if let Ok((len, from)) = received {
-                        self.datagram(from, datagram6.get(..len).unwrap_or_default());
+                    if let (Some(socket), Ok(first)) = (socket6.as_deref(), received) {
+                        receive_batch(socket, &mut datagram6, first, |from, bytes| self.datagram(from, bytes));
                     }
                 }
                 _ = slow.tick() => self.housekeeping(&events),
