@@ -394,7 +394,12 @@ impl Session {
             self.probe = Some(Probe { at: from, data, deadline: now.saturating_add(PATH_FOR), next: now });
         }
         for block in read {
+            let ends = matches!(block, Block::Termination { .. });
             self.take(block, now, &mut events);
+            // Only padding may follow it; whatever else does gets no say.
+            if ends {
+                break;
+            }
         }
         Ok(events)
     }

@@ -109,3 +109,10 @@ path = "fuzz_targets/ssu2_packet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ssu2_endpoint"
+path = "fuzz_targets/ssu2_endpoint.rs"
+test = false
+doc = false
+bench = false

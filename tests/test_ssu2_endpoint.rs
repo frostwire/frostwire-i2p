@@ -1272,6 +1272,23 @@ fn talk(
 }
 
 #[test]
+fn test_a_session_ends_once_whatever_follows_its_termination() {
+    let me = Node::with(public(1), &[], 0);
+    let mut bob = Node::new(2);
+    let mut session = raw_session(&me, &mut bob, NOW);
+    let termination = Block::Termination { received: 0, reason: 0 };
+    session.send_once(termination.clone());
+    session.send_once(termination);
+    session.send_once(Block::I2np(data(4, 7).to_short()));
+    let packets = session.poll(NOW);
+    assert_eq!(packets.len(), 1);
+    bob.endpoint.receive(me.at, &packets[0].1, NOW);
+    sends(&mut bob, NOW);
+    assert_eq!(bob.downs().len(), 1);
+    assert!(bob.messages().is_empty(), "a message after the termination");
+}
+
+#[test]
 fn test_answers_waiting_for_a_peer_have_a_limit() {
     let me = Node::with(public(1), &[], 0);
     let mut bob = Node::with(public(2), &[("caps", "BC")], 0);

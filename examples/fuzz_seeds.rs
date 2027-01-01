@@ -7,9 +7,12 @@ use i2p::data::{Address, Hash, Keys, Lease, LeaseSet, Mapping, RouterInfo};
 use i2p::garlic::{Clove, NextKey, Payload, Target};
 use i2p::i2np::{Body, Entry, Lookup, LookupKind, Message, Store};
 use i2p::streaming::packet::{CLOSE, Packet, SYN};
+use i2p::transport::ssu2::blocks::{self, Block};
 use i2p::tunnel::gateway::{Delivery, Packer};
 
 const NOW: u32 = 1_797_336_000;
+/// The endpoint target's clock, which a message must not have expired by.
+const NOW_MS: u64 = 1_800_000_060_000;
 
 fn main() {
     let root = std::path::PathBuf::from(std::env::args().nth(1).expect("usage: fuzz_seeds CORPUS_DIR"));
@@ -107,4 +110,33 @@ fn main() {
                        </controlURL></service><errorCode>725</errorCode>";
     save("upnp", "description", &pick(2, description.as_bytes()));
     save("upnp", "url", &pick(3, b"http://192.168.1.1:5000/rootDesc.xml"));
+    // Peers of an endpoint: the number of peers, then steps of a kind, an argument and bytes.
+    let step = |kind: u8, arg: u8, bytes: &[u8]| {
+        [&[kind, arg][..], &u16::try_from(bytes.len()).unwrap().to_be_bytes(), bytes].concat()
+    };
+    let sealed = |arg: u8, list: &[Block]| step(0, arg, &blocks::write(list));
+    let message = Block::I2np(Message::new(NOW_MS, Body::Data(vec![1; 40])).to_short());
+    let end = Block::Termination { received: 0, reason: 0 };
+    let peers = |two: u8, steps: &[Vec<u8>]| [vec![two], steps.concat()].concat();
+    let ends = sealed(0, &[end.clone(), end.clone(), message.clone()]);
+    save("ssu2_endpoint", "termination", &peers(0, &[ends]));
+    let first = Block::FirstFragment { id: 9, data: vec![20; 40] };
+    let follow = Block::FollowOn { id: 9, number: 1, last: true, data: vec![1; 40] };
+    let asks = [Block::RelayTagRequest, Block::NewToken { expires: NOW + 60, token: 5 }];
+    let talk = [
+        sealed(8, &[message, first]),
+        sealed(1, &[follow, Block::Ack { through: 0, count: 0, ranges: vec![] }]),
+        sealed(3, &asks),
+        step(3, 12, &[]),
+        sealed(0, &[Block::RouterInfo { data: info.as_bytes().to_vec(), flood: false }]),
+        step(3, 19, &[]),
+        // Its length says "all that is left", so that mutations can add blocks behind it.
+        [vec![0, 1, 0xff, 0xff], blocks::write(&[end])].concat(),
+    ];
+    save("ssu2_endpoint", "talk", &peers(1, &talk));
+    let test = Block::PeerTest { number: 6, code: 0, hash: None, data: vec![2; 80] };
+    let response = Block::RelayResponse { code: 0, data: vec![2; 80] };
+    let outside =
+        [step(1, 0, &blocks::write(&[test])), step(1, 8, &blocks::write(&[response])), step(2, 0, &[7; 64])];
+    save("ssu2_endpoint", "outside", &peers(0, &outside));
 }
