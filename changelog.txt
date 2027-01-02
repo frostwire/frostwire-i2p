@@ -1,5 +1,8 @@
 Unreleased
 
+  - Opening messages in an established session takes less CPU. In a local release build it took
+    86% fewer instructions per message with no loss and 83% fewer with three in four messages lost.
+
   - One router can no longer use up all the SSU2 introductions or peer tests we do for others.
 
   - The crate no longer accepts versions of rustls and ring with known vulnerabilities, or versions of

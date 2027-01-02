@@ -209,6 +209,35 @@ fn test_replays_and_stale_handshakes_are_refused() {
     assert!(pair.bob.decrypt(&[0; 7], NOW).is_err());
 }
 
+#[test]
+fn test_opening_session_messages_costs_about_as_much_as_making_them() {
+    use std::time::{Duration, Instant};
+
+    // With only every fourth message delivered, the 512-message window behind fills with gaps.
+    // Compare with making the whole batch, since Bob derives keys even for lost messages.
+    for (stride, percent) in [(1, 150), (4, 120)] {
+        let mut made = Duration::MAX;
+        let mut opened = Duration::MAX;
+        for _ in 0..5 {
+            let mut pair = Pair::new();
+            pair.ask("hello");
+            pair.answer("hi");
+            pair.ask("picked");
+            let (_, bob) = pair.keys();
+            let start = Instant::now();
+            let messages: Vec<_> = (0..4096).map(|_| pair.alice.encrypt(&bob, &[], NOW).unwrap()).collect();
+            made = made.min(start.elapsed());
+
+            let start = Instant::now();
+            for message in messages.iter().skip(stride - 1).step_by(stride) {
+                pair.bob.decrypt(message, NOW).unwrap();
+            }
+            opened = opened.min(start.elapsed());
+        }
+        assert!(opened * 100 < made * percent, "stride {stride}: {opened:?} to open, {made:?} to make");
+    }
+}
+
 /// Seen on the live network: a transfer that had lost 256 messages, one here and one there, stood
 /// still, as the tags of these had taken every place that the next ones needed.
 #[test]

@@ -479,6 +479,9 @@ impl Sessions {
             SetKind::Session => self.session(&entry, tag, reader.take_rest(), now),
         };
         if let Some(set) = self.sets.get_mut(&entry.set) {
+            if let Ok(index) = set.waiting.binary_search_by_key(&entry.number, |&(number, _)| number) {
+                set.waiting.remove(index);
+            }
             set.reached = set.reached.max(usize::from(entry.number) + 1);
         }
         self.extend(entry.set, &entry.peer);
@@ -811,7 +814,6 @@ impl Sessions {
     fn extend(&mut self, serial: u64, peer: &PeerKey) {
         let Some(set) = self.sets.get_mut(&serial) else { return };
         let ahead = if set.kind == SetKind::Session { LOOKAHEAD } else { REPLY_LOOKAHEAD };
-        set.waiting.retain(|(_, tag)| self.tags.contains_key(tag));
         while (set.tags.next as usize) < set.reached.saturating_add(ahead) {
             let Some((number, tag, key)) = set.tags.advance() else { break };
             set.waiting.push_back((number, tag));
