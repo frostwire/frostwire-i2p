@@ -194,6 +194,53 @@ fn test_new_diffie_hellman_keys_are_agreed_while_messages_flow() {
     assert!(pair.alice.established(pair.bob.public()));
 }
 
+/// Hold back Alice's first key announcement.
+fn pending_announcement() -> (Pair, Vec<u8>) {
+    let mut pair = Pair::new();
+    pair.ask("hello");
+    pair.answer("hi");
+    for _ in 0..16_384 {
+        pair.ask("m");
+    }
+    let sealed = pair.alice.encrypt(pair.bob.public(), &says("change"), pair.now).unwrap();
+    (pair, sealed)
+}
+
+#[test]
+fn test_a_late_message_of_an_old_session_does_not_change_the_new_one() {
+    let (mut pair, late) = pending_announcement();
+    pair.now += 61_000;
+    pair.ask("start over");
+    pair.answer("hi");
+    pair.ask("go");
+
+    let received = pair.bob.decrypt(&late, pair.now).unwrap();
+    assert_eq!(heard(&received), "change");
+    assert_eq!(received.payload.next_keys.len(), 1);
+
+    pair.now += 181_000;
+    pair.bob.expire(pair.now);
+    pair.ask("still here");
+    assert!(pair.bob.owed(pair.now).is_empty());
+}
+
+#[test]
+fn test_a_repeated_announcement_gets_another_answer() {
+    let (mut pair, first) = pending_announcement();
+    let (alice, _) = pair.keys();
+    pair.bob.decrypt(&first, pair.now).unwrap();
+    pair.bob.encrypt(&alice, &says("lost"), pair.now).unwrap();
+    pair.ask("again");
+    let reply = pair.bob.encrypt(&alice, &says("retry"), pair.now).unwrap();
+    let received = pair.alice.decrypt(&reply, pair.now).unwrap();
+    assert!(matches!(received.payload.next_keys.as_slice(), [NextKey { reverse: true, .. }]));
+
+    // Only the new set can open this message.
+    pair.now += 181_000;
+    pair.bob.expire(pair.now);
+    pair.ask("new keys");
+}
+
 #[test]
 fn test_replays_and_stale_handshakes_are_refused() {
     let mut pair = Pair::new();

@@ -566,7 +566,7 @@ impl Sessions {
                     sending.answered(next);
                 }
             } else {
-                self.announced(&entry.peer, next, now);
+                self.announced(&entry.peer, entry.set, next, now);
             }
         }
         if payload.terminated {
@@ -576,14 +576,19 @@ impl Sessions {
     }
 
     /// Handles the peer's announcement of new keys for the direction in which it sends.
-    fn announced(&mut self, from: &PeerKey, next: &NextKey, now: u64) {
+    fn announced(&mut self, from: &PeerKey, set: u64, next: &NextKey, now: u64) {
         let Some(peer) = self.peers.get_mut(from) else { return };
+        // The peer repeats an announcement under the old set until it sees our answer.
+        let repeated = peer.receiving.handled.as_ref() == Some(next);
+        if !repeated && peer.receiving.set != Some(set) {
+            return;
+        }
         peer.owes_answer = true;
         peer.owes_since.get_or_insert(now);
-        if peer.receiving.handled.as_ref() == Some(next) {
-            return; // The peer repeats itself until it sees our answer.
+        if repeated {
+            return;
         }
-        let Some(old) = peer.receiving.set.and_then(|set| self.sets.get_mut(&set)) else { return };
+        let Some(old) = self.sets.get_mut(&set) else { return };
         let ratchet = &mut peer.receiving.ratchet;
         match next.key {
             Some(key) => ratchet.theirs = Some((next.id, key)),

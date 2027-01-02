@@ -1,5 +1,8 @@
 Unreleased
 
+  - A delayed key announcement from an old session can no longer make the new session stop
+    receiving messages.
+
   - Opening messages in an established session takes less CPU. In a local release build it took
     86% fewer instructions per message with no loss and 83% fewer with three in four messages lost.
 
