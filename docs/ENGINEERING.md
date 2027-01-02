@@ -11,7 +11,7 @@
 | Coverage | `make coverage` | the floors in the Makefile, which only go up |
 | Fuzz corpora | `make fuzz-build fuzz-replay` | no crash |
 
-`make gates` runs formatting, lints, tests and docs; do that before a commit. CI runs every line on Linux
+Run `make gates` before each commit for formatting, lints, tests and docs. Push CI runs all but `make min-versions` on Linux
 and the tests on macOS and Windows too.
 
 - The library denies `indexing_slicing`, `arithmetic_side_effects`, `expect_used` and `panic`. Give each `#[expect]` a reason.

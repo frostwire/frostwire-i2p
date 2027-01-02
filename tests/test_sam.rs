@@ -869,6 +869,7 @@ fn test_a_destination_is_refused_while_it_is_in_use_and_free_again_after() {
     drop(first);
     let mut again = bridge.client();
     assert!(again.ask(&create("c")).contains("RESULT=OK"));
+    assert!(accept.line().starts_with("STREAM STATUS RESULT=I2P_ERROR"));
 }
 
 /// A PRIMARY session without subsessions, and its destination.
@@ -1062,8 +1063,10 @@ fn test_subsession_commands_that_are_refused() {
     for command in
         ["ACCEPT ID=t".into(), "FORWARD ID=t PORT=9".into(), format!("CONNECT ID=t DESTINATION={address}")]
     {
-        let reply = control.ask(&format!("STREAM {command}"));
-        assert!(reply.starts_with("STREAM STATUS RESULT=I2P_ERROR"), "{command}: {reply}");
+        for suffix in ["", " SILENT=true"] {
+            let reply = control.ask(&format!("STREAM {command}{suffix}"));
+            assert!(reply.starts_with("STREAM STATUS RESULT=I2P_ERROR"), "{command}{suffix}: {reply}");
+        }
     }
     assert!(control.ask("SESSION REMOVE ID=t").contains("RESULT=OK"));
 }

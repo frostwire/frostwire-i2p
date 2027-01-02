@@ -12,7 +12,7 @@
 | `sam`, `handle` | The bridge, and the channel through which tasks reach the core. |
 | `netdb`, `reseed`, `data`, `i2np`, `crypto`, `wire`, `encoding` | What they say. |
 
-All but `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public for the tests only.
+All but `clock`, `router`, `data`, `encoding` and the errors are `#[doc(hidden)]`: public for the tests only.
 
 ## Decisions
 

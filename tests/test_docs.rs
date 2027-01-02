@@ -1,4 +1,4 @@
-//! The crate manual lists every public router setting.
+//! The crate manual lists every public router setting and SAM option.
 
 #[test]
 fn settings_cover_config_fields() {
@@ -23,4 +23,28 @@ fn settings_cover_config_fields() {
         let link = format!("[`Config::{field}`]");
         assert!(settings.contains(&link), "Settings is missing {link}");
     }
+}
+
+#[test]
+fn sam_covers_options() {
+    use std::collections::BTreeSet;
+
+    let mut options = BTreeSet::new();
+    for source in [include_str!("../src/sam.rs"), include_str!("../src/sam/datagram.rs")] {
+        for prefix in [".get(\"", "port(\""] {
+            for tail in source.split(prefix).skip(1) {
+                let (name, _) = tail.split_once('"').unwrap();
+                if name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()) {
+                    options.insert(name);
+                }
+            }
+        }
+    }
+    assert!(!options.is_empty());
+
+    let (_, manual) = include_str!("../src/lib.rs").split_once("//! # Carrying traffic through SAM").unwrap();
+    let (sam, _) = manual.split_once("//! ## I2CP sessions").unwrap();
+    let words: BTreeSet<_> = sam.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+    let missing: Vec<_> = options.difference(&words).collect();
+    assert!(missing.is_empty(), "SAM is missing {missing:?}");
 }

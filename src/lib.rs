@@ -203,20 +203,68 @@
 //! | `SESSION ADD`, `SESSION REMOVE` | Adds a STREAM, DATAGRAM or RAW subsession to it, or ends one and its streams. |
 //! | `STREAM CONNECT` | Connects to a `.b32.i2p` name, a name in `hosts.txt` or a whole destination. |
 //! | `STREAM ACCEPT` | Waits for one incoming stream. |
-//! | `STREAM FORWARD` | Hands every incoming stream to a server on loopback. |
+//! | `STREAM FORWARD` | Hands every incoming stream to a local server on PORT. |
 //! | `NAMING LOOKUP` | Turns a name into a destination; `NAME=ME` is the session's own. |
 //! | `PING`, `QUIT` | Keep a connection alive, end it. |
 //!
 //! `SESSION CREATE` understands `inbound.quantity` and `outbound.quantity` (tunnels each way, 1 to 6, 2
 //! unless given) and `inbound.length` and `outbound.length` (hops, 1 to 4, 3 unless given). The larger
-//! of the two counts for both directions. Other options are ignored.
+//! of the two counts for both directions. Other tunnel options are ignored.
 //!
-//! With STYLE=DATAGRAM or RAW, use DATAGRAM SEND or RAW SEND with DESTINATION,
-//! SIZE and exactly that many bytes after the newline. The limit is 30 KiB.
-//! DATAGRAM verifies the sender signature but does not prevent replay. RAW has no
-//! sender authentication. Use FROM_PORT and TO_PORT for stream and packet ports.
-//! Set [`Config::sam_udp`] to a fixed loopback address to enable UDP input and
-//! session PORT forwarding. Anyone on that computer can use the bridge.
+//! For both stream and datagram forwarding, `HOST` must be a loopback IP address.
+//!
+//! After `STREAM STATUS RESULT=OK`, `STREAM ACCEPT` waits for a caller. If the session ends while
+//! it waits, it sends `STREAM STATUS RESULT=I2P_ERROR`. Otherwise it sends the caller's destination
+//! on one line, then the stream data. With SAM 3.2 or 3.3 the line ends in `FROM_PORT=n TO_PORT=n`.
+//! `STREAM FORWARD` starts each connection to the local server with the same line.
+//! Use `SILENT=true` to omit it when the server knows nothing of SAM, as with a web server.
+//! On dedicated stream connections, silent ACCEPT and CONNECT send `STREAM STATUS` only to report
+//! `RESULT=INVALID_ID` for an unknown session. FORWARD still replies on the control connection.
+//!
+//! ```no_run
+//! use std::io::{self, BufRead, BufReader, Read, Write};
+//! use std::net::TcpStream;
+//!
+//! // Keep the demo session open and pass a fresh connection after HELLO VERSION.
+//! fn accept(stream: &mut BufReader<TcpStream>, buf: &mut [u8]) -> io::Result<usize> {
+//!     writeln!(stream.get_mut(), "STREAM ACCEPT ID=demo")?;
+//!     let mut status = String::new();
+//!     stream.by_ref().take(8192).read_line(&mut status)?;
+//!     if status.trim_end() != "STREAM STATUS RESULT=OK" {
+//!         return Err(io::Error::other(status));
+//!     }
+//!     let mut caller = String::new();
+//!     stream.by_ref().take(8192).read_line(&mut caller)?;
+//!     if !caller.ends_with('\n') {
+//!         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete SAM caller line"));
+//!     }
+//!     if caller.starts_with("STREAM STATUS ") {
+//!         return Err(io::Error::other(caller));
+//!     }
+//!     stream.read(buf) // Keep using the same reader for any data it already buffered.
+//! }
+//! ```
+//!
+//! With `STYLE=DATAGRAM` or `STYLE=RAW`, send `DATAGRAM SEND` or `RAW SEND` with `DESTINATION`,
+//! `SIZE` and exactly that many bytes after the newline (at most 30 KiB). Use a `.b32.i2p` name
+//! or a whole destination. For a name in `hosts.txt`, use `NAMING LOOKUP` first. Sends get no reply.
+//! `FROM_PORT` and `TO_PORT` set stream and packet ports. `PROTOCOL` is for RAW and defaults to 18.
+//! DATAGRAM verifies the sender signature but does not prevent replay. RAW has no sender authentication.
+//!
+//! Set [`Config::sam_udp`] to a fixed loopback address to enable UDP. Send it one packet containing
+//! `3.x ID DESTINATION [options]`, a newline and the data. Set `PORT` on the session to receive
+//! packets over UDP instead of TCP. Anyone on that computer can use the bridge.
+//!
+//! Each header below ends with a newline, followed by the data. `sender` is the sender's destination
+//! in base64. Bracketed fields appear only with SAM 3.2 or 3.3. In those versions, set `HEADER=true`
+//! on a RAW session to get the UDP header. Otherwise RAW over UDP carries only the data.
+//!
+//! | Transport | Style | Header |
+//! |---|---|---|
+//! | TCP | DATAGRAM | `DATAGRAM RECEIVED DESTINATION=sender SIZE=n [FROM_PORT=n TO_PORT=n]` |
+//! | TCP | RAW | `RAW RECEIVED SIZE=n [PROTOCOL=n FROM_PORT=n TO_PORT=n]` |
+//! | UDP | DATAGRAM | `sender [FROM_PORT=n TO_PORT=n]` |
+//! | UDP | RAW | `[PROTOCOL=n FROM_PORT=n TO_PORT=n]` |
 //!
 //! A PRIMARY session carries streams and datagrams on one destination, as a torrent client with a
 //! DHT needs. Add its subsessions, at most 32, on the connection that made it, and use their IDs
