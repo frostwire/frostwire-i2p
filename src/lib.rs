@@ -283,6 +283,10 @@
 //! the last test. Inconclusive tests retry in a minute and keep the previous decision for
 //! that address. Turn off [`Config::listen`] to keep both transports outbound-only.
 //!
+//! Each SSU2 helper table counts requests from a peer across all its sessions. A peer can
+//! hold up to 16 places in each introduction table and 8 in each peer test table. As Charlie,
+//! the router accepts up to four introductions to the same Alice in 15 seconds.
+//!
 //! When packets arrive in bursts, the router reads up to 64 SSU2 datagrams at a time
 //! from either the IPv4 or the IPv6 socket before returning to other work.
 //!

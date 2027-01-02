@@ -1532,9 +1532,7 @@ fn test_old_peer_test_messages_are_refused() {
         let mut session = raw_session(&bob, &mut charlie, now);
         let data = alice.info.as_bytes().to_vec();
         session.send_control(Block::RouterInfo { data, flood: false });
-        let mut data = signed_part(9, secs(NOW - age), alice.at);
-        let signed = [b"PeerTestValidate".as_slice(), &bob.hash.0, &data].concat();
-        data.extend_from_slice(&alice.identity.sign(&signed));
+        let data = peer_test_data(&alice, &bob, 9, NOW - age);
         session.send_control(Block::PeerTest { number: 2, code: 0, hash: Some(alice.hash), data });
         for _ in 0..10 {
             now += 10;
@@ -1657,4 +1655,155 @@ fn test_a_dial_that_gets_a_retry_still_asks_for_a_relay_tag() {
     net.run_between(5_000, |_, _, to| to < 2);
     let introducers = net.nodes[0].endpoint.introducers();
     assert_eq!(introducers.iter().map(|it| it.router).collect::<Vec<_>>(), vec![net.nodes[1].hash]);
+}
+
+fn relay_request(alice: &Node, bob: &Node, charlie: &Node, tag: u32, nonce: u32) -> Block {
+    let mut data = [nonce, tag, secs(NOW)].into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
+    data.push(2);
+    data.extend_from_slice(&endpoint_bytes(alice.at));
+    let signed = [b"RelayRequestData".as_slice(), &bob.hash.0, &charlie.hash.0, &data].concat();
+    data.extend_from_slice(&alice.identity.sign(&signed));
+    Block::RelayRequest(data)
+}
+
+fn replies(events: Vec<Event>) -> Vec<u8> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Block(Block::RelayResponse { code, .. } | Block::PeerTest { code, .. }) => Some(code),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn test_helper_rejects_self_introductions_and_still_reaches_charlie() {
+    let (mut net, _) = relay_net();
+    let now = &mut net.now;
+    let [alice, bob, charlie] = net.nodes.as_mut_slice() else { unreachable!() };
+    let other = Node::helper(4);
+    let mut session = raw_session(&other, bob, *now);
+    session.send_control(Block::RelayTagRequest);
+    let tag = talk((&other, &mut session), bob, &mut [], now, 200)
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Block(Block::RelayTag(tag)) => Some(tag),
+            _ => None,
+        })
+        .unwrap();
+    let mut refused = Vec::new();
+    for nonce in 1..=64 {
+        session.send_control(relay_request(&other, bob, &other, tag, nonce));
+        refused.extend(replies(talk((&other, &mut session), bob, &mut [], now, 100)));
+    }
+    let mut session = raw_session(alice, bob, *now);
+    let tag = charlie.endpoint.introducers()[0].tag;
+    session.send_control(relay_request(alice, bob, charlie, tag, 65));
+    assert_eq!(replies(talk((alice, &mut session), bob, std::slice::from_mut(charlie), now, 500)), [0]);
+    assert_eq!(refused, [3; 64]);
+}
+
+#[test]
+fn test_helper_bob_counts_unanswered_introductions_across_sessions() {
+    let (mut net, _) = relay_net();
+    let now = &mut net.now;
+    let [alice, bob, charlie] = net.nodes.as_mut_slice() else { unreachable!() };
+    let tag = charlie.endpoint.introducers()[0].tag;
+    let mut session = raw_session(alice, bob, *now);
+    for nonce in 1..=16 {
+        session.send_control(relay_request(alice, bob, charlie, tag, nonce));
+        assert!(replies(talk((alice, &mut session), bob, &mut [], now, 100)).is_empty());
+    }
+    let mut session = raw_session(alice, bob, *now);
+    session.send_control(relay_request(alice, bob, charlie, tag, 17));
+    assert_eq!(replies(talk((alice, &mut session), bob, &mut [], now, 500)), [3]);
+}
+
+#[test]
+fn test_helper_charlie_limits_introductions_by_alice_and_bob() {
+    let (mut net, _) = relay_net();
+    let now = &mut net.now;
+    let [_, bob, charlie] = net.nodes.as_mut_slice() else { unreachable!() };
+    let tag = charlie.endpoint.introducers()[0].tag;
+    // The first Alice gets four agreements. Three more Alices can each get four through Bob.
+    let mut codes = Vec::new();
+    for (i, nonces) in (4..).zip([1..=64, 65..=68, 69..=72, 73..=76, 77..=77]) {
+        let alice = &Node::helper(i);
+        let mut session = raw_session(alice, bob, *now);
+        for nonce in nonces {
+            session.send_control(relay_request(alice, bob, charlie, tag, nonce));
+            codes.extend(replies(talk((alice, &mut session), bob, std::slice::from_mut(charlie), now, 100)));
+        }
+    }
+    assert_eq!(codes, [[0; 4].as_slice(), &[66; 60], &[0; 12], &[66]].concat());
+}
+
+fn peer_test_data(alice: &Node, bob: &Node, nonce: u32, now: u64) -> Vec<u8> {
+    let mut data = signed_part(nonce, secs(now), alice.at);
+    let signed = [b"PeerTestValidate".as_slice(), &bob.hash.0, &data].concat();
+    data.extend_from_slice(&alice.identity.sign(&signed));
+    data
+}
+
+#[test]
+fn test_helper_bob_counts_unanswered_peer_tests_across_sessions() {
+    const BOB_LIMIT: u8 = 3;
+    let mut net = Net::of(vec![Node::helper(3), Node::helper(2)]);
+    net.dial_between(0, 1);
+    net.run(1_000, |_| true);
+    let [charlie, bob] = net.nodes.as_mut_slice() else { unreachable!() };
+    let now = &mut net.now;
+    let alice = Node::with(public(1), &[], 0);
+    let mut ask = |who: &Node, nonces: std::ops::RangeInclusive<u32>, peers: &mut [Node]| {
+        let mut session = raw_session(who, bob, *now);
+        let mut codes = Vec::new();
+        for nonce in nonces {
+            let data = peer_test_data(who, bob, nonce, *now);
+            session.send_control(Block::PeerTest { number: 1, code: 0, hash: None, data });
+            codes.extend(replies(talk((who, &mut session), bob, peers, now, 200)));
+        }
+        codes
+    };
+    // Keep Charlie silent until the other Alice asks.
+    assert!(ask(&alice, 1..=8, &mut []).is_empty());
+    assert_eq!(ask(&alice, 9..=9, &mut []), [BOB_LIMIT]);
+    assert_eq!(ask(&Node::helper(4), 10..=10, std::slice::from_mut(charlie)), [0]);
+}
+
+#[test]
+fn test_helper_peer_tests_leave_room_for_another_bob() {
+    let mut charlie = Node::helper(3);
+    let mut now = NOW;
+    let mut codes = Vec::new();
+    for (bob, nonces) in [(Node::helper(2), 1..=32), (Node::helper(4), 33..=33)] {
+        let mut session = raw_session(&bob, &mut charlie, now);
+        for nonce in nonces {
+            let alice = Node::helper(10 + nonce);
+            session.send_control(Block::RouterInfo { data: alice.info.as_bytes().to_vec(), flood: false });
+            let data = peer_test_data(&alice, &bob, u32::from(nonce), now);
+            session.send_control(Block::PeerTest { number: 2, code: 0, hash: Some(alice.hash), data });
+            codes.extend(replies(talk((&bob, &mut session), &mut charlie, &mut [], &mut now, 200)));
+        }
+    }
+    assert_eq!(codes.pop(), Some(0));
+    assert_eq!(codes, [[0; 8].as_slice(), &[66; 24]].concat());
+}
+
+#[test]
+fn test_helper_waiting_lists_silently_drop_excess_requests() {
+    let (alice, bob, mut charlie) = (Node::helper(1), Node::helper(2), Node::helper(3));
+    let mut now = NOW;
+    let mut session = raw_session(&bob, &mut charlie, now);
+    // Withhold Alice's router info. Only queued requests get UNKNOWN after three seconds.
+    for nonce in 1..=17 {
+        let Block::RelayRequest(data) = relay_request(&alice, &bob, &charlie, 7, nonce) else {
+            unreachable!()
+        };
+        session.send_control(Block::RelayIntro { alice: alice.hash, data });
+        let data = signed_part(nonce, secs(now), alice.at);
+        session.send_control(Block::PeerTest { number: 2, code: 0, hash: Some(alice.hash), data });
+    }
+    let events = talk((&bob, &mut session), &mut charlie, &mut [], &mut now, 5_000);
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Block(Block::RelayResponse { .. }))).count(), 16);
+    assert_eq!(replies(events), [70; 16 + 8]);
 }

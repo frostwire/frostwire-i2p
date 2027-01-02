@@ -18,6 +18,7 @@ use super::blocks::{self, Block};
 use super::handshake::{seal_long, with_padding};
 use super::header::{HOLE_PUNCH, Header, nonce_ids};
 use super::peer_test::{Context, endpoint_bytes, parse_endpoint, ssu2_of, testable};
+use super::{Waiting, pending_room};
 use crate::crypto::{random, random_below};
 use crate::data::{Hash, RouterInfo};
 use crate::i2np::seconds;
@@ -38,8 +39,6 @@ const ASK_FOR: u64 = 15_000;
 const INTRODUCE_FOR: u64 = 30_000;
 /// How long Bob and Charlie keep an introduction, in ms.
 const HELPER_FOR: u64 = 15_000;
-/// How long Charlie waits for Alice's router info, which Bob sends before the Relay Intro, in ms.
-const INFO_FOR: u64 = 3_000;
 /// Routers that we keep a tag for, as Bob.
 const MAX_TAGS: usize = 256;
 /// How often we forget the tags of sessions that ended, in ms. With 256 tags and a thousand
@@ -253,11 +252,20 @@ struct AliceIntro {
 
 /// A request that we pass on as Bob.
 struct BobIntro {
+    /// Alice across all her sessions.
+    alice_hash: Hash,
     /// The session with Alice.
     alice: u64,
     /// The session with Charlie.
     charlie: u64,
     /// When we forget it.
+    deadline: u64,
+}
+
+/// An introduction we agreed to as Charlie.
+struct Agreement {
+    bob: Hash,
+    alice: Hash,
     deadline: u64,
 }
 
@@ -270,9 +278,6 @@ struct Ours {
     /// When it gave us the tag.
     since: u64,
 }
-
-/// A Relay Intro waiting for Alice's router info: Bob's session, Alice, the data, until when.
-type Waiting = (u64, Hash, Vec<u8>, u64);
 
 /// Every relay in progress, in every role.
 #[derive(Default)]
@@ -295,7 +300,7 @@ pub struct Relays {
     /// Relay Intros waiting for Alice's router info.
     waiting: Vec<Waiting>,
     /// When we agreed to introductions lately, as Charlie.
-    agreed: Vec<u64>,
+    agreed: Vec<Agreement>,
     /// When we last forgot the tags of sessions that ended, in ms.
     swept: u64,
 }
@@ -456,12 +461,15 @@ impl Relays {
         if !verified(info, &message, &data, request.signed, 0) {
             return refuse(code::BOB_SIGNATURE);
         }
-        self.bob.retain(|_, intro| intro.deadline > context.now);
-        if self.bob.len() >= MAX_PENDING {
+        if alice_hash == charlie_hash
+            || !pending_room(&mut self.bob, alice_hash, context.now, MAX_PENDING, |intro| {
+                (intro.alice_hash, intro.deadline)
+            })
+        {
             return refuse(code::BOB_LIMIT);
         }
         let deadline = context.now.saturating_add(HELPER_FOR);
-        self.bob.insert(request.nonce, BobIntro { alice, charlie, deadline });
+        self.bob.insert(request.nonce, BobIntro { alice_hash, alice, charlie, deadline });
         let info = Block::RouterInfo { data: info.as_bytes().to_vec(), flood: false };
         vec![Act::Session(charlie, vec![info, Block::RelayIntro { alice: alice_hash, data }])]
     }
@@ -523,12 +531,24 @@ impl Relays {
     /// Charlie: Bob passes us Alice's request.
     fn charlie_asked(&mut self, context: &Context<'_>, bob: u64, alice: Hash, data: Vec<u8>) -> Vec<Act> {
         if !context.infos.contains_key(&alice) {
-            if self.waiting.len() < MAX_PENDING {
-                self.waiting.push((bob, alice, data, context.now.saturating_add(INFO_FOR)));
-            }
+            Waiting::enqueue(&mut self.waiting, MAX_PENDING, context, bob, alice, data);
             return Vec::new();
         }
         self.charlie_decides(context, bob, alice, &data)
+    }
+
+    /// Bob can ask for many Alices. Each Alice gets at most four hole punches per helper window.
+    fn agreement_room(&mut self, now: u64, bob: Hash, alice: Hash) -> bool {
+        let (mut from_bob, mut for_alice) = (0usize, 0usize);
+        self.agreed.retain(|entry| {
+            if entry.deadline <= now {
+                return false;
+            }
+            from_bob = from_bob.saturating_add(usize::from(entry.bob == bob));
+            for_alice = for_alice.saturating_add(usize::from(entry.alice == alice));
+            true
+        });
+        super::has_room(self.agreed.len(), from_bob, MAX_PENDING) && for_alice < 4
     }
 
     /// Charlie, once Alice's router info is known: we answer Bob, and if we agree, punch a hole
@@ -554,16 +574,14 @@ impl Relays {
             code::CHARLIE
         } else if context.session_with(&alice).is_some() {
             code::CONNECTED
-        } else if self.agreed.iter().filter(|at| context.now.saturating_sub(**at) < HELPER_FOR).count()
-            >= MAX_PENDING
-        {
+        } else if !self.agreement_room(context.now, bob_hash, alice) {
             code::CHARLIE_LIMIT
         } else {
             code::ACCEPT
         };
         if result == code::ACCEPT {
-            self.agreed.retain(|at| context.now.saturating_sub(*at) < HELPER_FOR);
-            self.agreed.push(context.now);
+            let deadline = context.now.saturating_add(HELPER_FOR);
+            self.agreed.push(Agreement { bob: bob_hash, alice, deadline });
         }
         let time = seconds(context.now);
         let charlie = context.address.filter(|_| result == code::ACCEPT);
@@ -624,11 +642,12 @@ impl Relays {
         self.ours.retain(|ours| open(&ours.session));
         let mut todo = if self.ours.len() == before { Vec::new() } else { vec![Act::Introducers] };
         let waiting = std::mem::take(&mut self.waiting);
-        for (bob, alice, data, deadline) in waiting {
+        for request in waiting {
+            let Waiting { bob, alice, ref data, deadline, .. } = request;
             if context.infos.contains_key(&alice) || deadline <= context.now {
-                todo.extend(self.charlie_decides(context, bob, alice, &data));
+                todo.extend(self.charlie_decides(context, bob, alice, data));
             } else {
-                self.waiting.push((bob, alice, data, deadline));
+                self.waiting.push(request);
             }
         }
         self.bob.retain(|_, intro| intro.deadline > context.now);
@@ -702,7 +721,7 @@ impl Relays {
     /// When [`Relays::poll`] has something to do, in ms.
     pub fn wakeup(&self, now: u64) -> Option<u64> {
         let alice = self.alice.values().map(|intro| intro.deadline);
-        let waiting = self.waiting.iter().map(|(.., deadline)| *deadline);
+        let waiting = self.waiting.iter().map(|request| request.deadline);
         let renew = self.ours.iter().map(|ours| ours.since.saturating_add(RENEW_AFTER));
         let asked = self.asked.values().map(|at| at.saturating_add(ASK_FOR));
         alice.chain(waiting).chain(renew).chain(asked).min().map(|at| at.max(now))

@@ -24,6 +24,7 @@ use super::blocks::{self, Block};
 use super::handshake::{date_time, seal_long, with_padding};
 use super::header::{Header, PEER_TEST, nonce_ids};
 use super::sessions::Links;
+use super::{Waiting, pending_room};
 use crate::crypto::{random, random_below};
 use crate::data::{Hash, Keys, RouterInfo};
 use crate::i2np::seconds;
@@ -38,8 +39,6 @@ const FIVE_FOR: u64 = 3_000;
 const SIX: (u8, u64) = (3, 1_000);
 /// How long Bob and Charlie keep a test, in ms.
 const HELPER_FOR: u64 = 15_000;
-/// How long Charlie waits for Alice's router info, which Bob sends before message 2, in ms.
-const INFO_FOR: u64 = 3_000;
 /// Tests at once in each role.
 const MAX_TESTS: usize = 32;
 /// Addresses we remember that message 5 came from.
@@ -390,6 +389,8 @@ impl AliceTest {
 
 /// A test that we pass on as Bob.
 struct BobTest {
+    /// Alice across all her sessions.
+    alice_hash: Hash,
     /// The session with Alice.
     alice: u64,
     /// The session with Charlie.
@@ -400,6 +401,8 @@ struct BobTest {
 
 /// A test that we take part in as Charlie.
 struct CharlieTest {
+    /// Bob across all his sessions.
+    bob_hash: Hash,
     /// Where Alice is.
     alice: SocketAddr,
     /// Her intro key.
@@ -409,9 +412,6 @@ struct CharlieTest {
     /// When we forget it.
     deadline: u64,
 }
-
-/// Message 2 waiting for Alice's router info: Bob's session, Alice, the data, until when.
-type Waiting = (u64, Hash, Vec<u8>, u64);
 
 /// Every peer test in progress, in every role.
 #[derive(Default)]
@@ -549,8 +549,10 @@ impl PeerTests {
         if !signer.is_some_and(|info| verified(info, &context.us, None, &data, &parsed)) {
             return refuse(code::BOB_SIGNATURE, data);
         }
-        self.bob.retain(|_, test| test.deadline > context.now);
-        if self.bob.len() >= MAX_TESTS || self.bob.contains_key(&parsed.nonce) {
+        if !pending_room(&mut self.bob, alice_hash, context.now, MAX_TESTS, |test| {
+            (test.alice_hash, test.deadline)
+        }) || self.bob.contains_key(&parsed.nonce)
+        {
             return refuse(code::BOB_LIMIT, data);
         }
         // Charlie must offer an address of Alice's family; Bob reaches him over either.
@@ -568,7 +570,7 @@ impl PeerTests {
         let Some(info) = signer else { return Vec::new() };
         self.bob.insert(
             parsed.nonce,
-            BobTest { alice, charlie, deadline: context.now.saturating_add(HELPER_FOR) },
+            BobTest { alice_hash, alice, charlie, deadline: context.now.saturating_add(HELPER_FOR) },
         );
         let info = Block::RouterInfo { data: info.as_bytes().to_vec(), flood: false };
         let two = Block::PeerTest { number: 2, code: code::ACCEPT, hash: Some(alice_hash), data };
@@ -600,9 +602,7 @@ impl PeerTests {
     fn charlie_asked(&mut self, context: &Context<'_>, bob: u64, alice: Hash, data: Vec<u8>) -> Vec<Do> {
         if !context.infos.contains_key(&alice) {
             // Bob sends her router info first; it may come a little later.
-            if self.waiting.len() < MAX_TESTS {
-                self.waiting.push((bob, alice, data, context.now.saturating_add(INFO_FOR)));
-            }
+            Waiting::enqueue(&mut self.waiting, MAX_TESTS, context, bob, alice, data);
             return Vec::new();
         }
         self.charlie_decides(context, bob, alice, &data)
@@ -615,7 +615,6 @@ impl PeerTests {
         };
         let info = context.infos.get(&alice);
         let intro = info.and_then(|info| ssu2_of(info, parsed.alice.is_ipv6())).map(|(_, intro)| intro);
-        self.charlie.retain(|_, test| test.deadline > context.now);
         let result = if info.is_none() || intro.is_none() {
             code::UNKNOWN
         } else if !context.can_reach(parsed.alice) {
@@ -627,7 +626,10 @@ impl PeerTests {
             code::CHARLIE_SIGNATURE
         } else if context.session_with(&alice).is_some() {
             code::CONNECTED
-        } else if self.charlie.len() >= MAX_TESTS || self.charlie.contains_key(&parsed.nonce) {
+        } else if !pending_room(&mut self.charlie, bob_hash, context.now, MAX_TESTS, |test| {
+            (test.bob_hash, test.deadline)
+        }) || self.charlie.contains_key(&parsed.nonce)
+        {
             code::CHARLIE_LIMIT
         } else {
             code::ACCEPT
@@ -645,8 +647,10 @@ impl PeerTests {
                 todo.push(Do::Send(parsed.alice, packet));
             }
             let deadline = context.now.saturating_add(HELPER_FOR);
-            self.charlie
-                .insert(parsed.nonce, CharlieTest { alice: parsed.alice, intro, data: three, deadline });
+            self.charlie.insert(
+                parsed.nonce,
+                CharlieTest { bob_hash, alice: parsed.alice, intro, data: three, deadline },
+            );
         }
         todo
     }
@@ -670,11 +674,12 @@ impl PeerTests {
     pub fn poll(&mut self, context: &Context<'_>) -> Vec<Do> {
         let mut todo = Vec::new();
         let waiting = std::mem::take(&mut self.waiting);
-        for (bob, alice, data, deadline) in waiting {
+        for request in waiting {
+            let Waiting { bob, alice, ref data, deadline, .. } = request;
             if context.infos.contains_key(&alice) || deadline <= context.now {
-                todo.extend(self.charlie_decides(context, bob, alice, &data));
+                todo.extend(self.charlie_decides(context, bob, alice, data));
             } else {
-                self.waiting.push((bob, alice, data, deadline));
+                self.waiting.push(request);
             }
         }
         self.bob.retain(|_, test| test.deadline > context.now);
@@ -734,7 +739,7 @@ impl PeerTests {
             }
             _ => test.deadline,
         });
-        let waiting = self.waiting.iter().map(|(.., deadline)| *deadline);
+        let waiting = self.waiting.iter().map(|request| request.deadline);
         alice.chain(waiting).min().map(|at| at.max(now))
     }
 }

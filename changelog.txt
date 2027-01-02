@@ -1,5 +1,7 @@
 Unreleased
 
+  - One router can no longer use up all the SSU2 introductions or peer tests we do for others.
+
   - The crate no longer accepts versions of rustls and ring with known vulnerabilities, or versions of
     other dependencies too old to build it. Apps locked to older ones must update to at least tokio
     1.51.6, rustls 0.23.46, ring 0.17.12, ureq 3.2.0, socket2 0.6.3 and zeroize 1.9.0.
